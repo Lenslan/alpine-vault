@@ -1,0 +1,56 @@
+# alpine-vault configuration template for macOS
+# Recommended location: ~/.config/alpine-vault/config.toml
+
+[backup]
+mode = "directories"                      # macOS only supports "directories" (APFS SSV/SIP)
+include_paths = [
+    "/Users/admin/Documents",
+    "/Users/admin/Projects",
+]
+extra_excludes = []                       # Additional exclude globs or paths
+exclude_docker_overlay2 = false
+export_docker_volumes = "auto"            # "auto" exports Docker named volumes as tar on macOS
+exclude_docker_volumes = []
+min_free_space_gib = 20
+
+[repository]
+storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
+local_repo = "/Users/admin/Backups/alpine-vault/repo"
+meta_dir = "/Users/admin/Backups/alpine-vault/meta"
+cache_dir = ""                            # Optional local SSD cache dir (recommended for direct-cloud)
+password_file = "/Users/admin/.config/alpine-vault/restic.key"
+pack_size_mib = 64                        # 4..=128
+compression = "auto"                      # "auto" | "off" | "max"
+prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
+check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+
+[repository.retention]
+keep_last = 4
+keep_weekly = 4
+keep_monthly = 1
+
+[cloud]
+enabled = true
+mount_root = "/Volumes/CloudDrive"
+target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
+verify_mode = "sha256"                    # "size" | "sha256"
+bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
+max_retries = 3
+retry_base_delay_secs = 5
+
+[quiesce]
+stop_openrc_services = []
+stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
+stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
+command_timeout_secs = 300
+
+# Optional logical database dumps (stored under meta_dir/db_dumps/):
+# [[quiesce.db_dumps]]
+# name = "postgres-all"
+# command = "pg_dumpall -U postgres"
+# output_filename = "postgres-all.sql"
+# when = "before_stop"                    # "before_stop" | "while_stopped"
+
+[hooks]
+on_success_cmd = ""
+on_failure_cmd = ""

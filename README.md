@@ -1,0 +1,185 @@
+# alpine-vault
+
+面向 Alpine Linux 与 macOS 的跨平台加密增量备份与灾难恢复工具，专为 **CloudDrive2 / 百度网盘** 挂载场景优化。
+
+## 核心特性
+
+- **标准 Restic 加密去重仓库**：100% 兼容官方 `restic` 客户端，无厂商锁定，支持随时纯 `restic` 应急逃生。
+- **6 阶段一致性备份管道**：配置校验与排他文件锁 → 系统/Docker/Homebrew 资产清点 → 数据库逻辑导出与 OpenRC/Brew/Docker 静默停止（RAII 守卫确保异常也立即拉起服务）→ Restic 快照 → 保留策略清理与抽样校验 → CloudDrive2 四阶段原子增量同步。
+- **FUSE / 网盘安全同步**：挂载点健康探针校验、零散文件写入 `.tmp` 后 `fsync` + 原子重命名、先上传 Pack 再更新快照元数据、远端 SHA-256 / Size 对账、指数退避重试与可选限速。
+- **双模式灾难恢复**：
+  - `restore-alpine`：Alpine → Alpine 物理机全盘 1:1 恢复（自动重写 `/etc/fstab` UUID、重建 `mkinitfs` 并修复 UEFI/BIOS GRUB 或 extlinux）。
+  - `restore-macos`：Alpine → macOS 跨平台迁移 / macOS → macOS 换机还原（自动导入 Docker 命名卷、重映射 `docker-compose.macos.yml`、Apple Silicon `--force-amd64` 支持、生成 `MIGRATION_REPORT.md`）。
+
+---
+
+## 安装
+
+### Alpine Linux（静态 musl 二进制）
+
+1. 在构建机通过 `Dockerfile.musl` 编译无动态库依赖的静态二进制：
+
+```sh
+# x86_64
+docker buildx build --platform linux/amd64 --output type=local,dest=./dist -f Dockerfile.musl .
+
+# aarch64
+docker buildx build --platform linux/arm64 --output type=local,dest=./dist -f Dockerfile.musl .
+```
+
+2. 将产物复制到 Alpine 主机并安装运行时依赖 `restic`：
+
+```sh
+apk add --no-cache restic
+install -m 0755 ./dist/alpine-vault /usr/local/bin/alpine-vault
+```
+
+### macOS
+
+```sh
+brew install restic
+cargo build --release --locked
+sudo install -m 0755 target/release/alpine-vault /usr/local/bin/alpine-vault
+```
+
+---
+
+## 快速上手
+
+### 1. 生成配置模板
+
+```sh
+# Alpine Linux（默认路径 /etc/alpine-vault/config.toml）
+sudo alpine-vault init --write-example
+
+# macOS（默认路径 ~/.config/alpine-vault/config.toml）
+alpine-vault init --write-example
+```
+
+也可以直接参考仓库根目录下的 `config.alpine.example.toml` 与 `config.macos.example.toml`。
+
+### 2. 生成强加密密钥并收紧权限
+
+```sh
+# Alpine Linux
+sudo mkdir -p /etc/alpine-vault
+sudo sh -c 'openssl rand -base64 48 > /etc/alpine-vault/restic.key'
+sudo chmod 600 /etc/alpine-vault/restic.key
+
+# macOS
+mkdir -p ~/.config/alpine-vault
+openssl rand -base64 48 > ~/.config/alpine-vault/restic.key
+chmod 600 ~/.config/alpine-vault/restic.key
+```
+
+> **重要**：请立即将该密钥文件离线备份到密码管理器或打印保存。丢失密钥将无法解密任何备份快照。
+
+### 3. 校验配置（三层诊断）
+
+编辑配置文件（填写 `include_paths`、`cloud.mount_root`、`cloud.target_repo`、需静默的服务或数据库导出命令等），然后执行：
+
+```sh
+alpine-vault config check
+# 严格模式（警告也视为错误，退出码 2）或 JSON 输出：
+alpine-vault config check --strict
+alpine-vault config check --json
+```
+
+退出码约定：`0` = 成功，`2` = 配置校验失败，`1` = 运行时或健康检查失败。
+
+### 4. 初始化仓库
+
+```sh
+alpine-vault init
+```
+
+在 `local-mirror` 模式下，如果 CloudDrive2 已在线，会自动将初始仓库元数据同步到云端目录；若云端暂未挂载，可后续执行 `alpine-vault sync`。
+
+### 5. 执行备份与日常巡检
+
+```sh
+# 预演备份计划（不停止服务、不修改数据）
+alpine-vault backup --dry-run
+
+# 执行完整 6 阶段备份
+alpine-vault backup
+
+# 仅执行本地备份、跳过云端同步
+alpine-vault backup --skip-sync
+
+# 手动增量同步到 CloudDrive2
+alpine-vault sync
+
+# 6 项系统与云端快照对齐健康检查（支持 --json）
+alpine-vault doctor
+
+# 查看本地或云端快照列表
+alpine-vault list
+alpine-vault list --cloud
+
+# 校验 Restic 数据块完整性与云端镜像一致性
+alpine-vault verify
+alpine-vault verify --subset 10%
+```
+
+---
+
+## 定时任务与日志轮转
+
+### Alpine Linux（crond + logrotate）
+
+仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板：
+
+```sh
+# 安装 cron 定时任务
+cat deploy/alpine-vault.cron >> /etc/crontabs/root
+rc-update add crond default
+rc-service crond start
+
+# 安装 logrotate 配置（每周轮转，保留 8 份压缩日志）
+apk add --no-cache logrotate
+install -m 0644 deploy/logrotate-alpine-vault /etc/logrotate.d/alpine-vault
+```
+
+### macOS（launchd LaunchAgent）
+
+```sh
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+sed "s|YOUR_USERNAME|$USER|g" deploy/com.alpine-vault.backup.plist \
+  > ~/Library/LaunchAgents/com.alpine-vault.backup.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alpine-vault.backup.plist
+launchctl list | grep com.alpine-vault.backup
+```
+
+日志默认输出至 `~/Library/Logs/alpine-vault.log`。
+
+---
+
+## 大容量场景：`direct-cloud` 直写模式
+
+默认的 `storage_mode = "local-mirror"` 会在本地保留一份完整 Restic 仓库再增量同步到网盘，恢复速度最快且支持断网备份；但如果待备份数据较大、本机剩余磁盘空间不足以存放双份仓库，可切换为 `direct-cloud` 模式：
+
+```toml
+[repository]
+storage_mode = "direct-cloud"
+local_repo = ""
+meta_dir = "/var/backups/alpine-vault/meta"
+cache_dir = "/var/cache/alpine-vault"     # 强烈建议指定本地 SSD 缓存目录以加速 Restic 索引读取
+password_file = "/etc/alpine-vault/restic.key"
+pack_size_mib = 128                       # 增大 pack 体积以减少网盘 FUSE 小文件 I/O
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
+```
+
+在 `direct-cloud` 模式下，Restic 会先通过挂载健康检查，再将加密 Pack 直接写入 `cloud.target_repo`，跳过本地仓库空间检查与 Stage 6 镜像同步。
+
+---
+
+## 灾难恢复与跨平台迁移
+
+完整的物理机 1:1 恢复、Alpine → macOS 跨平台迁移、macOS 换机还原以及纯 `restic` 应急逃生手册请参阅：
+
+- [docs/RESTORE.md](docs/RESTORE.md)

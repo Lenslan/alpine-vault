@@ -1,0 +1,8 @@
+# alpine-vault weekly backup cron entry for Alpine Linux (crond)
+# Install into root's crontab:
+#   cat deploy/alpine-vault.cron >> /etc/crontabs/root
+# Ensure crond is enabled and running:
+#   rc-update add crond default && rc-service crond start
+
+# Run every Sunday at 03:00
+0 3 * * 0 /usr/local/bin/alpine-vault backup -c /etc/alpine-vault/config.toml >> /var/log/alpine-vault.log 2>&1

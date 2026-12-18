@@ -1,0 +1,1199 @@
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+
+use crate::backup::{self, LastRunReport, VerifyReport};
+use crate::cloud_sync::SyncStats;
+use crate::config::{self, Config};
+use crate::doctor::{self, DoctorCheck};
+use crate::platform::TargetOs;
+use crate::repo::SnapshotInfo;
+use crate::restore_alpine::{self, AlpineRestoreOptions, AlpineRestoreSummary};
+use crate::restore_macos::{self, MacOsRestoreOptions, MacOsRestoreSummary};
+use crate::runner::CommandRunner;
+
+const DEFAULT_ALPINE_META_DIR: &str = "/var/backups/alpine-vault/meta";
+
+/// Returns the default configuration file path for the given operating system:
+/// - macOS: `~/.config/alpine-vault/config.toml` (resolved via `$HOME`)
+/// - Linux / Other: `/etc/alpine-vault/config.toml`
+pub fn default_config_path(os: TargetOs) -> PathBuf {
+    match os {
+        TargetOs::MacOs => std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("alpine-vault")
+                    .join("config.toml")
+            })
+            .unwrap_or_else(|| PathBuf::from("/etc/alpine-vault/config.toml")),
+        TargetOs::Alpine | TargetOs::Linux | TargetOs::Other => {
+            PathBuf::from("/etc/alpine-vault/config.toml")
+        }
+    }
+}
+
+fn resolve_config_path(explicit: Option<&PathBuf>, os: TargetOs) -> PathBuf {
+    explicit
+        .cloned()
+        .unwrap_or_else(|| default_config_path(os))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    /// Configuration validation failure (exit code 2).
+    #[error("{message}")]
+    ConfigValidation {
+        message: String,
+        already_printed: bool,
+    },
+    /// Health check or verification check failure (exit code 1).
+    #[error("{message}")]
+    CheckFailed {
+        message: String,
+        already_printed: bool,
+    },
+    /// General runtime error (exit code 1).
+    #[error(transparent)]
+    Runtime(#[from] anyhow::Error),
+}
+
+impl CliError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::ConfigValidation { .. } => 2,
+            Self::CheckFailed { .. } | Self::Runtime(_) => 1,
+        }
+    }
+
+    pub fn already_printed(&self) -> bool {
+        match self {
+            Self::ConfigValidation {
+                already_printed, ..
+            }
+            | Self::CheckFailed {
+                already_printed, ..
+            } => *already_printed,
+            Self::Runtime(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "alpine-vault",
+    version,
+    about = "Cross-platform Alpine Linux & macOS encrypted incremental backup and disaster recovery tool for CloudDrive2/BaiduNetdisk"
+)]
+pub struct Cli {
+    /// Enable verbose debug logging
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Initialize Restic repository or write an example configuration template
+    Init {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Write a platform-appropriate example config file instead of initializing a repository
+        #[arg(long)]
+        write_example: bool,
+
+        /// Overwrite an existing configuration file when used with --write-example
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Configuration utilities
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Execute the 6-stage encrypted incremental backup pipeline
+    Backup {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Skip Stage 6 CloudDrive2 incremental sync
+        #[arg(long)]
+        skip_sync: bool,
+
+        /// Run pre-flight checks and log backup plan without modifying data or stopping services
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Manually sync local Restic repository to CloudDrive2 target (local-mirror mode)
+    Sync {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Preview sync plan without uploading or deleting remote files
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Verify Restic repository integrity and CloudDrive2 mirror consistency
+    Verify {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Override repository.check_read_subset (e.g. "5%", "1/20", "2G")
+        #[arg(long)]
+        subset: Option<String>,
+    },
+
+    /// List snapshots in the active repository or remote CloudDrive2 mirror
+    List {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Query snapshots from the remote CloudDrive2 target repository
+        #[arg(long)]
+        cloud: bool,
+    },
+
+    /// Run 6-point environment, repository, and CloudDrive2 health diagnostics
+    Doctor {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Emit diagnostics as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore an Alpine Linux snapshot 1:1 onto a mounted target root filesystem
+    #[command(name = "restore-alpine")]
+    RestoreAlpine {
+        /// Path to Restic repository (local, USB, or CloudDrive2 mount)
+        #[arg(long)]
+        repo: String,
+
+        /// Path to Restic passphrase file
+        #[arg(long)]
+        password_file: String,
+
+        /// Mounted target root filesystem directory (e.g. /mnt/target)
+        #[arg(long)]
+        target: PathBuf,
+
+        /// Snapshot ID or "latest"
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+
+        /// Metadata directory path recorded inside the snapshot
+        #[arg(long, default_value = DEFAULT_ALPINE_META_DIR)]
+        meta_dir: String,
+
+        /// Target block device for BIOS GRUB or syslinux MBR installation (e.g. /dev/sda)
+        #[arg(long)]
+        boot_disk: Option<String>,
+
+        /// EFI System Partition directory (e.g. /mnt/target/boot/efi)
+        #[arg(long)]
+        efi_dir: Option<PathBuf>,
+
+        /// Skip chroot mkinitfs and bootloader repair
+        #[arg(long)]
+        skip_bootloader: bool,
+
+        /// Verify snapshot metadata and target mounts without modifying the target disk
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Skip interactive YES confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// Restore an Alpine or macOS snapshot onto macOS with Docker volume/compose migration
+    #[command(name = "restore-macos")]
+    RestoreMacos {
+        /// Path to Restic repository (local, USB, or CloudDrive2 mount)
+        #[arg(long)]
+        repo: String,
+
+        /// Path to Restic passphrase file
+        #[arg(long)]
+        password_file: String,
+
+        /// Destination directory for restored files, metadata, compose file, and report
+        #[arg(long)]
+        dest: PathBuf,
+
+        /// Snapshot ID or "latest"
+        #[arg(long, default_value = "latest")]
+        snapshot: String,
+
+        /// Optional metadata directory path recorded inside the snapshot
+        #[arg(long)]
+        meta_dir: Option<String>,
+
+        /// Inject `platform: linux/amd64` into remapped compose services (Apple Silicon compatibility)
+        #[arg(long)]
+        force_amd64: bool,
+
+        /// Do not run `docker compose up -d` automatically after restore
+        #[arg(long)]
+        no_start: bool,
+
+        /// Inspect snapshot metadata and preview restore plan without modifying destination or Docker
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Parse and validate configuration across syntax, semantic, and filesystem layers
+    Check {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Treat warnings as validation errors (exit code 2)
+        #[arg(long)]
+        strict: bool,
+
+        /// Emit validation report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Executes a parsed CLI command using the provided `CommandRunner` and `TargetOs`.
+pub fn execute(cli: Cli, runner: &dyn CommandRunner, os: TargetOs) -> Result<(), CliError> {
+    match cli.command {
+        Commands::Init {
+            config,
+            write_example,
+            force,
+        } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            if write_example {
+                write_example_config(&path, os, force)?;
+                return Ok(());
+            }
+            let cfg = load_validated_config(&path, os)?;
+            let summary = backup::run_init(runner, &cfg, os)?;
+            println!("{summary}");
+            Ok(())
+        }
+
+        Commands::Config { action } => match action {
+            ConfigAction::Check {
+                config,
+                strict,
+                json,
+            } => {
+                let path = resolve_config_path(config.as_ref(), os);
+                let (_cfg, report) = config::load_and_validate(&path, os);
+                if json {
+                    let rendered = serde_json::to_string_pretty(&report)
+                        .context("failed to serialize validation report as JSON")?;
+                    println!("{rendered}");
+                } else {
+                    println!("{}", report.format_human());
+                }
+                if report.is_ok(strict) {
+                    Ok(())
+                } else {
+                    Err(CliError::ConfigValidation {
+                        message: "configuration validation failed".to_string(),
+                        already_printed: true,
+                    })
+                }
+            }
+        },
+
+        Commands::Backup {
+            config,
+            skip_sync,
+            dry_run,
+        } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            let report = backup::run_backup(runner, &cfg, os, skip_sync, dry_run)?;
+            println!("{}", format_backup_summary(&report));
+            Ok(())
+        }
+
+        Commands::Sync { config, dry_run } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            let stats = backup::run_sync(runner, &cfg, os, dry_run)?;
+            println!("{}", format_sync_summary(&stats, dry_run));
+            Ok(())
+        }
+
+        Commands::Verify { config, subset } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            if let Some(ref spec) = subset {
+                if !config::is_valid_restic_subset(spec) {
+                    return Err(CliError::ConfigValidation {
+                        message: format!(
+                            "invalid --subset value '{spec}': use '<1..=100>%', '<N>/<M>', or '<N><K|M|G|T>'"
+                        ),
+                        already_printed: false,
+                    });
+                }
+            }
+            let report = backup::run_verify(runner, &cfg, os, subset.as_deref())?;
+            println!("{}", format_verify_report(&report));
+            if report.mirror_diff.as_ref().is_some_and(|d| !d.is_clean()) {
+                return Err(CliError::CheckFailed {
+                    message: "cloud mirror verification detected discrepancies".to_string(),
+                    already_printed: true,
+                });
+            }
+            Ok(())
+        }
+
+        Commands::List { config, cloud } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            let snapshots = backup::run_list(runner, &cfg, os, cloud)?;
+            println!("{}", format_snapshots_table(&snapshots));
+            Ok(())
+        }
+
+        Commands::Doctor { config, json } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let checks = doctor::run_doctor(runner, &path, os);
+            if json {
+                let rendered = serde_json::to_string_pretty(&checks)
+                    .context("failed to serialize doctor checks as JSON")?;
+                println!("{rendered}");
+            } else {
+                println!("{}", format_doctor_table(&checks));
+            }
+            if checks.iter().all(|c| c.ok) {
+                Ok(())
+            } else {
+                Err(CliError::CheckFailed {
+                    message: "one or more doctor checks failed".to_string(),
+                    already_printed: true,
+                })
+            }
+        }
+
+        Commands::RestoreAlpine {
+            repo,
+            password_file,
+            target,
+            snapshot,
+            meta_dir,
+            boot_disk,
+            efi_dir,
+            skip_bootloader,
+            dry_run,
+            yes,
+        } => {
+            let mut opts = AlpineRestoreOptions {
+                repo,
+                password_file,
+                target,
+                snapshot,
+                meta_dir,
+                boot_disk,
+                efi_dir,
+                skip_bootloader,
+                dry_run,
+                yes,
+            };
+
+            if !opts.dry_run && !opts.yes {
+                let stdin = io::stdin();
+                let mut reader = stdin.lock();
+                let mut stdout = io::stdout();
+                let confirmed =
+                    prompt_alpine_restore_confirmation(&opts, &mut reader, &mut stdout)?;
+                if !confirmed {
+                    println!("Restore aborted: confirmation did not match 'YES'.");
+                    return Ok(());
+                }
+                opts.yes = true;
+            }
+
+            let summary = restore_alpine::run_restore_alpine(runner, &opts)?;
+            println!("{}", format_alpine_restore_summary(&summary));
+            Ok(())
+        }
+
+        Commands::RestoreMacos {
+            repo,
+            password_file,
+            dest,
+            snapshot,
+            meta_dir,
+            force_amd64,
+            no_start,
+            dry_run,
+        } => {
+            let opts = MacOsRestoreOptions {
+                repo,
+                password_file,
+                dest,
+                snapshot,
+                meta_dir,
+                force_amd64,
+                no_start,
+                dry_run,
+            };
+            let summary = restore_macos::run_restore_macos(runner, &opts)?;
+            println!("{}", format_macos_restore_summary(&summary));
+            Ok(())
+        }
+    }
+}
+
+fn load_validated_config(path: &Path, os: TargetOs) -> Result<Config, CliError> {
+    let (maybe_cfg, report) = config::load_and_validate(path, os);
+    if report.has_errors() || maybe_cfg.is_none() {
+        eprintln!("{}", report.format_human());
+        return Err(CliError::ConfigValidation {
+            message: format!("configuration validation failed for '{}'", path.display()),
+            already_printed: true,
+        });
+    }
+    if report.has_warnings() {
+        eprintln!("{}", report.format_human());
+    }
+    Ok(maybe_cfg.expect("checked is_some above"))
+}
+
+fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "config file '{}' already exists; pass --force to overwrite",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory '{}' for example config",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(path, config::example_toml(os))
+        .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+
+    let default_key_path = if os == TargetOs::MacOs {
+        "~/.config/alpine-vault/restic.key"
+    } else {
+        "/etc/alpine-vault/restic.key"
+    };
+
+    println!("Wrote example configuration to '{}'.", path.display());
+    println!("\nNext steps:");
+    println!("  1. Edit '{}' to match your paths and CloudDrive2 mount.", path.display());
+    println!("  2. Create your Restic encryption key file and lock down permissions:");
+    println!("       openssl rand -base64 48 > {default_key_path}");
+    println!("       chmod 600 {default_key_path}");
+    println!("     Back up that key file off-device immediately!");
+    println!("  3. Validate your configuration:");
+    println!("       alpine-vault config check -c {}", path.display());
+    println!("  4. Initialize the repository:");
+    println!("       alpine-vault init -c {}", path.display());
+    Ok(())
+}
+
+fn prompt_alpine_restore_confirmation(
+    opts: &AlpineRestoreOptions,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<bool> {
+    let bootloader_mode = if opts.skip_bootloader {
+        "skip (--skip-bootloader)".to_string()
+    } else {
+        let mut details = Vec::new();
+        if let Some(ref disk) = opts.boot_disk {
+            details.push(format!("boot_disk={disk}"));
+        }
+        if let Some(ref efi) = opts.efi_dir {
+            details.push(format!("efi_dir={}", efi.display()));
+        }
+        if details.is_empty() {
+            "auto-detect".to_string()
+        } else {
+            format!("auto-detect ({})", details.join(", "))
+        }
+    };
+
+    writeln!(writer, "Alpine Full-System Restore Plan:")?;
+    writeln!(writer, "  Repository : {}", opts.repo)?;
+    writeln!(writer, "  Snapshot   : {}", opts.snapshot)?;
+    writeln!(writer, "  Target     : {}", opts.target.display())?;
+    writeln!(writer, "  Bootloader : {bootloader_mode}")?;
+    write!(writer, "Type YES to proceed with full-system restore: ")?;
+    writer.flush()?;
+
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line.trim() == "YES")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB ({bytes} B)", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB ({bytes} B)", b / MIB)
+    } else if b >= KIB {
+        format!("{:.2} KiB ({bytes} B)", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_backup_summary(report: &LastRunReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Backup status : {}", report.status));
+    lines.push(format!(
+        "Snapshot ID   : {}",
+        report.snapshot_id.as_deref().unwrap_or("(none)")
+    ));
+    lines.push(format!(
+        "Cloud upload  : {} file(s), {} (deleted: {})",
+        report.uploaded_files,
+        format_bytes(report.uploaded_bytes),
+        report.deleted_files
+    ));
+    if !report.stages_ms.is_empty() {
+        lines.push("Stage timings :".to_string());
+        for (stage, ms) in &report.stages_ms {
+            lines.push(format!("  - {stage}: {ms} ms"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_sync_summary(stats: &SyncStats, dry_run: bool) -> String {
+    let mode = if dry_run { " (dry-run)" } else { "" };
+    format!(
+        "Cloud sync complete{mode}:\n  Uploaded : {} file(s), {}\n  Deleted  : {} file(s)\n  Skipped  : {} file(s)",
+        stats.uploaded_files,
+        format_bytes(stats.uploaded_bytes),
+        stats.deleted_files,
+        stats.skipped_files
+    )
+}
+
+fn format_verify_report(report: &VerifyReport) -> String {
+    let mut lines = Vec::new();
+    let check_out = report.restic_check_output.trim();
+    if check_out.is_empty() {
+        lines.push("Restic check: OK".to_string());
+    } else {
+        lines.push(format!("Restic check:\n{check_out}"));
+    }
+
+    match &report.mirror_diff {
+        Some(diff) => {
+            lines.push(format!(
+                "Cloud mirror verification: {} ({} file(s) checked)",
+                if diff.is_clean() {
+                    "CLEAN"
+                } else {
+                    "DISCREPANCIES FOUND"
+                },
+                diff.checked_files
+            ));
+            if !diff.missing_on_remote.is_empty() {
+                lines.push(format!(
+                    "  Missing on remote ({}): {}",
+                    diff.missing_on_remote.len(),
+                    diff.missing_on_remote.join(", ")
+                ));
+            }
+            if !diff.size_mismatched.is_empty() {
+                lines.push(format!(
+                    "  Size mismatched ({}): {}",
+                    diff.size_mismatched.len(),
+                    diff.size_mismatched.join(", ")
+                ));
+            }
+            if !diff.hash_mismatched.is_empty() {
+                lines.push(format!(
+                    "  Hash mismatched ({}): {}",
+                    diff.hash_mismatched.len(),
+                    diff.hash_mismatched.join(", ")
+                ));
+            }
+            if !diff.extra_on_remote.is_empty() {
+                lines.push(format!(
+                    "  Extra on remote ({}): {}",
+                    diff.extra_on_remote.len(),
+                    diff.extra_on_remote.join(", ")
+                ));
+            }
+        }
+        None => {
+            lines.push("Cloud mirror verification: skipped".to_string());
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn snapshot_short_id(s: &SnapshotInfo) -> &str {
+    if !s.short_id.trim().is_empty() {
+        s.short_id.trim()
+    } else {
+        let len = s.id.len().min(8);
+        &s.id[..len]
+    }
+}
+
+fn format_snapshots_table(snapshots: &[SnapshotInfo]) -> String {
+    if snapshots.is_empty() {
+        return "No snapshots found.".to_string();
+    }
+
+    let id_w = snapshots
+        .iter()
+        .map(|s| snapshot_short_id(s).len())
+        .max()
+        .unwrap_or(2)
+        .max("ID".len());
+    let time_w = snapshots
+        .iter()
+        .map(|s| s.time.len())
+        .max()
+        .unwrap_or(4)
+        .max("TIME".len());
+    let host_w = snapshots
+        .iter()
+        .map(|s| s.hostname.len())
+        .max()
+        .unwrap_or(8)
+        .max("HOSTNAME".len());
+    let tags_col: Vec<String> = snapshots
+        .iter()
+        .map(|s| {
+            if s.tags.is_empty() {
+                "-".to_string()
+            } else {
+                s.tags.join(",")
+            }
+        })
+        .collect();
+    let tags_w = tags_col
+        .iter()
+        .map(|t| t.len())
+        .max()
+        .unwrap_or(4)
+        .max("TAGS".len());
+
+    let mut lines = Vec::with_capacity(snapshots.len() + 2);
+    lines.push(format!(
+        "{:<id_w$}  {:<time_w$}  {:<host_w$}  {:<tags_w$}  PATHS",
+        "ID", "TIME", "HOSTNAME", "TAGS"
+    ));
+    lines.push(format!(
+        "{}  {}  {}  {}  -----",
+        "-".repeat(id_w),
+        "-".repeat(time_w),
+        "-".repeat(host_w),
+        "-".repeat(tags_w)
+    ));
+    for (snap, tags) in snapshots.iter().zip(tags_col.iter()) {
+        let paths = if snap.paths.is_empty() {
+            "-".to_string()
+        } else {
+            snap.paths.join(", ")
+        };
+        lines.push(format!(
+            "{:<id_w$}  {:<time_w$}  {:<host_w$}  {:<tags_w$}  {paths}",
+            snapshot_short_id(snap),
+            snap.time,
+            snap.hostname,
+            tags
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_doctor_table(checks: &[DoctorCheck]) -> String {
+    let name_w = checks
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let mut lines = Vec::new();
+    for check in checks {
+        let status = if check.ok { "[OK]  " } else { "[FAIL]" };
+        let mut detail_lines = check.detail.lines();
+        let first = detail_lines.next().unwrap_or("");
+        lines.push(format!("{status} {:<name_w$}  {first}", check.name));
+        for cont in detail_lines {
+            lines.push(format!("       {:<name_w$}  {cont}", ""));
+        }
+    }
+    let passed = checks.iter().filter(|c| c.ok).count();
+    lines.push(format!(
+        "\nDoctor summary: {passed}/{} check(s) passed.",
+        checks.len()
+    ));
+    lines.join("\n")
+}
+
+fn format_alpine_restore_summary(summary: &AlpineRestoreSummary) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Alpine restore{}:",
+        if summary.dry_run { " (dry-run)" } else { " complete" }
+    ));
+    lines.push(format!("  Snapshot            : {}", summary.snapshot));
+    lines.push(format!("  Target              : {}", summary.target.display()));
+    lines.push(format!(
+        "  Bootloader repaired : {}",
+        summary.bootloader_repaired
+    ));
+    if !summary.fstab_notes.is_empty() {
+        lines.push("  Notes:".to_string());
+        for note in &summary.fstab_notes {
+            lines.push(format!("    - {note}"));
+        }
+    }
+    let has_nic_note = summary
+        .fstab_notes
+        .iter()
+        .any(|n| n.contains("/etc/network/interfaces"));
+    if !has_nic_note {
+        lines.push(
+            "Reminder: verify /etc/network/interfaces after reboot if network interface names changed on new hardware."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn format_macos_restore_summary(summary: &MacOsRestoreSummary) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "macOS restore{}:",
+        if summary.dry_run { " (dry-run)" } else { " complete" }
+    ));
+    lines.push(format!("  Source OS          : {}", summary.source_os.as_str()));
+    lines.push(format!("  Destination        : {}", summary.dest.display()));
+    lines.push(format!(
+        "  Extracted paths    : {}",
+        if summary.extracted_paths.is_empty() {
+            "(none)".to_string()
+        } else {
+            summary.extracted_paths.join(", ")
+        }
+    ));
+    lines.push(format!(
+        "  Imported volumes   : {}",
+        if summary.imported_volumes.is_empty() {
+            "(none)".to_string()
+        } else {
+            summary.imported_volumes.join(", ")
+        }
+    ));
+    lines.push(format!(
+        "  Compose file       : {}",
+        summary
+            .compose_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    ));
+    lines.push(format!(
+        "  Containers started : {}",
+        summary.containers_started
+    ));
+    lines.push(format!(
+        "  Migration report   : {}",
+        summary.report_path.display()
+    ));
+    if !summary.compose_warnings.is_empty() {
+        lines.push("  Warnings:".to_string());
+        for w in &summary.compose_warnings {
+            lines.push(format!("    - {w}"));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::MockRunner;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_parse_all_nine_subcommands() {
+        // 1. init
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "-v",
+            "init",
+            "-c",
+            "/tmp/cfg.toml",
+            "--write-example",
+            "--force",
+        ])
+        .unwrap();
+        assert!(cli.verbose);
+        match cli.command {
+            Commands::Init {
+                config,
+                write_example,
+                force,
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/cfg.toml")));
+                assert!(write_example);
+                assert!(force);
+            }
+            _ => panic!("expected Init"),
+        }
+
+        // 2. config check
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "config",
+            "check",
+            "-c",
+            "/etc/alpine-vault/config.toml",
+            "--strict",
+            "--json",
+        ])
+        .unwrap();
+        assert!(!cli.verbose);
+        match cli.command {
+            Commands::Config {
+                action:
+                    ConfigAction::Check {
+                        config,
+                        strict,
+                        json,
+                    },
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/etc/alpine-vault/config.toml")));
+                assert!(strict);
+                assert!(json);
+            }
+            _ => panic!("expected Config::Check"),
+        }
+
+        // 3. backup
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "backup",
+            "-c",
+            "/tmp/b.toml",
+            "--skip-sync",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Backup {
+                config,
+                skip_sync,
+                dry_run,
+            } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/b.toml")));
+                assert!(skip_sync);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Backup"),
+        }
+
+        // 4. sync
+        let cli = Cli::try_parse_from(["alpine-vault", "sync", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Sync { config, dry_run } => {
+                assert!(config.is_none());
+                assert!(dry_run);
+            }
+            _ => panic!("expected Sync"),
+        }
+
+        // 5. verify
+        let cli = Cli::try_parse_from(["alpine-vault", "verify", "--subset", "10%"]).unwrap();
+        match cli.command {
+            Commands::Verify { config, subset } => {
+                assert!(config.is_none());
+                assert_eq!(subset.as_deref(), Some("10%"));
+            }
+            _ => panic!("expected Verify"),
+        }
+
+        // 6. list
+        let cli = Cli::try_parse_from(["alpine-vault", "list", "--cloud"]).unwrap();
+        match cli.command {
+            Commands::List { config, cloud } => {
+                assert!(config.is_none());
+                assert!(cloud);
+            }
+            _ => panic!("expected List"),
+        }
+
+        // 7. doctor
+        let cli = Cli::try_parse_from(["alpine-vault", "doctor", "--json"]).unwrap();
+        match cli.command {
+            Commands::Doctor { config, json } => {
+                assert!(config.is_none());
+                assert!(json);
+            }
+            _ => panic!("expected Doctor"),
+        }
+
+        // 8. restore-alpine
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-alpine",
+            "--repo",
+            "/mnt/usb/repo",
+            "--password-file",
+            "/root/restic.key",
+            "--target",
+            "/mnt/target",
+            "--snapshot",
+            "abc12345",
+            "--meta-dir",
+            "/opt/meta",
+            "--boot-disk",
+            "/dev/sda",
+            "--efi-dir",
+            "/mnt/target/boot/efi",
+            "--skip-bootloader",
+            "--dry-run",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::RestoreAlpine {
+                repo,
+                password_file,
+                target,
+                snapshot,
+                meta_dir,
+                boot_disk,
+                efi_dir,
+                skip_bootloader,
+                dry_run,
+                yes,
+            } => {
+                assert_eq!(repo, "/mnt/usb/repo");
+                assert_eq!(password_file, "/root/restic.key");
+                assert_eq!(target, PathBuf::from("/mnt/target"));
+                assert_eq!(snapshot, "abc12345");
+                assert_eq!(meta_dir, "/opt/meta");
+                assert_eq!(boot_disk.as_deref(), Some("/dev/sda"));
+                assert_eq!(efi_dir, Some(PathBuf::from("/mnt/target/boot/efi")));
+                assert!(skip_bootloader);
+                assert!(dry_run);
+                assert!(yes);
+            }
+            _ => panic!("expected RestoreAlpine"),
+        }
+
+        // 8b. restore-alpine defaults
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-alpine",
+            "--repo",
+            "/repo",
+            "--password-file",
+            "/key",
+            "--target",
+            "/mnt/target",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::RestoreAlpine {
+                snapshot,
+                meta_dir,
+                skip_bootloader,
+                dry_run,
+                yes,
+                ..
+            } => {
+                assert_eq!(snapshot, "latest");
+                assert_eq!(meta_dir, "/var/backups/alpine-vault/meta");
+                assert!(!skip_bootloader);
+                assert!(!dry_run);
+                assert!(!yes);
+            }
+            _ => panic!("expected RestoreAlpine"),
+        }
+
+        // 9. restore-macos
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-macos",
+            "--repo",
+            "/Volumes/CloudDrive/repo",
+            "--password-file",
+            "/Users/admin/restic.key",
+            "--dest",
+            "/Users/admin/restore",
+            "--snapshot",
+            "deadbeef",
+            "--meta-dir",
+            "/custom/meta",
+            "--force-amd64",
+            "--no-start",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::RestoreMacos {
+                repo,
+                password_file,
+                dest,
+                snapshot,
+                meta_dir,
+                force_amd64,
+                no_start,
+                dry_run,
+            } => {
+                assert_eq!(repo, "/Volumes/CloudDrive/repo");
+                assert_eq!(password_file, "/Users/admin/restic.key");
+                assert_eq!(dest, PathBuf::from("/Users/admin/restore"));
+                assert_eq!(snapshot, "deadbeef");
+                assert_eq!(meta_dir.as_deref(), Some("/custom/meta"));
+                assert!(force_amd64);
+                assert!(no_start);
+                assert!(dry_run);
+            }
+            _ => panic!("expected RestoreMacos"),
+        }
+    }
+
+    #[test]
+    fn test_default_config_path_by_os() {
+        assert_eq!(
+            default_config_path(TargetOs::Alpine),
+            PathBuf::from("/etc/alpine-vault/config.toml")
+        );
+        assert_eq!(
+            default_config_path(TargetOs::Linux),
+            PathBuf::from("/etc/alpine-vault/config.toml")
+        );
+        assert_eq!(
+            default_config_path(TargetOs::Other),
+            PathBuf::from("/etc/alpine-vault/config.toml")
+        );
+        let mac_path = default_config_path(TargetOs::MacOs);
+        assert!(mac_path.ends_with(Path::new("alpine-vault").join("config.toml")));
+    }
+
+    #[test]
+    fn test_init_write_example_refuses_overwrite_without_force_and_config_check_exit_code() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("nested").join("config.toml");
+        let mock = MockRunner::new();
+
+        // First write succeeds
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "init",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--write-example",
+        ])
+        .unwrap();
+        execute(cli, &mock, TargetOs::Alpine).expect("write-example should succeed");
+        assert!(cfg_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&cfg_path).unwrap(),
+            config::example_toml(TargetOs::Alpine)
+        );
+
+        // Second write without --force fails (exit code 1)
+        let cli_dup = Cli::try_parse_from([
+            "alpine-vault",
+            "init",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--write-example",
+        ])
+        .unwrap();
+        let err = execute(cli_dup, &mock, TargetOs::Alpine).unwrap_err();
+        assert_eq!(err.exit_code(), 1);
+
+        // Write with --force succeeds
+        let cli_force = Cli::try_parse_from([
+            "alpine-vault",
+            "init",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--write-example",
+            "--force",
+        ])
+        .unwrap();
+        execute(cli_force, &mock, TargetOs::Alpine).expect("write-example --force should succeed");
+
+        // config check fails with exit code 2 because /etc/alpine-vault/restic.key doesn't exist
+        let cli_check = Cli::try_parse_from([
+            "alpine-vault",
+            "config",
+            "check",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let check_err = execute(cli_check, &mock, TargetOs::Alpine).unwrap_err();
+        assert_eq!(check_err.exit_code(), 2);
+        assert!(check_err.already_printed());
+    }
+
+    #[test]
+    fn test_alpine_restore_confirmation_requires_exact_yes() {
+        let opts = AlpineRestoreOptions {
+            repo: "/mnt/usb/repo".into(),
+            password_file: "/root/restic.key".into(),
+            target: PathBuf::from("/mnt/target"),
+            snapshot: "latest".into(),
+            meta_dir: DEFAULT_ALPINE_META_DIR.into(),
+            boot_disk: Some("/dev/sda".into()),
+            efi_dir: None,
+            skip_bootloader: false,
+            dry_run: false,
+            yes: false,
+        };
+
+        let mut out_ok = Vec::new();
+        let mut in_ok = Cursor::new(b"YES\n".as_slice());
+        assert!(prompt_alpine_restore_confirmation(&opts, &mut in_ok, &mut out_ok).unwrap());
+        let printed = String::from_utf8(out_ok).unwrap();
+        assert!(printed.contains("Type YES to proceed with full-system restore: "));
+        assert!(printed.contains("/mnt/target"));
+
+        let mut out_no = Vec::new();
+        let mut in_no = Cursor::new(b"yes\n".as_slice());
+        assert!(!prompt_alpine_restore_confirmation(&opts, &mut in_no, &mut out_no).unwrap());
+    }
+}

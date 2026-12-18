@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd LaunchAgent for alpine-vault weekly backups (every Sunday at 03:00).
+  Install:
+    sed "s|YOUR_USERNAME|$USER|g" deploy/com.alpine-vault.backup.plist > ~/Library/LaunchAgents/com.alpine-vault.backup.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpine-vault.backup.plist
+  Verify:
+    launchctl list | grep com.alpine-vault.backup
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.alpine-vault.backup</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/alpine-vault</string>
+        <string>backup</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Weekday</key>
+        <integer>0</integer>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/alpine-vault.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/alpine-vault.log</string>
+</dict>
+</plist>

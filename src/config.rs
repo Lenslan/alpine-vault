@@ -1708,6 +1708,42 @@ enabled = false
     }
 
     #[test]
+    fn test_disk_example_config_files_sync_and_validate_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        for (filename, os) in [
+            ("config.alpine.example.toml", TargetOs::Alpine),
+            ("config.macos.example.toml", TargetOs::MacOs),
+        ] {
+            let path = root.join(filename);
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read '{}': {e}", path.display()));
+            let normalized = raw.replace("\r\n", "\n");
+            assert_eq!(
+                normalized,
+                example_toml(os),
+                "{filename} on disk must match config::example_toml({os:?})"
+            );
+
+            let (cfg, report) = parse_and_validate_str(&normalized, os, false);
+            assert!(cfg.is_some(), "{filename} failed to parse");
+            assert_eq!(
+                report.error_count(),
+                0,
+                "{filename} had validation errors:\n{}",
+                report.format_human()
+            );
+            assert_eq!(
+                report.warn_count(),
+                0,
+                "{filename} had validation warnings:\n{}",
+                report.format_human()
+            );
+            assert!(report.is_ok(true));
+        }
+    }
+
+    #[test]
     fn test_restic_subset_and_prune_max_unused_validators() {
         // Valid restic subsets
         for ok in ["1%", "5%", "100%", "1/20", "5/5", "10K", "500m", "2G", "1t"] {

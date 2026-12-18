@@ -1,0 +1,28 @@
+# Multi-stage static musl cross-platform build for alpine-vault
+#
+# Build static x86_64 (linux/amd64) binary and export to ./dist/alpine-vault:
+#   docker buildx build --platform linux/amd64 --output type=local,dest=./dist -f Dockerfile.musl .
+#
+# Build static aarch64 (linux/arm64) binary and export to ./dist/alpine-vault:
+#   docker buildx build --platform linux/arm64 --output type=local,dest=./dist -f Dockerfile.musl .
+#
+# Verify static linking on target Alpine Linux host:
+#   file ./dist/alpine-vault
+#   ldd ./dist/alpine-vault   # should report "Not a valid dynamic program" / statically linked
+
+FROM rust:1.89-alpine AS builder
+
+RUN apk add --no-cache musl-dev
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+RUN cargo build --release --locked \
+    && strip target/release/alpine-vault
+
+FROM scratch AS export
+COPY --from=builder /src/target/release/alpine-vault /alpine-vault
+ENTRYPOINT ["/alpine-vault"]

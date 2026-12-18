@@ -1,0 +1,259 @@
+# alpine-vault 灾难恢复与跨平台迁移手册
+
+本文档面向真实故障与换机场景，提供可直接执行的恢复步骤。开始前请确保你持有离线保管的 Restic 加密密钥文件（如 `restic.key`），且已确认其权限为 `0600`。
+
+---
+
+## 1. Alpine → Alpine 物理机全盘 1:1 灾难恢复
+
+适用于原 Alpine Linux 物理机硬盘损坏、系统崩溃或整机更换同架构新硬件后的 1:1 还原。
+
+### 1.1 启动 Live ISO 并准备工具
+
+1. 使用 Alpine Linux Standard / Extended Live ISO（与源系统架构一致，如 `x86_64` 或 `aarch64`）启动目标机器。
+2. 配置网络并安装 `restic` 及常用磁盘工具：
+
+```sh
+setup-interfaces -a && rc-service networking start
+setup-apkrepos -1
+apk add --no-cache restic lsblk blkid e2fsprogs dosfstools parted
+```
+
+3. 将静态编译的 `alpine-vault` 二进制与离线密钥 `restic.key` 拷贝至 `/root/`：
+
+```sh
+chmod +x /root/alpine-vault
+chmod 600 /root/restic.key
+```
+
+### 1.2 分区、格式化并挂载目标磁盘
+
+以下以 UEFI 机器、目标盘 `/dev/sda`（EFI 分区 `/dev/sda1` + 根分区 `/dev/sda2`）为例；若为传统 BIOS 机器，按需划分 `/boot`（可选）与 `/` 即可。
+
+```sh
+# 1. 创建分区（示例：GPT + 512MiB EFI + 剩余空间作为 ext4 根分区）
+parted -s /dev/sda mklabel gpt \
+  mkpart ESP fat32 1MiB 513MiB \
+  set 1 esp on \
+  mkpart primary ext4 513MiB 100%
+
+# 2. 格式化
+mkfs.vfat -F32 /dev/sda1
+mkfs.ext4 -F /dev/sda2
+
+# 3. 挂载目标根目录与 EFI 分区
+mkdir -p /mnt/target
+mount /dev/sda2 /mnt/target
+mkdir -p /mnt/target/boot/efi
+mount /dev/sda1 /mnt/target/boot/efi
+```
+
+> 安全提示：`restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`。
+
+### 1.3 挂载 Restic 仓库（CloudDrive2 或 U 盘）
+
+- **方式 A（推荐，速度快）**：将已从百度网盘下载好仓库目录的移动硬盘/U 盘挂载至 `/mnt/usb`：
+
+```sh
+mkdir -p /mnt/usb
+mount -o ro /dev/sdb1 /mnt/usb
+# 仓库路径示例：/mnt/usb/alpine-vault/repo
+```
+
+- **方式 B（直接挂载 CloudDrive2）**：在 Live 环境中启动 CloudDrive2 并挂载至 `/mnt/clouddrive`，仓库路径为 `/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo`。
+
+### 1.4 预检与正式恢复
+
+1. 先执行 `--dry-run` 验证快照来源、架构匹配、目标挂载点 UUID 与 `fstab` 改写预览：
+
+```sh
+/root/alpine-vault restore-alpine \
+  --repo /mnt/usb/alpine-vault/repo \
+  --password-file /root/restic.key \
+  --target /mnt/target \
+  --snapshot latest \
+  --dry-run
+```
+
+2. 确认无误后执行正式恢复（不带 `--yes` 时会打印计划并要求手动输入大写的 `YES` 确认）：
+
+- **UEFI + GRUB 机器**：
+
+```sh
+/root/alpine-vault restore-alpine \
+  --repo /mnt/usb/alpine-vault/repo \
+  --password-file /root/restic.key \
+  --target /mnt/target \
+  --efi-dir /mnt/target/boot/efi
+```
+
+- **BIOS + GRUB 或 extlinux 机器**（需指定 `--boot-disk` 写入 MBR/引导扇区）：
+
+```sh
+/root/alpine-vault restore-alpine \
+  --repo /mnt/usb/alpine-vault/repo \
+  --password-file /root/restic.key \
+  --target /mnt/target \
+  --boot-disk /dev/sda
+```
+
+> `restore-alpine` 会自动完成：全盘文件还原、重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`、备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 重写 `/mnt/target/etc/fstab`、在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导。
+
+### 1.5 重启前检查与网卡核对
+
+1. 检查改写后的 `/mnt/target/etc/fstab`（特别是未自动匹配的 swap 或额外数据盘）：
+
+```sh
+cat /mnt/target/etc/fstab
+```
+
+2. 若更换了不同型号网卡，检查并按需调整 `/mnt/target/etc/network/interfaces` 中的网卡名（如 `eth0` / `enp*`）。
+3. 卸载并重启：
+
+```sh
+umount -R /mnt/target
+reboot
+```
+
+---
+
+## 2. Alpine → macOS 跨平台迁移恢复
+
+适用于将 Alpine Linux 服务器上的业务数据、Docker 容器/命名卷与数据库备份迁移至 Mac（Intel 或 Apple Silicon）接管运行。
+
+### 2.1 在 macOS 上准备依赖
+
+1. 安装 `restic` 与 Docker 运行时（Docker Desktop 或 OrbStack）：
+
+```sh
+brew install restic
+# 安装并启动 Docker Desktop 或 OrbStack 后确认守护进程可用：
+docker info
+```
+
+2. 准备好加密密钥文件并设置权限：
+
+```sh
+chmod 600 ~/.config/alpine-vault/restic.key
+```
+
+3. 确认 Restic 仓库路径（CloudDrive2 挂载路径如 `/Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo`，或外接移动硬盘路径）。
+
+### 2.2 预览与执行跨平台恢复
+
+1. 预检恢复范围与兼容性警告（不改动目标目录与 Docker）：
+
+```sh
+alpine-vault restore-macos \
+  --repo /Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo \
+  --password-file ~/.config/alpine-vault/restic.key \
+  --dest ~/alpine-restore \
+  --snapshot latest \
+  --dry-run
+```
+
+2. 执行恢复：
+
+```sh
+# Intel Mac，或所有镜像均已提供 arm64 多架构版本：
+alpine-vault restore-macos \
+  --repo /Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo \
+  --password-file ~/.config/alpine-vault/restic.key \
+  --dest ~/alpine-restore
+
+# Apple Silicon (M1/M2/M3/M4) 且部分 Alpine 容器仅有 amd64 镜像时，加入 --force-amd64：
+alpine-vault restore-macos \
+  --repo /Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo \
+  --password-file ~/.config/alpine-vault/restic.key \
+  --dest ~/alpine-restore \
+  --force-amd64
+```
+
+> 若希望先审阅生成的 `docker-compose.macos.yml` 再手动启动容器，可附加 `--no-start`。
+
+### 2.3 阅读迁移报告并完成原生服务与数据库恢复
+
+恢复完成后，打开 `~/alpine-restore/MIGRATION_REPORT.md`，按报告逐项收尾：
+
+1. **Docker 容器**：
+   - 工具已自动导入命名卷（优先从 `meta/docker/volume_archives/*.tar`，回退至 `fs/var/lib/docker/volumes/*/_data`）并生成路径重映射后的 `~/alpine-restore/docker-compose.macos.yml`。
+   - 留意报告中的兼容性警告（如 `network_mode: host`、`/dev/...` 设备透传、`/var/run/docker.sock`）。
+   - 手动启动或重建：`docker compose -f ~/alpine-restore/docker-compose.macos.yml up -d`。
+2. **原生服务与软件包**：
+   - 按报告中根据 `apk-world.txt` 自动映射的 `brew install ...` 命令安装 macOS 替代软件。
+   - 参考 `~/alpine-restore/fs/etc` 中的原配置（Nginx、PostgreSQL、MariaDB、定时任务等）迁移到本地 Homebrew 服务。
+3. **数据库逻辑备份（SQL Dump）**：
+   - 逻辑导出文件位于 `~/alpine-restore/meta/db_dumps/`，按实际数据库类型导入：
+
+```sh
+# MySQL / MariaDB
+mysql -u root -p < ~/alpine-restore/meta/db_dumps/mysql-all.sql
+
+# PostgreSQL
+psql -U postgres -f ~/alpine-restore/meta/db_dumps/postgres-all.sql
+
+# SQLite
+sqlite3 ~/restored.db < ~/alpine-restore/meta/db_dumps/app.sql
+```
+
+---
+
+## 3. macOS → macOS 新 Mac 换机还原
+
+当需要把一台 Mac 的 `alpine-vault` 备份还原到新 Mac 时，同样使用 `restore-macos` 子命令（工具会自动识别 `source_os = macos`）：
+
+```sh
+# 1. 恢复业务目录、元数据（含 Brewfile）以及 Docker 命名卷和 Compose 服务
+alpine-vault restore-macos \
+  --repo /Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo \
+  --password-file ~/.config/alpine-vault/restic.key \
+  --dest ~/macos-restore
+
+# 2. 一键恢复原机的 Homebrew Formulae / Casks / Taps
+brew bundle --file="$HOME/macos-restore/meta/Brewfile"
+```
+
+随后打开 `~/macos-restore/MIGRATION_REPORT.md`：
+- 将 `~/macos-restore/fs/Users/...` 中恢复的工作目录核对并移回目标位置；
+- 按报告中的 `brew services start ...` 与 `launchd` 清单恢复后台服务。
+
+---
+
+## 4. 极端应急逃生（无 `alpine-vault` 二进制）
+
+`alpine-vault` 使用 100% 标准的 Restic 仓库格式存储，不引入任何私有加密或专有封装。即使未来完全没有 `alpine-vault` 可执行文件，仅用官方 `restic` 客户端与你的 `restic.key` 即可在任意 Linux / macOS / Windows 机器上解密还原百度网盘仓库。
+
+### 4.1 查看快照列表
+
+```sh
+export RESTIC_REPOSITORY="/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
+# macOS 路径示例：export RESTIC_REPOSITORY="/Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo"
+export RESTIC_PASSWORD_FILE="/path/to/restic.key"
+
+restic snapshots
+```
+
+### 4.2 浏览快照文件并定向提取
+
+```sh
+# 列出最新快照中的所有路径（可搭配 grep 查找特定文件）
+restic ls latest | grep -E "manifest\.json|db_dumps|Brewfile"
+
+# 仅还原元数据目录（含清单、生成的 docker-compose.generated.yml、数据库 SQL dump、Brewfile）
+restic restore latest --target ./emergency-meta \
+  --include /var/backups/alpine-vault/meta
+
+# 定向还原指定业务目录或配置文件
+restic restore latest --target ./emergency-data \
+  --include /etc \
+  --include /srv/app
+```
+
+### 4.3 完整还原整个快照
+
+```sh
+mkdir -p ./emergency-full
+restic restore latest --target ./emergency-full
+```
+
+> 应急还原后，可在 `./emergency-meta/var/backups/alpine-vault/meta/` 中查阅 `manifest.json`、`system.json`、`host-services.json`、`apk-world.txt`、`Brewfile`、`db_dumps/` 与 `docker/docker-compose.generated.yml` 以辅助人工重建环境。

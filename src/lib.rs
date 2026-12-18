@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod cli;
 pub mod cloud_sync;
 pub mod config;
 pub mod doctor;
