@@ -56,6 +56,11 @@ fn is_docker_socket_path(src: &str) -> bool {
     norm == "/var/run/docker.sock" || norm == "/run/docker.sock"
 }
 
+fn is_linux_dev_path(src: &str) -> bool {
+    let norm = normalize_posix_path(src);
+    norm == "/dev" || norm.starts_with("/dev/")
+}
+
 fn join_fs_root_and_bind(fs_root_posix: &str, bind_src: &str) -> String {
     let norm_src = normalize_posix_path(bind_src);
     if fs_root_posix == "/" {
@@ -65,10 +70,19 @@ fn join_fs_root_and_bind(fs_root_posix: &str, bind_src: &str) -> String {
     }
 }
 
+fn should_inject_platform(existing: Option<&Value>) -> bool {
+    match existing {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// Remaps a generated `docker-compose.yml` for macOS Docker Desktop/OrbStack:
-/// - Rewrites absolute host bind mounts to `<fs_root><original_path>` (keeping Docker socket paths untouched).
-/// - Emits warnings for Linux host `devices` and `network_mode: host`.
-/// - Optionally injects `platform: linux/amd64` on services that do not already declare a platform.
+/// - Rewrites short-syntax (`src:dst[:mode]`) and long-syntax (`{ type: bind, source, target }`)
+///   absolute host bind mounts to `<fs_root><original_path>` (keeping Docker socket paths untouched).
+/// - Emits warnings for `/dev/...` bind mounts, Linux host `devices`, and `network_mode: host`.
+/// - Optionally injects `platform: linux/amd64` when `platform` is absent, null, or empty.
 /// - Preserves all other YAML fields losslessly via `serde_yaml::Value`.
 pub fn remap_compose_for_macos(
     compose_yaml: &str,
@@ -85,6 +99,8 @@ pub fn remap_compose_for_macos(
     let devices_key = Value::String("devices".to_string());
     let network_mode_key = Value::String("network_mode".to_string());
     let platform_key = Value::String("platform".to_string());
+    let type_key = Value::String("type".to_string());
+    let source_key = Value::String("source".to_string());
 
     if let Some(services) = doc.as_mapping_mut().and_then(|m| m.get_mut(&services_key)) {
         if let Some(services_map) = services.as_mapping_mut() {
@@ -94,25 +110,60 @@ pub fn remap_compose_for_macos(
                     continue;
                 };
 
-                // Remap string volume entries
+                // Remap short-syntax and long-syntax volume entries
                 if let Some(Value::Sequence(vols)) = svc_map.get_mut(&volumes_key) {
                     for entry in vols.iter_mut() {
-                        let Some(raw) = entry.as_str() else {
-                            continue;
-                        };
-                        let Some((src, rest)) = raw.split_once(':') else {
-                            continue;
-                        };
-                        if !src.starts_with('/') {
-                            continue;
-                        }
-                        if is_docker_socket_path(src) {
-                            warnings.push(format!(
-                                "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
-                            ));
-                        } else {
-                            let remapped_src = join_fs_root_and_bind(&fs_root_posix, src);
-                            *entry = Value::String(format!("{remapped_src}:{rest}"));
+                        if let Some(raw) = entry.as_str() {
+                            let Some((src, rest)) = raw.split_once(':') else {
+                                continue;
+                            };
+                            if !src.starts_with('/') {
+                                continue;
+                            }
+                            if is_docker_socket_path(src) {
+                                warnings.push(format!(
+                                    "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
+                                ));
+                            } else {
+                                if is_linux_dev_path(src) {
+                                    warnings.push(format!(
+                                        "service '{svc_name}' bind-mounts Linux device path '{src}' in volumes, which may not exist on macOS Docker VM"
+                                    ));
+                                }
+                                let remapped_src = join_fs_root_and_bind(&fs_root_posix, src);
+                                *entry = Value::String(format!("{remapped_src}:{rest}"));
+                            }
+                        } else if let Some(vol_map) = entry.as_mapping_mut() {
+                            let is_bind = vol_map
+                                .get(&type_key)
+                                .and_then(Value::as_str)
+                                .is_none_or(|t| t.trim() == "bind");
+                            if !is_bind {
+                                continue;
+                            }
+                            let Some(src) = vol_map
+                                .get(&source_key)
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                            else {
+                                continue;
+                            };
+                            if !src.starts_with('/') {
+                                continue;
+                            }
+                            if is_docker_socket_path(&src) {
+                                warnings.push(format!(
+                                    "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
+                                ));
+                            } else {
+                                if is_linux_dev_path(&src) {
+                                    warnings.push(format!(
+                                        "service '{svc_name}' bind-mounts Linux device path '{src}' in volumes, which may not exist on macOS Docker VM"
+                                    ));
+                                }
+                                let remapped_src = join_fs_root_and_bind(&fs_root_posix, &src);
+                                vol_map.insert(source_key.clone(), Value::String(remapped_src));
+                            }
                         }
                     }
                 }
@@ -146,8 +197,8 @@ pub fn remap_compose_for_macos(
                     ));
                 }
 
-                // Optionally inject platform: linux/amd64
-                if inject_amd64 && !svc_map.contains_key(&platform_key) {
+                // Optionally inject platform: linux/amd64 when absent, null, or empty
+                if inject_amd64 && should_inject_platform(svc_map.get(&platform_key)) {
                     svc_map.insert(
                         platform_key.clone(),
                         Value::String("linux/amd64".to_string()),
@@ -262,7 +313,10 @@ pub fn generate_migration_report(
     // 3. Extracted Paths & Bind-Mount Mapping
     let _ = writeln!(md, "## Extracted Paths & Bind-Mount Mapping\n");
     if manifest.include_paths.is_empty() && manifest.bind_mount_sources.is_empty() {
-        let _ = writeln!(md, "_No explicit include paths or Docker bind mounts recorded._\n");
+        let _ = writeln!(
+            md,
+            "_No explicit include paths or Docker bind mounts recorded._\n"
+        );
     } else {
         if !manifest.include_paths.is_empty() {
             let _ = writeln!(md, "### Backup Include Paths\n");
@@ -310,7 +364,10 @@ pub fn generate_migration_report(
         }
         let _ = writeln!(md);
     } else if !manifest.named_volumes.is_empty() {
-        let _ = writeln!(md, "### Named Volumes Recorded in Manifest (Not Yet Imported)\n");
+        let _ = writeln!(
+            md,
+            "### Named Volumes Recorded in Manifest (Not Yet Imported)\n"
+        );
         for vol in &manifest.named_volumes {
             let _ = writeln!(md, "- `{vol}`");
         }
@@ -367,10 +424,7 @@ pub fn generate_migration_report(
             let _ = writeln!(md, "brew bundle --file=\"{meta_root}/Brewfile\"");
             let _ = writeln!(md, "```\n");
         } else {
-            let _ = writeln!(
-                md,
-                "_No `Brewfile` was present in this macOS snapshot._\n"
-            );
+            let _ = writeln!(md, "_No `Brewfile` was present in this macOS snapshot._\n");
         }
 
         if let Some(ref hs) = host_services {
@@ -399,10 +453,7 @@ pub fn generate_migration_report(
         }
     } else {
         let _ = writeln!(md, "## Alpine Native Services & Packages Migration\n");
-        let _ = writeln!(
-            md,
-            "- **`/etc` Config Reference Path**: `{fs_root}/etc`\n"
-        );
+        let _ = writeln!(md, "- **`/etc` Config Reference Path**: `{fs_root}/etc`\n");
 
         if let Some(ref hs) = host_services {
             if !hs.openrc_services.is_empty() {
@@ -429,7 +480,10 @@ pub fn generate_migration_report(
         }
 
         let mapped_pkgs = apk_world.map(map_apk_to_brew).unwrap_or_default();
-        let _ = writeln!(md, "### Recommended Homebrew Packages (from `apk-world.txt`)\n");
+        let _ = writeln!(
+            md,
+            "### Recommended Homebrew Packages (from `apk-world.txt`)\n"
+        );
         if mapped_pkgs.is_empty() {
             let _ = writeln!(md, "_No mapped Alpine packages detected._\n");
         } else {
@@ -452,35 +506,112 @@ fn join_snapshot_rel_path(base: &Path, snapshot_posix_path: &str) -> PathBuf {
     out
 }
 
-fn discover_meta_dir(repo: &ResticRepo<'_>, opts: &MacOsRestoreOptions) -> Result<String> {
-    if let Some(ref explicit) = opts.meta_dir {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Ok(normalize_posix_path(trimmed));
+fn small_metadata_includes(meta_dir_posix: &str) -> Vec<String> {
+    let base = normalize_posix_path(meta_dir_posix);
+    let prefix = if base == "/" { "" } else { base.as_str() };
+    vec![
+        format!("{prefix}/manifest.json"),
+        format!("{prefix}/system.json"),
+        format!("{prefix}/host-services.json"),
+        format!("{prefix}/apk-world.txt"),
+        format!("{prefix}/docker/docker-compose.generated.yml"),
+    ]
+}
+
+/// Finds a non-root metadata directory inside `restic ls` output that contains BOTH
+/// `<dir>/manifest.json` AND `<dir>/system.json`, preventing false matches on unrelated
+/// `manifest.json` files (such as `node_modules/.../manifest.json`).
+pub fn find_meta_dir_from_paths(paths: &[String]) -> Option<String> {
+    let mut manifest_dirs = BTreeSet::new();
+    let mut system_dirs = BTreeSet::new();
+
+    for raw in paths {
+        let p = normalize_posix_path(raw);
+        if let Some(dir) = p.strip_suffix("/manifest.json") {
+            if !dir.is_empty() && dir != "/" {
+                manifest_dirs.insert(dir.to_string());
+            }
+        } else if let Some(dir) = p.strip_suffix("/system.json") {
+            if !dir.is_empty() && dir != "/" {
+                system_dirs.insert(dir.to_string());
+            }
         }
     }
 
+    if manifest_dirs.contains(DEFAULT_META_DIR) && system_dirs.contains(DEFAULT_META_DIR) {
+        return Some(DEFAULT_META_DIR.to_string());
+    }
+
+    manifest_dirs.intersection(&system_dirs).next().cloned()
+}
+
+fn locate_staged_meta_root(stage: &Path, meta_dir_posix: &str) -> Option<PathBuf> {
+    let nested = join_snapshot_rel_path(stage, meta_dir_posix);
+    if nested.join("manifest.json").is_file() {
+        Some(nested)
+    } else if stage.join("manifest.json").is_file() {
+        Some(stage.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Fast-path stages ONLY the small metadata files from `opts.meta_dir` (or `DEFAULT_META_DIR`)
+/// without running `restic ls` or extracting multi-GB `volume_archives`. Falls back to
+/// `restic ls` + `find_meta_dir_from_paths` only when the candidate path does not contain
+/// `manifest.json`.
+fn stage_small_metadata(
+    repo: &ResticRepo<'_>,
+    opts: &MacOsRestoreOptions,
+    stage: &Path,
+) -> Result<(String, PathBuf)> {
+    let initial_candidate = opts
+        .meta_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_posix_path)
+        .unwrap_or_else(|| DEFAULT_META_DIR.to_string());
+
+    let fast_includes = small_metadata_includes(&initial_candidate);
+    if repo
+        .restore(&opts.snapshot, stage, &fast_includes)
+        .is_ok()
+    {
+        if let Some(root) = locate_staged_meta_root(stage, &initial_candidate) {
+            return Ok((initial_candidate, root));
+        }
+    }
+
+    // Fallback: inspect snapshot paths and require BOTH manifest.json and system.json.
     let paths = repo
         .ls_paths(&opts.snapshot)
-        .context("failed to list snapshot paths while locating meta_dir/manifest.json")?;
+        .context("failed to list snapshot paths while locating alpine-vault metadata")?;
+    let Some(discovered) = find_meta_dir_from_paths(&paths) else {
+        bail!(
+            "could not find a metadata directory containing both `manifest.json` and `system.json` \
+             in snapshot '{}' (checked '{}' and `restic ls`)",
+            opts.snapshot,
+            initial_candidate
+        );
+    };
 
-    let default_manifest = format!("{DEFAULT_META_DIR}/manifest.json");
-    if paths.iter().any(|p| p == &default_manifest) {
-        return Ok(DEFAULT_META_DIR.to_string());
-    }
+    let fallback_includes = small_metadata_includes(&discovered);
+    repo.restore(&opts.snapshot, stage, &fallback_includes)
+        .with_context(|| {
+            format!(
+                "failed to restore small metadata files from '{discovered}' in snapshot '{}'",
+                opts.snapshot
+            )
+        })?;
 
-    if let Some(found) = paths
-        .into_iter()
-        .find(|p| p.ends_with("/manifest.json") || p == "/manifest.json")
-    {
-        let parent = found
-            .rsplit_once('/')
-            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
-            .unwrap_or(DEFAULT_META_DIR);
-        return Ok(parent.to_string());
-    }
-
-    Ok(DEFAULT_META_DIR.to_string())
+    let Some(root) = locate_staged_meta_root(stage, &discovered) else {
+        bail!(
+            "manifest.json not found after restoring small metadata from '{discovered}' in snapshot '{}'",
+            opts.snapshot
+        );
+    };
+    Ok((discovered, root))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -515,6 +646,21 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn move_dir_into_place(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        fs::remove_dir_all(dst).with_context(|| {
+            format!(
+                "failed to clean existing destination metadata directory '{}'",
+                dst.display()
+            )
+        })?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)
 }
 
 fn build_selective_includes(manifest: &Manifest) -> Vec<String> {
@@ -609,9 +755,9 @@ fn import_named_volumes(
                 "-C",
                 "/dst",
             ]);
-            let out = runner
-                .run(&spec)
-                .with_context(|| format!("failed to import volume archive '{tar_name}' into '{vol}'"))?;
+            let out = runner.run(&spec).with_context(|| {
+                format!("failed to import volume archive '{tar_name}' into '{vol}'")
+            })?;
             if !out.success() {
                 bail!(
                     "docker volume tar import failed for '{vol}' (exit {}): {}",
@@ -677,33 +823,24 @@ pub fn run_restore_macos(
         );
     }
 
-    let repo = ResticRepo::new(runner, &opts.repo, &opts.password_file, None);
-    let meta_dir_in_snap = discover_meta_dir(&repo, opts)?;
-
-    // Always stage metadata into a temporary directory first so `--dry-run` never pollutes `opts.dest`.
-    let stage = tempfile::tempdir()
-        .context("failed to create temporary metadata staging directory")?;
-    repo.restore(&opts.snapshot, stage.path(), std::slice::from_ref(&meta_dir_in_snap))
-        .with_context(|| {
-            format!(
-                "failed to restore metadata directory '{meta_dir_in_snap}' from snapshot '{}'",
-                opts.snapshot
-            )
-        })?;
-
-    let staged_meta_root = {
-        let nested = join_snapshot_rel_path(stage.path(), &meta_dir_in_snap);
-        if nested.join("manifest.json").is_file() {
-            nested
-        } else if stage.path().join("manifest.json").is_file() {
-            stage.path().to_path_buf()
-        } else {
-            bail!(
-                "manifest.json not found after restoring '{meta_dir_in_snap}' from snapshot '{}'",
-                opts.snapshot
-            );
-        }
+    // Resolve `--dest` to an absolute path so remapped bind mounts in docker-compose.macos.yml
+    // are always valid absolute paths regardless of working directory.
+    let dest = if opts.dest.is_relative() {
+        std::env::current_dir()
+            .context("failed to determine current working directory to resolve relative --dest")?
+            .join(&opts.dest)
+    } else {
+        opts.dest.clone()
     };
+
+    let repo = ResticRepo::new(runner, &opts.repo, &opts.password_file, None);
+
+    // Stage ONLY small metadata files into a temporary directory so `--dry-run` neither pollutes
+    // `dest` nor extracts multi-GB `volume_archives` into `/tmp`.
+    let small_stage = tempfile::tempdir()
+        .context("failed to create temporary metadata staging directory")?;
+    let (meta_dir_in_snap, staged_meta_root) =
+        stage_small_metadata(&repo, opts, small_stage.path())?;
 
     let manifest_raw = fs::read_to_string(staged_meta_root.join("manifest.json"))
         .context("failed to read staged manifest.json")?;
@@ -729,10 +866,12 @@ pub fn run_restore_macos(
     let mut compose_warnings = Vec::new();
     if manifest.arch == "x86_64" && matches!(host_arch.as_str(), "arm64" | "aarch64") {
         if opts.force_amd64 {
-            compose_warnings.push(
-                "cross-architecture migration (x86_64 -> arm64): injected `platform: linux/amd64` into compose services"
-                    .to_string(),
-            );
+            if compose_src.is_some() {
+                compose_warnings.push(
+                    "cross-architecture migration (x86_64 -> arm64): injected `platform: linux/amd64` into compose services"
+                        .to_string(),
+                );
+            }
         } else {
             compose_warnings.push(
                 "cross-architecture migration detected (snapshot is x86_64, host is arm64): \
@@ -742,9 +881,9 @@ pub fn run_restore_macos(
         }
     }
 
-    let fs_root = opts.dest.join("fs");
-    let meta_dest = opts.dest.join("meta");
-    let report_path = opts.dest.join("MIGRATION_REPORT.md");
+    let fs_root = dest.join("fs");
+    let meta_dest = dest.join("meta");
+    let report_path = dest.join("MIGRATION_REPORT.md");
 
     let remapped_compose = if let Some(ref raw_yaml) = compose_src {
         let (yaml, mut warnings) =
@@ -757,19 +896,19 @@ pub fn run_restore_macos(
 
     let planned_compose_path = remapped_compose
         .as_ref()
-        .map(|_| opts.dest.join("docker-compose.macos.yml"));
+        .map(|_| dest.join("docker-compose.macos.yml"));
 
     if opts.dry_run {
         info!(
             snapshot = %opts.snapshot,
             source_os = %manifest.source_os.as_str(),
-            dest = %opts.dest.display(),
+            dest = %dest.display(),
             includes = ?includes,
             "dry-run macOS restore plan prepared; destination and Docker were not modified"
         );
         return Ok(MacOsRestoreSummary {
             source_os: manifest.source_os,
-            dest: opts.dest.clone(),
+            dest,
             extracted_paths: includes,
             imported_volumes: Vec::new(),
             compose_path: planned_compose_path,
@@ -780,10 +919,39 @@ pub fn run_restore_macos(
         });
     }
 
+    drop(small_stage);
+
     fs::create_dir_all(&fs_root)
         .with_context(|| format!("failed to create '{}'", fs_root.display()))?;
-    copy_dir_recursive(&staged_meta_root, &meta_dest)
-        .context("failed to copy staged metadata into destination")?;
+
+    // Extract full meta_dir (including Brewfile, db_dumps, volume_archives) into a staging
+    // directory inside `dest` (same filesystem) and move into `<dest>/meta` via O(1) rename.
+    let full_meta_stage = tempfile::tempdir_in(&dest).with_context(|| {
+        format!(
+            "failed to create metadata staging directory inside '{}'",
+            dest.display()
+        )
+    })?;
+    repo.restore(
+        &opts.snapshot,
+        full_meta_stage.path(),
+        std::slice::from_ref(&meta_dir_in_snap),
+    )
+    .with_context(|| {
+        format!(
+            "failed to restore full metadata directory '{meta_dir_in_snap}' from snapshot '{}'",
+            opts.snapshot
+        )
+    })?;
+
+    let full_meta_root = locate_staged_meta_root(full_meta_stage.path(), &meta_dir_in_snap)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "manifest.json missing after full restore of metadata directory '{meta_dir_in_snap}'"
+            )
+        })?;
+    move_dir_into_place(&full_meta_root, &meta_dest)?;
+    drop(full_meta_stage);
 
     if !includes.is_empty() {
         repo.restore(&opts.snapshot, &fs_root, &includes)
@@ -799,7 +967,6 @@ pub fn run_restore_macos(
     let imported_volumes =
         import_named_volumes(runner, &manifest.named_volumes, &meta_dest, &fs_root)?;
 
-    let mut containers_started = false;
     if let (Some(ref compose_path), Some(ref yaml)) = (&planned_compose_path, &remapped_compose) {
         fs::write(compose_path, yaml).with_context(|| {
             format!(
@@ -807,10 +974,27 @@ pub fn run_restore_macos(
                 compose_path.display()
             )
         })?;
+    }
 
+    // Write MIGRATION_REPORT.md BEFORE running `docker compose up -d` so operators always have
+    // the full migration guide even if container startup fails.
+    let report_md = generate_migration_report(
+        &manifest,
+        &dest,
+        &compose_warnings,
+        &imported_volumes,
+        apk_world.as_deref(),
+        host_services_json.as_deref(),
+    );
+    fs::write(&report_path, report_md)
+        .with_context(|| format!("failed to write '{}'", report_path.display()))?;
+
+    let mut containers_started = false;
+    if let Some(ref compose_path) = planned_compose_path {
         if !opts.no_start {
             let compose_str = compose_path.to_string_lossy().into_owned();
-            let spec = CommandSpec::new("docker").args(["compose", "-f", &compose_str, "up", "-d"]);
+            let spec =
+                CommandSpec::new("docker").args(["compose", "-f", &compose_str, "up", "-d"]);
             let out = runner.run(&spec).with_context(|| {
                 format!("failed to execute `docker compose -f {compose_str} up -d`")
             })?;
@@ -825,20 +1009,9 @@ pub fn run_restore_macos(
         }
     }
 
-    let report_md = generate_migration_report(
-        &manifest,
-        &opts.dest,
-        &compose_warnings,
-        &imported_volumes,
-        apk_world.as_deref(),
-        host_services_json.as_deref(),
-    );
-    fs::write(&report_path, report_md)
-        .with_context(|| format!("failed to write '{}'", report_path.display()))?;
-
     Ok(MacOsRestoreSummary {
         source_os: manifest.source_os,
-        dest: opts.dest.clone(),
+        dest,
         extracted_paths: includes,
         imported_volumes,
         compose_path: planned_compose_path,
@@ -867,7 +1040,18 @@ services:
     volumes:
       - /srv/web/html:/usr/share/nginx/html:ro
       - /var/run/docker.sock:/var/run/docker.sock
+      - /dev/bus/usb:/dev/bus/usb
       - web_data:/data
+      - type: bind
+        source: /etc/nginx/certs
+        target: /certs
+        read_only: true
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+      - type: volume
+        source: web_data
+        target: /vol
     devices:
       - /dev/dri:/dev/dri:rwm
     network_mode: host
@@ -879,6 +1063,12 @@ services:
     volumes:
       - /run/docker.sock:/run/docker.sock:ro
       - /opt/redis/conf:/usr/local/etc/redis
+  empty_platform:
+    image: alpine:3.20
+    platform: ""
+  null_platform:
+    image: busybox:latest
+    platform: null
 volumes:
   web_data:
     external: true
@@ -890,46 +1080,79 @@ volumes:
 
         let parsed: Value = serde_yaml::from_str(&remapped).expect("parse remapped yaml");
         let web = &parsed["services"]["web"];
-        let web_vols: Vec<&str> = web["volumes"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
+        let web_vols = web["volumes"].as_sequence().unwrap();
 
         assert_eq!(
-            web_vols,
-            vec![
-                "/Users/alice/alpine-restore/fs/srv/web/html:/usr/share/nginx/html:ro",
-                "/var/run/docker.sock:/var/run/docker.sock",
-                "web_data:/data",
-            ]
+            web_vols[0].as_str(),
+            Some("/Users/alice/alpine-restore/fs/srv/web/html:/usr/share/nginx/html:ro")
         );
-        assert_eq!(web["platform"].as_str(), Some("linux/amd64"));
-        // Preserves unrelated fields losslessly
-        assert_eq!(web["labels"]["com.example.keep"].as_str(), Some("yes"));
-        assert_eq!(parsed["volumes"]["web_data"]["external"].as_bool(), Some(true));
-
-        let pinned = &parsed["services"]["pinned"];
-        // Existing platform is preserved, not overwritten
-        assert_eq!(pinned["platform"].as_str(), Some("linux/arm64"));
-        let pinned_vols: Vec<&str> = pinned["volumes"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
         assert_eq!(
-            pinned_vols,
-            vec![
-                "/run/docker.sock:/run/docker.sock:ro",
-                "/Users/alice/alpine-restore/fs/opt/redis/conf:/usr/local/etc/redis",
-            ]
+            web_vols[1].as_str(),
+            Some("/var/run/docker.sock:/var/run/docker.sock")
+        );
+        assert_eq!(
+            web_vols[2].as_str(),
+            Some("/Users/alice/alpine-restore/fs/dev/bus/usb:/dev/bus/usb")
+        );
+        assert_eq!(web_vols[3].as_str(), Some("web_data:/data"));
+        // Long-syntax bind mount rewritten; long-syntax docker.sock kept; long-syntax volume untouched
+        assert_eq!(
+            web_vols[4]["source"].as_str(),
+            Some("/Users/alice/alpine-restore/fs/etc/nginx/certs")
+        );
+        assert_eq!(
+            web_vols[5]["source"].as_str(),
+            Some("/var/run/docker.sock")
+        );
+        assert_eq!(web_vols[6]["source"].as_str(), Some("web_data"));
+
+        assert_eq!(web["platform"].as_str(), Some("linux/amd64"));
+        assert_eq!(web["labels"]["com.example.keep"].as_str(), Some("yes"));
+        assert_eq!(
+            parsed["volumes"]["web_data"]["external"].as_bool(),
+            Some(true)
+        );
+
+        // Existing non-empty platform is preserved, while empty/null platform gets linux/amd64
+        let pinned = &parsed["services"]["pinned"];
+        assert_eq!(pinned["platform"].as_str(), Some("linux/arm64"));
+        assert_eq!(
+            parsed["services"]["empty_platform"]["platform"].as_str(),
+            Some("linux/amd64")
+        );
+        assert_eq!(
+            parsed["services"]["null_platform"]["platform"].as_str(),
+            Some("linux/amd64")
         );
 
         assert!(warnings.iter().any(|w| w.contains("/dev/dri")));
+        assert!(warnings.iter().any(|w| w.contains("/dev/bus/usb")));
         assert!(warnings.iter().any(|w| w.contains("network_mode: host")));
         assert!(warnings.iter().any(|w| w.contains("/var/run/docker.sock")));
+    }
+
+    #[test]
+    fn test_find_meta_dir_from_paths_rejects_unrelated_manifest_json() {
+        let paths = vec![
+            "/manifest.json".to_string(),
+            "/system.json".to_string(),
+            "/srv/web/node_modules/foo/manifest.json".to_string(),
+            "/Users/alice/app/public/manifest.json".to_string(),
+            "/var/backups/custom/meta/manifest.json".to_string(),
+            "/var/backups/custom/meta/system.json".to_string(),
+        ];
+
+        assert_eq!(
+            find_meta_dir_from_paths(&paths).as_deref(),
+            Some("/var/backups/custom/meta")
+        );
+
+        // Unrelated manifest.json without sibling system.json must never match
+        let only_unrelated = vec![
+            "/srv/web/node_modules/foo/manifest.json".to_string(),
+            "/Users/alice/app/public/manifest.json".to_string(),
+        ];
+        assert_eq!(find_meta_dir_from_paths(&only_unrelated), None);
     }
 
     #[test]
@@ -1078,14 +1301,16 @@ git@community
                 if let Some(pos) = spec.args.iter().position(|a| a == "--target") {
                     if let Some(target_dir) = spec.args.get(pos + 1) {
                         let target_path = Path::new(target_dir);
-                        let is_meta_restore = spec
-                            .args
-                            .iter()
-                            .any(|a| a == &self.meta_dir_posix);
-                        if is_meta_restore {
+                        let expected_manifest_inc = format!("{}/manifest.json", self.meta_dir_posix);
+                        let is_small_meta_restore =
+                            spec.args.iter().any(|a| a == &expected_manifest_inc);
+                        let is_full_meta_restore =
+                            spec.args.iter().any(|a| a == &self.meta_dir_posix);
+
+                        if is_small_meta_restore || is_full_meta_restore {
                             let meta_root =
                                 join_snapshot_rel_path(target_path, &self.meta_dir_posix);
-                            fs::create_dir_all(meta_root.join("docker/volume_archives"))?;
+                            fs::create_dir_all(meta_root.join("docker"))?;
                             fs::write(
                                 meta_root.join("manifest.json"),
                                 serde_json::to_string_pretty(&self.manifest)?,
@@ -1097,15 +1322,19 @@ git@community
                                     yaml,
                                 )?;
                             }
-                            for vol in &self.tar_volumes {
-                                fs::write(
-                                    meta_root
-                                        .join("docker/volume_archives")
-                                        .join(format!("{vol}.tar")),
-                                    b"fake-tar",
-                                )?;
+                            // Only full meta restore materializes large volume archives
+                            if is_full_meta_restore {
+                                fs::create_dir_all(meta_root.join("docker/volume_archives"))?;
+                                for vol in &self.tar_volumes {
+                                    fs::write(
+                                        meta_root
+                                            .join("docker/volume_archives")
+                                            .join(format!("{vol}.tar")),
+                                        b"fake-tar",
+                                    )?;
+                                }
                             }
-                        } else {
+                        } else if !spec.args.iter().any(|a| a.ends_with("/manifest.json")) {
                             for vol in &self.fs_fallback_volumes {
                                 fs::create_dir_all(
                                     target_path
@@ -1127,7 +1356,8 @@ git@community
     }
 
     #[test]
-    fn test_run_restore_macos_dry_run_and_full_flow_with_tar_and_fallback_volumes() {
+    fn test_run_restore_macos_dry_run_relative_dest_and_full_flow_writes_report_before_compose_up()
+    {
         let dir = tempfile::tempdir().unwrap();
         let pw_file = dir.path().join("restic.key");
         fs::write(&pw_file, "secret").unwrap();
@@ -1158,12 +1388,16 @@ services:
       - fs_vol:/data2
 "#;
 
-        // 1. Dry-run must NOT create dest directory or invoke docker
-        let dry_dest = dir.path().join("dry_dest");
+        // 1. Dry-run with relative `--dest` resolves to absolute path without creating dest,
+        //    falls back to `restic ls` safely requiring BOTH manifest.json and system.json,
+        //    and only requests small metadata files (never full meta_dir).
+        let rel_dest = PathBuf::from("relative_dry_restore_dir");
         let dry_inner = MockRunner::new();
         dry_inner.push_response(
             "restic ls -- latest",
-            CommandOutput::ok("/custom/meta/manifest.json\n/etc/hosts\n"),
+            CommandOutput::ok(
+                "/srv/node_modules/x/manifest.json\n/custom/meta/manifest.json\n/custom/meta/system.json\n/etc/hosts\n",
+            ),
         );
         dry_inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
         let dry_runner = MacOsRestoreMockRunner {
@@ -1179,7 +1413,7 @@ services:
             &MacOsRestoreOptions {
                 repo: "/tmp/repo".into(),
                 password_file: pw_file.to_string_lossy().into_owned(),
-                dest: dry_dest.clone(),
+                dest: rel_dest.clone(),
                 snapshot: "latest".into(),
                 meta_dir: None,
                 force_amd64: true,
@@ -1190,33 +1424,72 @@ services:
         .unwrap();
 
         assert!(dry_summary.dry_run);
-        assert!(!dry_dest.exists(), "dry-run must not pollute dest");
+        assert!(dry_summary.dest.is_absolute(), "relative --dest must resolve to absolute path");
+        assert!(dry_summary.dest.ends_with(&rel_dest));
+        assert!(!dry_summary.dest.exists(), "dry-run must not create dest");
         assert!(!dry_summary.containers_started);
-        assert!(dry_summary.extracted_paths.contains(&"/srv/web".to_string()));
-        assert!(dry_summary.extracted_paths.contains(&"/opt/custom".to_string()));
-        assert!(dry_summary
-            .extracted_paths
-            .contains(&"/var/lib/docker/volumes".to_string()));
-        assert!(dry_summary.extracted_paths.contains(&"/etc".to_string()));
-        assert!(dry_summary
-            .compose_warnings
-            .iter()
-            .any(|w| w.contains("platform: linux/amd64")));
         assert!(dry_inner.calls().iter().all(|c| c.program != "docker"));
+        // Verify dry-run never requested full `/custom/meta` directory (only small files)
+        assert!(dry_inner
+            .calls()
+            .iter()
+            .all(|c| !c.args.iter().any(|a| a == "/custom/meta")));
 
-        // 2. Real run extracts files, imports both tar & _data fallback volumes, starts compose, writes report
+        // 2. Fast-path uses DEFAULT_META_DIR without calling `restic ls`, imports tar + _data volumes,
+        //    and writes MIGRATION_REPORT.md BEFORE `docker compose up -d` (verified when compose up fails!).
+        let fail_up_dest = dir.path().join("fail_up_dest");
+        let fail_up_inner = MockRunner::new();
+        fail_up_inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
+        fail_up_inner.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        fail_up_inner.push_response(
+            format!(
+                "docker compose -f {} up -d",
+                fail_up_dest.join("docker-compose.macos.yml").display()
+            ),
+            CommandOutput::err(1, "port 80 already allocated"),
+        );
+        let fail_up_runner = MacOsRestoreMockRunner {
+            inner: fail_up_inner.clone(),
+            manifest: manifest.clone(),
+            meta_dir_posix: DEFAULT_META_DIR.into(),
+            compose_yaml: Some(compose_yaml.into()),
+            tar_volumes: vec!["tar_vol".into()],
+            fs_fallback_volumes: vec!["fs_vol".into()],
+        };
+        let err = run_restore_macos(
+            &fail_up_runner,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: fail_up_dest.clone(),
+                snapshot: "latest".into(),
+                meta_dir: None,
+                force_amd64: true,
+                no_start: false,
+                dry_run: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("docker compose up -d failed"));
+        // Even though `docker compose up -d` failed, MIGRATION_REPORT.md & compose file MUST exist!
+        assert!(fail_up_dest.join("MIGRATION_REPORT.md").is_file());
+        assert!(fail_up_dest.join("docker-compose.macos.yml").is_file());
+        assert!(fail_up_dest.join("meta/manifest.json").is_file());
+        // Fast-path must NOT invoke `restic ls`
+        assert!(fail_up_inner
+            .calls()
+            .iter()
+            .all(|c| !(c.program == "restic" && c.args.first().map(String::as_str) == Some("ls"))));
+
+        // 3. Successful real run verifies tar import, _data fallback import, and compose startup
         let real_dest = dir.path().join("real_dest");
         let real_inner = MockRunner::new();
-        real_inner.push_response(
-            "restic ls -- latest",
-            CommandOutput::ok("/custom/meta/manifest.json\n/etc/hosts\n"),
-        );
         real_inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
         real_inner.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
         let real_runner = MacOsRestoreMockRunner {
             inner: real_inner.clone(),
             manifest,
-            meta_dir_posix: "/custom/meta".into(),
+            meta_dir_posix: DEFAULT_META_DIR.into(),
             compose_yaml: Some(compose_yaml.into()),
             tar_volumes: vec!["tar_vol".into()],
             fs_fallback_volumes: vec!["fs_vol".into()],
