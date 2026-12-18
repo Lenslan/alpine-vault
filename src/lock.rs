@@ -1,0 +1,254 @@
+use anyhow::{anyhow, bail, Context, Result};
+use fs2::FileExt;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Exclusive RAII advisory file lock preventing concurrent `alpine-vault` runs.
+#[derive(Debug)]
+pub struct FileLock {
+    file: File,
+    path: PathBuf,
+}
+
+enum LockAttemptError {
+    Contended(PathBuf),
+    Io(io::Error),
+}
+
+fn is_lock_contended(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    err.raw_os_error().is_some() && err.raw_os_error() == contended.raw_os_error()
+}
+
+fn try_acquire_at(path: &Path) -> std::result::Result<FileLock, LockAttemptError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(LockAttemptError::Io)?;
+        }
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(LockAttemptError::Io)?;
+
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(FileLock {
+            file,
+            path: path.to_path_buf(),
+        }),
+        Err(err) if is_lock_contended(&err) => {
+            Err(LockAttemptError::Contended(path.to_path_buf()))
+        }
+        Err(err) => Err(LockAttemptError::Io(err)),
+    }
+}
+
+impl FileLock {
+    /// Acquires an exclusive lock at `primary`, falling back to `fallback` only if `primary`
+    /// cannot be created or opened (e.g., due to permission or missing parent directory errors).
+    ///
+    /// If the lock is already held by another process, returns an error immediately without
+    /// falling back.
+    pub fn acquire(primary: &Path, fallback: &Path) -> Result<Self> {
+        match try_acquire_at(primary) {
+            Ok(lock) => Ok(lock),
+            Err(LockAttemptError::Contended(p)) => {
+                bail!(
+                    "another alpine-vault instance is already running (lock held: {})",
+                    p.display()
+                );
+            }
+            Err(LockAttemptError::Io(primary_err)) => {
+                tracing::debug!(
+                    primary = %primary.display(),
+                    fallback = %fallback.display(),
+                    error = %primary_err,
+                    "failed to open primary lock path, falling back"
+                );
+                match try_acquire_at(fallback) {
+                    Ok(lock) => Ok(lock),
+                    Err(LockAttemptError::Contended(p)) => {
+                        bail!(
+                            "another alpine-vault instance is already running (lock held: {})",
+                            p.display()
+                        );
+                    }
+                    Err(LockAttemptError::Io(fallback_err)) => Err(anyhow!(
+                        "failed to acquire lock at primary '{}' ({primary_err}) and fallback '{}' ({fallback_err})",
+                        primary.display(),
+                        fallback.display()
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Returns the filesystem path of the acquired lock file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Thread-safe cooperative cancellation flag driven by OS signals (SIGINT/SIGTERM).
+#[derive(Debug, Clone, Default)]
+pub struct ShutdownFlag(Arc<AtomicBool>);
+
+impl ShutdownFlag {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn request(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Installs a process-wide Ctrl-C / termination signal handler wired to a shared
+    /// `ShutdownFlag`. Safe to call more than once (subsequent calls reuse the same flag).
+    pub fn install_signal_handler() -> Result<ShutdownFlag> {
+        static GLOBAL_FLAG: OnceLock<ShutdownFlag> = OnceLock::new();
+        if let Some(existing) = GLOBAL_FLAG.get() {
+            return Ok(existing.clone());
+        }
+
+        let flag = ShutdownFlag::new();
+        let flag_for_handler = flag.clone();
+        match ctrlc::set_handler(move || {
+            flag_for_handler.request();
+        }) {
+            Ok(()) => {}
+            Err(ctrlc::Error::MultipleHandlers) => {
+                tracing::debug!("signal handler was already installed; reusing ShutdownFlag");
+            }
+            Err(err) => {
+                return Err(err).context("failed to install termination signal handler");
+            }
+        }
+
+        let _ = GLOBAL_FLAG.set(flag.clone());
+        Ok(GLOBAL_FLAG.get().cloned().unwrap_or(flag))
+    }
+}
+
+/// Returns available disk space in GiB for the filesystem containing `path`.
+///
+/// If `path` does not yet exist, walks up to the nearest existing ancestor directory.
+pub fn available_space_gib(path: &Path) -> Result<u64> {
+    let mut current: Option<&Path> = Some(path);
+    let existing = loop {
+        match current {
+            Some(p) if p.exists() => break p,
+            Some(p) => current = p.parent().filter(|parent| !parent.as_os_str().is_empty()),
+            None => {
+                bail!(
+                    "could not find an existing ancestor directory for '{}'",
+                    path.display()
+                );
+            }
+        }
+    };
+
+    let bytes = fs2::available_space(existing).with_context(|| {
+        format!(
+            "failed to query available disk space for '{}'",
+            existing.display()
+        )
+    })?;
+
+    Ok(bytes / (1024 * 1024 * 1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_file_lock_prevents_concurrent_acquisition_and_releases_on_drop() {
+        let dir = tempdir().expect("create tempdir");
+        let primary = dir.path().join("alpine-vault.lock");
+        let fallback = dir.path().join("fallback.lock");
+
+        let lock = FileLock::acquire(&primary, &fallback).expect("first lock should succeed");
+        assert_eq!(lock.path(), primary.as_path());
+
+        // Second acquisition must fail with contention error and MUST NOT fall back.
+        let err = FileLock::acquire(&primary, &fallback)
+            .expect_err("second concurrent lock should fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("another alpine-vault instance is already running"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            !fallback.exists(),
+            "fallback lock must not be created when primary lock is contended"
+        );
+
+        // Dropping releases the lock so a subsequent acquisition succeeds.
+        drop(lock);
+        let reacquired =
+            FileLock::acquire(&primary, &fallback).expect("lock should succeed after drop");
+        assert_eq!(reacquired.path(), primary.as_path());
+    }
+
+    #[test]
+    fn test_available_space_gib_succeeds_on_tempdir() {
+        let dir = tempdir().expect("create tempdir");
+        let existing_gib =
+            available_space_gib(dir.path()).expect("available space on existing dir");
+
+        // Non-existent nested path walks up to tempdir.
+        let nested = dir.path().join("does").join("not").join("exist").join("repo");
+        let nested_gib =
+            available_space_gib(&nested).expect("available space via existing ancestor");
+
+        // Both are on the same filesystem so values should match (or be within 1 GiB).
+        assert!(existing_gib.abs_diff(nested_gib) <= 1);
+    }
+
+    #[test]
+    fn test_shutdown_flag_toggle_and_clone() {
+        let flag = ShutdownFlag::new();
+        let cloned = flag.clone();
+        assert!(!flag.is_requested());
+        assert!(!cloned.is_requested());
+
+        flag.request();
+        assert!(flag.is_requested());
+        assert!(cloned.is_requested());
+    }
+
+    #[test]
+    fn test_file_lock_falls_back_when_primary_cannot_be_opened() {
+        let dir = tempdir().expect("create tempdir");
+        // Create a regular file at `blocker`, so `blocker/alpine-vault.lock` cannot be opened.
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let primary = blocker.join("alpine-vault.lock");
+        let fallback = dir.path().join("fallback.lock");
+
+        let lock = FileLock::acquire(&primary, &fallback).expect("fallback lock should succeed");
+        assert_eq!(lock.path(), fallback.as_path());
+        assert!(fallback.exists());
+    }
+}
