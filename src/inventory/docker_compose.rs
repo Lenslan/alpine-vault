@@ -453,7 +453,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
     })
 }
 
-fn validate_docker_volume_name(name: &str) -> Result<()> {
+pub(crate) fn validate_docker_volume_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("Docker volume name must not be empty");
     }
@@ -473,7 +473,7 @@ fn validate_docker_volume_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_archive_stem(name: &str) -> String {
+pub(crate) fn sanitize_archive_stem(name: &str) -> String {
     let mut sanitized: String = name
         .chars()
         .map(|c| {

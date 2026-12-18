@@ -7,4 +7,6 @@ pub mod lock;
 pub mod platform;
 pub mod quiesce;
 pub mod repo;
+pub mod restore_alpine;
+pub mod restore_macos;
 pub mod runner;
