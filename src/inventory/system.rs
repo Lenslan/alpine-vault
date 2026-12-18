@@ -30,9 +30,17 @@ pub struct SystemInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostServicesInventory {
     pub openrc_services: Vec<String>,
+    #[serde(default)]
+    pub local_d_scripts: Vec<String>,
     pub brew_services: Vec<String>,
     pub launchd_plists: Vec<String>,
     pub crontabs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaunchdServiceEntry {
+    pub path: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,10 +159,23 @@ fn probe_linux_bootloader() -> BootloaderInfo {
     BootloaderInfo { firmware, kind }
 }
 
-fn collect_linux_crontabs(runner: &dyn CommandRunner) -> Vec<String> {
+fn collect_local_d_scripts_from(dir: &Path) -> Vec<String> {
+    let mut scripts = BTreeSet::new();
+    if let Ok(read_dir) = fs::read_dir(dir) {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                scripts.insert(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    scripts.into_iter().collect()
+}
+
+fn collect_linux_crontabs_from(runner: &dyn CommandRunner, crontabs_dir: &Path) -> Vec<String> {
     let mut entries = BTreeSet::new();
 
-    if let Ok(read_dir) = fs::read_dir("/etc/crontabs") {
+    if let Ok(read_dir) = fs::read_dir(crontabs_dir) {
         for entry in read_dir.flatten() {
             let path = entry.path();
             if path.is_file() {
@@ -174,11 +195,13 @@ fn collect_linux_crontabs(runner: &dyn CommandRunner) -> Vec<String> {
         }
     }
 
-    if let Some(stdout) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
-        for line in stdout.lines() {
-            let t = line.trim();
-            if !t.is_empty() && !t.starts_with('#') {
-                entries.insert(t.to_string());
+    if entries.is_empty() {
+        if let Some(stdout) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
+            for line in stdout.lines() {
+                let t = line.trim();
+                if !t.is_empty() && !t.starts_with('#') {
+                    entries.insert(t.to_string());
+                }
             }
         }
     }
@@ -186,7 +209,49 @@ fn collect_linux_crontabs(runner: &dyn CommandRunner) -> Vec<String> {
     entries.into_iter().collect()
 }
 
-fn collect_macos_launchd_plists() -> Vec<String> {
+fn parse_plist_label(content: &str) -> Option<String> {
+    let key_tag = "<key>Label</key>";
+    let idx = content.find(key_tag)?;
+    let after_key = content[idx + key_tag.len()..].trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let end = after_open.find("</string>")?;
+    let label = after_open[..end].trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn extract_plist_label(path: &Path) -> String {
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Some(label) = parse_plist_label(&content) {
+            return label;
+        }
+    }
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn collect_launchd_services_from(search_dirs: &[PathBuf]) -> Vec<LaunchdServiceEntry> {
+    let mut paths = BTreeSet::new();
+    for dir in search_dirs {
+        if let Ok(read_dir) = fs::read_dir(dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("plist") {
+                    paths.insert(p);
+                }
+            }
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| LaunchdServiceEntry {
+            label: extract_plist_label(&p),
+            path: p.to_string_lossy().to_string(),
+        })
+        .collect()
+}
+
+fn collect_macos_launchd_services() -> Vec<LaunchdServiceEntry> {
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
@@ -195,19 +260,7 @@ fn collect_macos_launchd_plists() -> Vec<String> {
     }
     search_dirs.push(PathBuf::from("/Library/LaunchAgents"));
     search_dirs.push(PathBuf::from("/Library/LaunchDaemons"));
-
-    let mut plists = BTreeSet::new();
-    for dir in search_dirs {
-        if let Ok(read_dir) = fs::read_dir(&dir) {
-            for entry in read_dir.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("plist") {
-                    plists.insert(p.to_string_lossy().to_string());
-                }
-            }
-        }
-    }
-    plists.into_iter().collect()
+    collect_launchd_services_from(&search_dirs)
 }
 
 /// Collects host OS, package/service, and Docker inventory into `meta_dir` and returns the
@@ -293,16 +346,22 @@ pub fn collect_inventory(
 
             let blkid = run_stdout_opt(runner, &CommandSpec::new("blkid")).unwrap_or_default();
             let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+            let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+            let bl = probe_linux_bootloader();
             write_json_pretty(
                 &meta_dir.join("disks.json"),
                 &json!({
                     "blkid": blkid,
                     "fstab": fstab,
+                    "mounts": mounts,
+                    "bootloader": &bl,
                 }),
             )?;
 
-            bootloader = Some(probe_linux_bootloader());
-            host_services.crontabs = collect_linux_crontabs(runner);
+            bootloader = Some(bl);
+            host_services.local_d_scripts = collect_local_d_scripts_from(Path::new("/etc/local.d"));
+            host_services.crontabs =
+                collect_linux_crontabs_from(runner, Path::new("/etc/crontabs"));
         }
         TargetOs::MacOs => {
             os_release = run_stdout_opt(runner, &CommandSpec::new("sw_vers"))
@@ -339,7 +398,9 @@ pub fn collect_inventory(
                 }),
             )?;
 
-            host_services.launchd_plists = collect_macos_launchd_plists();
+            let launchd_entries = collect_macos_launchd_services();
+            write_json_pretty(&meta_dir.join("launchd-services.json"), &launchd_entries)?;
+            host_services.launchd_plists = launchd_entries.into_iter().map(|e| e.path).collect();
 
             if let Some(cron) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
                 host_services.crontabs = cron
@@ -655,6 +716,13 @@ enabled = false
             .crontabs
             .iter()
             .any(|c| c.contains("alpine-vault backup")));
+
+        let disks: Value =
+            serde_json::from_str(&fs::read_to_string(meta_dir.join("disks.json")).unwrap())
+                .unwrap();
+        assert!(disks.get("mounts").is_some());
+        assert!(disks.get("bootloader").and_then(|b| b.get("firmware")).is_some());
+        assert!(disks.get("bootloader").and_then(|b| b.get("kind")).is_some());
     }
 
     #[test]
@@ -708,6 +776,7 @@ enabled = false
         assert!(manifest.has_brewfile);
         assert!(meta_dir.join("Brewfile").exists());
         assert!(meta_dir.join("brew-services.json").exists());
+        assert!(meta_dir.join("launchd-services.json").exists());
         assert!(manifest.docker_available);
         assert_eq!(manifest.container_count, 1);
 
@@ -750,5 +819,78 @@ enabled = false
         assert!(meta_dir.join("manifest.json").exists());
         assert!(meta_dir.join("system.json").exists());
         assert!(!meta_dir.join("docker/containers-inspect.json").exists());
+    }
+
+    #[test]
+    fn test_launchd_plist_label_extraction_and_local_d_and_crontab_dedup() {
+        let dir = tempdir().expect("create tempdir");
+
+        // 1. launchd plist scanning & label parsing (XML label + stem fallback)
+        let agents_dir = dir.path().join("LaunchAgents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let xml_plist = agents_dir.join("com.example.backup.plist");
+        fs::write(
+            &xml_plist,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.alpine-vault</string>
+</dict>
+</plist>"#,
+        )
+        .unwrap();
+        let bin_plist = agents_dir.join("com.example.binary.plist");
+        fs::write(&bin_plist, b"bplist00\x00\x01\x02").unwrap();
+        // Non-plist file should be ignored
+        fs::write(agents_dir.join("README.txt"), "ignore").unwrap();
+
+        let entries = collect_launchd_services_from(&[agents_dir]);
+        assert_eq!(entries.len(), 2);
+        let xml_entry = entries
+            .iter()
+            .find(|e| e.path.ends_with("com.example.backup.plist"))
+            .unwrap();
+        assert_eq!(xml_entry.label, "com.example.alpine-vault");
+        let bin_entry = entries
+            .iter()
+            .find(|e| e.path.ends_with("com.example.binary.plist"))
+            .unwrap();
+        assert_eq!(bin_entry.label, "com.example.binary");
+
+        // 2. /etc/local.d script collection
+        let local_d = dir.path().join("local.d");
+        fs::create_dir_all(&local_d).unwrap();
+        fs::write(local_d.join("10-firewall.start"), "#!/bin/sh\n").unwrap();
+        fs::write(local_d.join("20-mount.start"), "#!/bin/sh\n").unwrap();
+        let scripts = collect_local_d_scripts_from(&local_d);
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[0].ends_with("10-firewall.start"));
+        assert!(scripts[1].ends_with("20-mount.start"));
+
+        // 3. Crontab fallback avoids duplicate root crontabs when /etc/crontabs has entries
+        let crontabs_dir = dir.path().join("crontabs");
+        fs::create_dir_all(&crontabs_dir).unwrap();
+        fs::write(crontabs_dir.join("root"), "0 3 * * * /usr/bin/backup\n").unwrap();
+        let mock_with_files = MockRunner::new();
+        mock_with_files.push_response(
+            "crontab -l",
+            CommandOutput::ok("0 3 * * * /usr/bin/backup\n"),
+        );
+        let crons = collect_linux_crontabs_from(&mock_with_files, &crontabs_dir);
+        assert_eq!(crons, vec!["root: 0 3 * * * /usr/bin/backup"]);
+        // Must not invoke `crontab -l` when `/etc/crontabs` already yielded entries.
+        assert!(mock_with_files.calls().is_empty());
+
+        // When `/etc/crontabs` is empty/missing, falls back to `crontab -l`.
+        let empty_dir = dir.path().join("empty_crontabs");
+        let mock_fallback = MockRunner::new();
+        mock_fallback.push_response(
+            "crontab -l",
+            CommandOutput::ok("0 4 * * * /usr/bin/fallback\n"),
+        );
+        let fallback_crons = collect_linux_crontabs_from(&mock_fallback, &empty_dir);
+        assert_eq!(fallback_crons, vec!["0 4 * * * /usr/bin/fallback"]);
+        assert_eq!(mock_fallback.calls().len(), 1);
     }
 }

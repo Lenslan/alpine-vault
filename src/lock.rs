@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Exclusive RAII advisory file lock preventing concurrent `alpine-vault` runs.
 #[derive(Debug)]
@@ -126,26 +126,29 @@ impl ShutdownFlag {
     /// `ShutdownFlag`. Safe to call more than once (subsequent calls reuse the same flag).
     pub fn install_signal_handler() -> Result<ShutdownFlag> {
         static GLOBAL_FLAG: OnceLock<ShutdownFlag> = OnceLock::new();
-        if let Some(existing) = GLOBAL_FLAG.get() {
-            return Ok(existing.clone());
+        static INSTALLED: Mutex<bool> = Mutex::new(false);
+
+        let flag = GLOBAL_FLAG.get_or_init(ShutdownFlag::new).clone();
+        let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+        if *installed {
+            return Ok(flag);
         }
 
-        let flag = ShutdownFlag::new();
         let flag_for_handler = flag.clone();
         match ctrlc::set_handler(move || {
             flag_for_handler.request();
         }) {
-            Ok(()) => {}
+            Ok(()) => {
+                *installed = true;
+                Ok(flag)
+            }
             Err(ctrlc::Error::MultipleHandlers) => {
                 tracing::debug!("signal handler was already installed; reusing ShutdownFlag");
+                *installed = true;
+                Ok(flag)
             }
-            Err(err) => {
-                return Err(err).context("failed to install termination signal handler");
-            }
+            Err(err) => Err(err).context("failed to install termination signal handler"),
         }
-
-        let _ = GLOBAL_FLAG.set(flag.clone());
-        Ok(GLOBAL_FLAG.get().cloned().unwrap_or(flag))
     }
 }
 
@@ -250,5 +253,12 @@ mod tests {
         let lock = FileLock::acquire(&primary, &fallback).expect("fallback lock should succeed");
         assert_eq!(lock.path(), fallback.as_path());
         assert!(fallback.exists());
+    }
+
+    #[test]
+    fn test_install_signal_handler_is_idempotent_and_shares_flag() {
+        let f1 = ShutdownFlag::install_signal_handler().expect("first install");
+        let f2 = ShutdownFlag::install_signal_handler().expect("second install");
+        assert!(Arc::ptr_eq(&f1.0, &f2.0));
     }
 }

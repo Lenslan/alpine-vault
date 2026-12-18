@@ -6,5 +6,6 @@ pub use docker_compose::{
     ComposeService, ComposeVolume, GeneratedDockerInventory,
 };
 pub use system::{
-    collect_inventory, BootloaderInfo, HostServicesInventory, Manifest, SystemInfo,
+    collect_inventory, BootloaderInfo, HostServicesInventory, LaunchdServiceEntry, Manifest,
+    SystemInfo,
 };

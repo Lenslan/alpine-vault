@@ -188,7 +188,7 @@ pub struct ComposeService {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposeNetwork {
-    pub external: bool,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -241,6 +241,8 @@ fn format_port_bindings(
                 container_spec.to_string()
             } else if host_ip.is_empty() || host_ip == "0.0.0.0" || host_ip == "::" {
                 format!("{host_port}:{container_spec}")
+            } else if host_ip.contains(':') && !host_ip.starts_with('[') {
+                format!("[{host_ip}]:{host_port}:{container_spec}")
             } else {
                 format!("{host_ip}:{host_port}:{container_spec}")
             };
@@ -328,10 +330,12 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
                     "volume" => {
                         let vol_name = if !m.name.is_empty() {
                             m.name.as_str()
-                        } else {
+                        } else if !m.source.is_empty() && !is_bind_path_source(&m.source) {
                             m.source.as_str()
+                        } else {
+                            continue;
                         };
-                        if vol_name.is_empty() || m.destination.is_empty() {
+                        if m.destination.is_empty() {
                             continue;
                         }
                         let ro_suffix = if m.rw { "" } else { ":ro" };
@@ -357,7 +361,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
                         continue;
                     }
                     if is_bind_path_source(src) {
-                        if !is_docker_socket_path(src) {
+                        if src.starts_with('/') && !is_docker_socket_path(src) {
                             bind_sources.insert(src.to_string());
                         }
                     } else {
@@ -376,17 +380,31 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             if nm == "host" || nm == "none" || nm.starts_with("container:") {
                 (Some(nm.to_string()), Vec::new())
             } else {
-                let mut nets = Vec::new();
+                let mut nets = BTreeSet::new();
                 for net_name in c.network_settings.networks.keys() {
                     if !matches!(net_name.as_str(), "bridge" | "default" | "host" | "none") {
-                        nets.push(net_name.clone());
-                        compose
-                            .networks
-                            .insert(net_name.clone(), ComposeNetwork { external: true });
+                        nets.insert(net_name.clone());
+                        compose.networks.insert(
+                            net_name.clone(),
+                            ComposeNetwork {
+                                name: net_name.clone(),
+                            },
+                        );
                     }
                 }
-                nets.sort();
-                (None, nets)
+                if c.network_settings.networks.is_empty()
+                    && !nm.is_empty()
+                    && !matches!(nm, "bridge" | "default" | "host" | "none")
+                {
+                    nets.insert(nm.to_string());
+                    compose.networks.insert(
+                        nm.to_string(),
+                        ComposeNetwork {
+                            name: nm.to_string(),
+                        },
+                    );
+                }
+                (None, nets.into_iter().collect())
             };
 
         // Extract original compose file paths from standard Docker Compose label.
@@ -435,8 +453,29 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
     })
 }
 
+fn validate_docker_volume_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("Docker volume name must not be empty");
+    }
+    if name.contains(':') || name.contains('/') || name.contains('\\') || name.contains("..") {
+        bail!("invalid Docker volume name '{name}': contains forbidden characters or '..'");
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        bail!("invalid Docker volume name '{name}': must start with an ASCII alphanumeric character");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        bail!("invalid Docker volume name '{name}': only ASCII alphanumeric, '_', '.', and '-' are allowed");
+    }
+    Ok(())
+}
+
 fn sanitize_archive_stem(name: &str) -> String {
-    name.chars()
+    let mut sanitized: String = name
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
                 c
@@ -444,7 +483,12 @@ fn sanitize_archive_stem(name: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if sanitized.starts_with('.') {
+        let leading_dots = sanitized.bytes().take_while(|&b| b == b'.').count();
+        sanitized.replace_range(..leading_dots, &"_".repeat(leading_dots));
+    }
+    sanitized
 }
 
 /// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
@@ -461,9 +505,16 @@ pub fn export_named_volumes(
             out_dir.display()
         )
     })?;
+    let canonical_out_dir = fs::canonicalize(out_dir).with_context(|| {
+        format!(
+            "failed to canonicalize volume export directory '{}'",
+            out_dir.display()
+        )
+    })?;
 
     let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
-    let out_dir_str = out_dir.to_string_lossy().to_string();
+    let out_dir_str = canonical_out_dir.to_string_lossy().to_string();
+    let mut seen_archives = HashSet::new();
     let mut exported = Vec::new();
 
     for vol in volumes {
@@ -471,9 +522,16 @@ pub fn export_named_volumes(
         if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
             continue;
         }
+        validate_docker_volume_name(vol_trimmed)?;
 
         let safe_name = sanitize_archive_stem(vol_trimmed);
         let tar_filename = format!("{safe_name}.tar");
+        if !seen_archives.insert(tar_filename.clone()) {
+            bail!(
+                "duplicate volume export archive filename '{tar_filename}' for volume '{vol_trimmed}'"
+            );
+        }
+
         let spec = CommandSpec::new("docker").args([
             "run",
             "--rm",
@@ -713,14 +771,21 @@ mod tests {
 
         assert_eq!(
             parsed.networks.get("frontend_net"),
-            Some(&ComposeNetwork { external: true })
+            Some(&ComposeNetwork {
+                name: "frontend_net".to_string()
+            })
         );
         assert_eq!(
             parsed.networks.get("myapp_default"),
-            Some(&ComposeNetwork { external: true })
+            Some(&ComposeNetwork {
+                name: "myapp_default".to_string()
+            })
         );
         assert!(!parsed.networks.contains_key("bridge"));
         assert!(!parsed.networks.contains_key("host"));
+        // Networks must use `name:` rather than `external: true`, while volumes stay `external: true`.
+        assert!(generated.compose_yaml.contains("name: frontend_net"));
+        assert!(generated.compose_yaml.contains("external: true"));
 
         assert_eq!(
             parsed.volumes.get("nginx_cache"),
@@ -736,6 +801,92 @@ mod tests {
         assert_eq!(empty_arr.container_count, 0);
         let blank = generate_compose_from_inspect("   \n  ").expect("whitespace");
         assert_eq!(blank.container_count, 0);
+    }
+
+    #[test]
+    fn test_generate_compose_edge_cases_ipv6_anon_volume_relative_bind_and_custom_netmode() {
+        let inspect_json = r#"[
+          {
+            "Name": "/edge-svc",
+            "Config": {
+              "Image": "busybox:latest"
+            },
+            "HostConfig": {
+              "PortBindings": {
+                "80/tcp": [
+                  { "HostIp": "::1", "HostPort": "8080" },
+                  { "HostIp": "::", "HostPort": "8081" },
+                  { "HostIp": "[fe80::1]", "HostPort": "8082" }
+                ]
+              },
+              "NetworkMode": "custom_app_net",
+              "Binds": [
+                "./relative_dir:/app/rel",
+                "/abs/data:/app/abs",
+                "my_vol:/app/vol"
+              ]
+            },
+            "Mounts": [],
+            "NetworkSettings": {
+              "Networks": {}
+            }
+          },
+          {
+            "Name": "/anon-vol-svc",
+            "Config": {
+              "Image": "alpine:3.20"
+            },
+            "HostConfig": {
+              "NetworkMode": "bridge"
+            },
+            "Mounts": [
+              {
+                "Type": "volume",
+                "Name": "",
+                "Source": "/var/lib/docker/volumes/123456/_data",
+                "Destination": "/tmp/anon",
+                "RW": true
+              },
+              {
+                "Type": "volume",
+                "Name": "",
+                "Source": "named_via_source",
+                "Destination": "/tmp/named",
+                "RW": true
+              }
+            ],
+            "NetworkSettings": {
+              "Networks": {}
+            }
+          }
+        ]"#;
+
+        let generated = generate_compose_from_inspect(inspect_json).expect("generate compose");
+        let parsed: ComposeFile = serde_yaml::from_str(&generated.compose_yaml).unwrap();
+
+        let edge = parsed.services.get("edge-svc").unwrap();
+        assert_eq!(
+            edge.ports,
+            vec!["8081:80", "[::1]:8080:80", "[fe80::1]:8082:80"]
+        );
+        assert_eq!(edge.network_mode, None);
+        assert_eq!(edge.networks, vec!["custom_app_net"]);
+        assert_eq!(
+            parsed.networks.get("custom_app_net"),
+            Some(&ComposeNetwork {
+                name: "custom_app_net".to_string()
+            })
+        );
+        // Only absolute bind source `/abs/data` is collected, not `./relative_dir`.
+        assert_eq!(generated.bind_mount_sources, vec!["/abs/data".to_string()]);
+        // Anonymous volume path `/var/lib/docker/volumes/123456/_data` is skipped; `named_via_source` and `my_vol` kept.
+        assert_eq!(
+            generated.named_volumes,
+            vec!["my_vol".to_string(), "named_via_source".to_string()]
+        );
+
+        let anon = parsed.services.get("anon-vol-svc").unwrap();
+        assert_eq!(anon.volumes, vec!["named_via_source:/tmp/named"]);
     }
 
     #[test]
@@ -760,10 +911,14 @@ mod tests {
             vec![out_dir.join("pg_data.tar"), out_dir.join("redis_data.tar")]
         );
 
+        let canonical_out = fs::canonicalize(&out_dir).unwrap();
+        let expected_dst_mount = format!("{}:/dst", canonical_out.to_string_lossy());
+
         let calls = mock.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].program, "docker");
         assert!(calls[0].args.contains(&"pg_data:/src:ro".to_string()));
+        assert!(calls[0].args.contains(&expected_dst_mount));
         assert!(calls[0].args.contains(&"/dst/pg_data.tar".to_string()));
         assert!(calls[1].args.contains(&"redis_data:/src:ro".to_string()));
         assert!(calls[1].args.contains(&"/dst/redis_data.tar".to_string()));
@@ -775,5 +930,44 @@ mod tests {
             .expect_err("non-zero docker exit should fail");
         assert!(err.to_string().contains("bad_vol"));
         assert!(err.to_string().contains("volume not found"));
+    }
+
+    #[test]
+    fn test_export_named_volumes_validates_names_and_duplicates() {
+        let dir = tempdir().expect("create tempdir");
+        let out_dir = dir.path().join("volumes");
+        let mock = MockRunner::new();
+
+        for invalid in [
+            "../escape",
+            "bad:vol",
+            "bad/vol",
+            r"bad\vol",
+            "-leading-dash",
+            ".leading-dot",
+            "a..b",
+            "has space",
+        ] {
+            let err = export_named_volumes(&mock, &[invalid.to_string()], &[], &out_dir)
+                .expect_err(&format!("expected invalid volume name '{invalid}' to fail"));
+            assert!(
+                err.to_string().contains("invalid Docker volume name"),
+                "unexpected error for '{invalid}': {err}"
+            );
+        }
+
+        // Duplicate archive filename detection
+        let dup_err = export_named_volumes(
+            &mock,
+            &["pg_data".to_string(), "pg_data".to_string()],
+            &[],
+            &out_dir,
+        )
+        .expect_err("duplicate archive filename should fail");
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        // Sanitize leading dots helper
+        assert_eq!(sanitize_archive_stem(".hidden"), "_hidden");
+        assert_eq!(sanitize_archive_stem("..double"), "__double");
     }
 }
