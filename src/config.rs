@@ -1,0 +1,1814 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::platform::{
+    is_absolute_unix_or_native, normalize_posix_path, path_is_same_or_under, TargetOs,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub backup: BackupConfig,
+    pub repository: RepositoryConfig,
+    pub cloud: CloudConfig,
+    #[serde(default)]
+    pub quiesce: QuiesceConfig,
+    #[serde(default)]
+    pub hooks: HooksConfig,
+}
+
+impl Config {
+    /// Returns the active Restic repository path depending on `repository.storage_mode`.
+    pub fn active_repo_path(&self) -> &str {
+        match self.repository.storage_mode {
+            StorageMode::DirectCloud => &self.cloud.target_repo,
+            StorageMode::LocalMirror => &self.repository.local_repo,
+        }
+    }
+
+    /// Determines whether Docker named volumes should be exported as uncompressed tar archives.
+    pub fn should_export_docker_volumes(&self, os: TargetOs) -> bool {
+        match self.backup.export_docker_volumes {
+            ExportVolumesMode::Always => true,
+            ExportVolumesMode::Never => false,
+            ExportVolumesMode::Auto => {
+                os == TargetOs::MacOs || self.backup.mode == BackupMode::Directories
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackupMode {
+    #[default]
+    FullSystem,
+    Directories,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportVolumesMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub mode: BackupMode,
+    #[serde(default)]
+    pub include_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_excludes: Vec<String>,
+    #[serde(default)]
+    pub exclude_docker_overlay2: bool,
+    #[serde(default)]
+    pub export_docker_volumes: ExportVolumesMode,
+    #[serde(default)]
+    pub exclude_docker_volumes: Vec<String>,
+    #[serde(default = "default_min_free_space_gib")]
+    pub min_free_space_gib: u64,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            mode: BackupMode::default(),
+            include_paths: Vec::new(),
+            extra_excludes: Vec::new(),
+            exclude_docker_overlay2: false,
+            export_docker_volumes: ExportVolumesMode::default(),
+            exclude_docker_volumes: Vec::new(),
+            min_free_space_gib: default_min_free_space_gib(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageMode {
+    #[default]
+    LocalMirror,
+    DirectCloud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionMode {
+    #[default]
+    Auto,
+    Off,
+    Max,
+}
+
+impl CompressionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionConfig {
+    #[serde(default = "default_keep_last")]
+    pub keep_last: u32,
+    #[serde(default = "default_keep_weekly")]
+    pub keep_weekly: u32,
+    #[serde(default = "default_keep_monthly")]
+    pub keep_monthly: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            keep_last: default_keep_last(),
+            keep_weekly: default_keep_weekly(),
+            keep_monthly: default_keep_monthly(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryConfig {
+    #[serde(default)]
+    pub storage_mode: StorageMode,
+    #[serde(default)]
+    pub local_repo: String,
+    pub meta_dir: String,
+    #[serde(default)]
+    pub cache_dir: String,
+    pub password_file: String,
+    #[serde(default = "default_pack_size_mib")]
+    pub pack_size_mib: u32,
+    #[serde(default)]
+    pub compression: CompressionMode,
+    #[serde(default = "default_prune_max_unused")]
+    pub prune_max_unused: String,
+    #[serde(default = "default_check_read_subset")]
+    pub check_read_subset: String,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyMode {
+    Size,
+    #[default]
+    Sha256,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mount_root: String,
+    #[serde(default)]
+    pub target_repo: String,
+    #[serde(default)]
+    pub verify_mode: VerifyMode,
+    #[serde(default)]
+    pub bandwidth_limit_mbps: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_base_delay_secs")]
+    pub retry_base_delay_secs: u64,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            mount_root: String::new(),
+            target_repo: String::new(),
+            verify_mode: VerifyMode::default(),
+            bandwidth_limit_mbps: 0,
+            max_retries: default_max_retries(),
+            retry_base_delay_secs: default_retry_base_delay_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DumpTiming {
+    #[default]
+    BeforeStop,
+    WhileStopped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbDumpConfig {
+    pub name: String,
+    pub command: String,
+    pub output_filename: String,
+    #[serde(default)]
+    pub when: DumpTiming,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuiesceConfig {
+    #[serde(default)]
+    pub stop_openrc_services: Vec<String>,
+    #[serde(default)]
+    pub stop_brew_services: Vec<String>,
+    #[serde(default)]
+    pub stop_docker_containers: Vec<String>,
+    #[serde(default = "default_command_timeout_secs")]
+    pub command_timeout_secs: u64,
+    #[serde(default)]
+    pub db_dumps: Vec<DbDumpConfig>,
+}
+
+impl Default for QuiesceConfig {
+    fn default() -> Self {
+        Self {
+            stop_openrc_services: Vec::new(),
+            stop_brew_services: Vec::new(),
+            stop_docker_containers: Vec::new(),
+            command_timeout_secs: default_command_timeout_secs(),
+            db_dumps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub on_success_cmd: String,
+    #[serde(default)]
+    pub on_failure_cmd: String,
+}
+
+fn default_min_free_space_gib() -> u64 {
+    20
+}
+fn default_keep_last() -> u32 {
+    4
+}
+fn default_keep_weekly() -> u32 {
+    4
+}
+fn default_keep_monthly() -> u32 {
+    1
+}
+fn default_pack_size_mib() -> u32 {
+    64
+}
+fn default_prune_max_unused() -> String {
+    "10%".to_string()
+}
+fn default_check_read_subset() -> String {
+    "5%".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_retries() -> u32 {
+    3
+}
+fn default_retry_base_delay_secs() -> u64 {
+    5
+}
+fn default_command_timeout_secs() -> u64 {
+    300
+}
+
+// ---------------------------------------------------------------------------
+// 3-Layer Config Validation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Severity {
+    Error,
+    Warn,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub field: String,
+    pub message: String,
+    pub suggestion: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ValidationReport {
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ValidationReport {
+    pub fn error_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+
+    pub fn warn_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warn)
+            .count()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.error_count() > 0
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        self.warn_count() > 0
+    }
+
+    pub fn is_ok(&self, strict: bool) -> bool {
+        !self.has_errors() && (!strict || !self.has_warnings())
+    }
+
+    pub fn format_human(&self) -> String {
+        if self.diagnostics.is_empty() {
+            return "Configuration check passed (0 errors, 0 warnings).".to_string();
+        }
+        let mut lines = Vec::with_capacity(self.diagnostics.len() * 2 + 1);
+        for d in &self.diagnostics {
+            let tag = match d.severity {
+                Severity::Error => "ERROR",
+                Severity::Warn => "WARN",
+            };
+            lines.push(format!("[{tag}] {}: {}", d.field, d.message));
+            if let Some(ref hint) = d.suggestion {
+                lines.push(format!("        hint: {hint}"));
+            }
+        }
+        lines.push(format!(
+            "Summary: {} error(s), {} warning(s).",
+            self.error_count(),
+            self.warn_count()
+        ));
+        lines.join("\n")
+    }
+
+    fn push_error(
+        &mut self,
+        field: impl Into<String>,
+        message: impl Into<String>,
+        suggestion: Option<String>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            field: field.into(),
+            message: message.into(),
+            suggestion,
+        });
+    }
+
+    fn push_warn(
+        &mut self,
+        field: impl Into<String>,
+        message: impl Into<String>,
+        suggestion: Option<String>,
+    ) {
+        self.diagnostics.push(Diagnostic {
+            severity: Severity::Warn,
+            field: field.into(),
+            message: message.into(),
+            suggestion,
+        });
+    }
+}
+
+/// Reads a TOML configuration file from disk and runs all 3 validation layers (including filesystem checks).
+pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, ValidationReport) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            let mut report = ValidationReport::default();
+            report.push_error(
+                "config_file",
+                format!("failed to read config file '{}': {err}", path.display()),
+                Some(
+                    "Verify the config file exists and is readable, or generate one with 'alpine-vault config init'."
+                        .to_string(),
+                ),
+            );
+            return (None, report);
+        }
+    };
+    parse_and_validate_str(&raw, os, true)
+}
+
+/// Parses a raw TOML string (Layer 1) and runs semantic & runtime validation (Layers 2 & 3).
+pub fn parse_and_validate_str(
+    raw: &str,
+    os: TargetOs,
+    check_fs: bool,
+) -> (Option<Config>, ValidationReport) {
+    match toml::from_str::<Config>(raw) {
+        Ok(cfg) => {
+            let report = validate_config(&cfg, os, check_fs);
+            (Some(cfg), report)
+        }
+        Err(err) => {
+            let mut report = ValidationReport::default();
+            report.push_error(
+                "toml",
+                err.to_string(),
+                Some(
+                    "Fix the TOML syntax, field name typo, or enum value reported above."
+                        .to_string(),
+                ),
+            );
+            (None, report)
+        }
+    }
+}
+
+/// Validates an already-parsed `Config` across Layer 2 (paths & semantics) and Layer 3 (warnings & runtime fs).
+pub fn validate_config(cfg: &Config, os: TargetOs, check_fs: bool) -> ValidationReport {
+    let mut report = ValidationReport::default();
+
+    validate_paths_and_storage(cfg, &mut report);
+    validate_backup_and_platform(cfg, os, &mut report);
+    validate_numeric_and_formats(cfg, &mut report);
+    validate_quiesce_and_dumps(cfg, os, &mut report);
+    validate_duplicates(cfg, &mut report);
+
+    if check_fs {
+        validate_filesystem(cfg, &mut report);
+    }
+
+    report
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    path_is_same_or_under(a, b) || path_is_same_or_under(b, a)
+}
+
+fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
+    // Required absolute paths: meta_dir & password_file
+    if !is_absolute_unix_or_native(&cfg.repository.meta_dir) {
+        report.push_error(
+            "repository.meta_dir",
+            format!(
+                "must be a non-empty absolute path (got '{}')",
+                cfg.repository.meta_dir
+            ),
+            Some("Use an absolute path such as '/var/backups/alpine-vault/meta'.".to_string()),
+        );
+    }
+    if !is_absolute_unix_or_native(&cfg.repository.password_file) {
+        report.push_error(
+            "repository.password_file",
+            format!(
+                "must be a non-empty absolute path (got '{}')",
+                cfg.repository.password_file
+            ),
+            Some("Use an absolute path such as '/etc/alpine-vault/restic.key'.".to_string()),
+        );
+    }
+
+    // Storage mode consistency & local_repo check
+    let local_repo_non_empty = !cfg.repository.local_repo.trim().is_empty();
+    match cfg.repository.storage_mode {
+        StorageMode::DirectCloud => {
+            if !cfg.cloud.enabled {
+                report.push_error(
+                    "repository.storage_mode",
+                    "storage_mode = 'direct-cloud' requires cloud.enabled = true",
+                    Some(
+                        "Set 'cloud.enabled = true' or switch to 'storage_mode = \"local-mirror\"'."
+                            .to_string(),
+                    ),
+                );
+            }
+            if local_repo_non_empty && !is_absolute_unix_or_native(&cfg.repository.local_repo) {
+                report.push_error(
+                    "repository.local_repo",
+                    format!(
+                        "must be an absolute path when specified (got '{}')",
+                        cfg.repository.local_repo
+                    ),
+                    Some("Set an absolute path or leave 'local_repo = \"\"'.".to_string()),
+                );
+            }
+        }
+        StorageMode::LocalMirror => {
+            if !local_repo_non_empty {
+                report.push_error(
+                    "repository.local_repo",
+                    "must be non-empty when storage_mode = 'local-mirror'",
+                    Some(
+                        "Set 'repository.local_repo' to an absolute path such as '/var/backups/alpine-vault/repo'."
+                            .to_string(),
+                    ),
+                );
+            } else if !is_absolute_unix_or_native(&cfg.repository.local_repo) {
+                report.push_error(
+                    "repository.local_repo",
+                    format!(
+                        "must be an absolute path (got '{}')",
+                        cfg.repository.local_repo
+                    ),
+                    Some(
+                        "Use an absolute path such as '/var/backups/alpine-vault/repo'."
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Optional cache_dir
+    let cache_dir_non_empty = !cfg.repository.cache_dir.trim().is_empty();
+    if cache_dir_non_empty && !is_absolute_unix_or_native(&cfg.repository.cache_dir) {
+        report.push_error(
+            "repository.cache_dir",
+            format!(
+                "must be an absolute path when non-empty (got '{}')",
+                cfg.repository.cache_dir
+            ),
+            Some("Set an absolute path or leave 'cache_dir = \"\"'.".to_string()),
+        );
+    }
+
+    // Cloud paths when enabled
+    if cfg.cloud.enabled {
+        if !is_absolute_unix_or_native(&cfg.cloud.mount_root) {
+            report.push_error(
+                "cloud.mount_root",
+                format!(
+                    "must be a non-empty absolute path when cloud.enabled = true (got '{}')",
+                    cfg.cloud.mount_root
+                ),
+                Some("Set 'cloud.mount_root' to the CloudDrive2 mount point (e.g. '/mnt/clouddrive').".to_string()),
+            );
+        }
+        if !is_absolute_unix_or_native(&cfg.cloud.target_repo) {
+            report.push_error(
+                "cloud.target_repo",
+                format!(
+                    "must be a non-empty absolute path when cloud.enabled = true (got '{}')",
+                    cfg.cloud.target_repo
+                ),
+                Some("Set 'cloud.target_repo' to a subdirectory under 'cloud.mount_root'.".to_string()),
+            );
+        }
+    }
+
+    // Include paths must all be absolute
+    for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+        if !is_absolute_unix_or_native(inc) {
+            report.push_error(
+                format!("backup.include_paths[{idx}]"),
+                format!("must be a non-empty absolute path (got '{inc}')"),
+                Some("Specify an absolute directory or file path.".to_string()),
+            );
+        }
+    }
+
+    // Path containment / overlap conflict checks
+    let meta_non_empty = !cfg.repository.meta_dir.trim().is_empty();
+    if meta_non_empty
+        && local_repo_non_empty
+        && paths_overlap(&cfg.repository.meta_dir, &cfg.repository.local_repo)
+    {
+        report.push_error(
+            "repository.meta_dir",
+            format!(
+                "'{}' and repository.local_repo '{}' must not be the same or nested inside each other",
+                cfg.repository.meta_dir, cfg.repository.local_repo
+            ),
+            Some("Place 'meta_dir' and 'local_repo' in sibling directories (e.g. '.../meta' and '.../repo').".to_string()),
+        );
+    }
+
+    if cache_dir_non_empty {
+        if meta_non_empty && paths_overlap(&cfg.repository.cache_dir, &cfg.repository.meta_dir) {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "'{}' must not overlap with repository.meta_dir '{}'",
+                    cfg.repository.cache_dir, cfg.repository.meta_dir
+                ),
+                Some("Use a separate directory for 'cache_dir'.".to_string()),
+            );
+        }
+        if local_repo_non_empty
+            && paths_overlap(&cfg.repository.cache_dir, &cfg.repository.local_repo)
+        {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "'{}' must not overlap with repository.local_repo '{}'",
+                    cfg.repository.cache_dir, cfg.repository.local_repo
+                ),
+                Some("Use a separate directory for 'cache_dir'.".to_string()),
+            );
+        }
+    }
+
+    if cfg.cloud.enabled {
+        let mount_non_empty = !cfg.cloud.mount_root.trim().is_empty();
+        let target_non_empty = !cfg.cloud.target_repo.trim().is_empty();
+
+        if mount_non_empty && target_non_empty {
+            let strictly_under =
+                path_is_same_or_under(&cfg.cloud.target_repo, &cfg.cloud.mount_root)
+                    && normalize_posix_path(&cfg.cloud.target_repo)
+                        != normalize_posix_path(&cfg.cloud.mount_root);
+            if !strictly_under {
+                report.push_error(
+                    "cloud.target_repo",
+                    format!(
+                        "'{}' must be strictly inside cloud.mount_root '{}'",
+                        cfg.cloud.target_repo, cfg.cloud.mount_root
+                    ),
+                    Some(
+                        "Place 'cloud.target_repo' in a dedicated subdirectory under 'cloud.mount_root'."
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+
+        if target_non_empty
+            && local_repo_non_empty
+            && paths_overlap(&cfg.cloud.target_repo, &cfg.repository.local_repo)
+        {
+            report.push_error(
+                "cloud.target_repo",
+                format!(
+                    "'{}' must not overlap with repository.local_repo '{}'",
+                    cfg.cloud.target_repo, cfg.repository.local_repo
+                ),
+                Some("Keep local and cloud repository paths completely separate.".to_string()),
+            );
+        }
+
+        if target_non_empty
+            && meta_non_empty
+            && paths_overlap(&cfg.cloud.target_repo, &cfg.repository.meta_dir)
+        {
+            report.push_error(
+                "cloud.target_repo",
+                format!(
+                    "'{}' must not overlap with repository.meta_dir '{}'",
+                    cfg.cloud.target_repo, cfg.repository.meta_dir
+                ),
+                Some("Keep cloud repository and metadata directory paths separate.".to_string()),
+            );
+        }
+    }
+}
+
+fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
+    if cfg.backup.mode == BackupMode::Directories && cfg.backup.include_paths.is_empty() {
+        report.push_error(
+            "backup.include_paths",
+            "must contain at least one path when backup.mode = 'directories'",
+            Some("Add one or more absolute paths to 'backup.include_paths'.".to_string()),
+        );
+    }
+
+    if os == TargetOs::MacOs && cfg.backup.mode == BackupMode::FullSystem {
+        report.push_error(
+            "backup.mode",
+            "backup.mode = 'full-system' is not supported on macOS due to APFS SSV/SIP protection",
+            Some("Set 'backup.mode = \"directories\"' and list target paths in 'backup.include_paths'.".to_string()),
+        );
+    }
+
+    for (idx, vol) in cfg.backup.exclude_docker_volumes.iter().enumerate() {
+        if vol.trim().is_empty() {
+            report.push_error(
+                format!("backup.exclude_docker_volumes[{idx}]"),
+                "must not be empty or whitespace-only",
+                Some("Remove the empty entry from 'backup.exclude_docker_volumes'.".to_string()),
+            );
+        }
+    }
+}
+
+fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
+    if !(4..=128).contains(&cfg.repository.pack_size_mib) {
+        report.push_error(
+            "repository.pack_size_mib",
+            format!(
+                "must be in range 4..=128 MiB (got {})",
+                cfg.repository.pack_size_mib
+            ),
+            Some("Use a value between 4 and 128 (recommended: 64 or 128).".to_string()),
+        );
+    }
+
+    let total_retention = u64::from(cfg.repository.retention.keep_last)
+        + u64::from(cfg.repository.retention.keep_weekly)
+        + u64::from(cfg.repository.retention.keep_monthly);
+    if total_retention < 1 {
+        report.push_error(
+            "repository.retention",
+            "retention policy must keep at least 1 snapshot (keep_last + keep_weekly + keep_monthly >= 1)",
+            Some("Set at least one of 'keep_last', 'keep_weekly', or 'keep_monthly' to >= 1.".to_string()),
+        );
+    }
+
+    if cfg.cloud.max_retries < 1 {
+        report.push_error(
+            "cloud.max_retries",
+            format!("must be >= 1 (got {})", cfg.cloud.max_retries),
+            Some("Set 'cloud.max_retries' to at least 1 (default: 3).".to_string()),
+        );
+    }
+
+    if cfg.quiesce.command_timeout_secs < 10 {
+        report.push_error(
+            "quiesce.command_timeout_secs",
+            format!(
+                "must be >= 10 seconds (got {})",
+                cfg.quiesce.command_timeout_secs
+            ),
+            Some("Set 'quiesce.command_timeout_secs' to at least 10 (default: 300).".to_string()),
+        );
+    }
+
+    if !is_valid_prune_max_unused(&cfg.repository.prune_max_unused) {
+        report.push_error(
+            "repository.prune_max_unused",
+            format!(
+                "invalid Restic --max-unused value '{}'",
+                cfg.repository.prune_max_unused
+            ),
+            Some(
+                "Use 'unlimited', a percentage like '10%', or a size like '500M' or '2G'."
+                    .to_string(),
+            ),
+        );
+    }
+
+    if !is_valid_restic_subset(&cfg.repository.check_read_subset) {
+        report.push_error(
+            "repository.check_read_subset",
+            format!(
+                "invalid Restic --read-data-subset value '{}'",
+                cfg.repository.check_read_subset
+            ),
+            Some(
+                "Use a percentage like '5%' (1..=100%), a fraction like '1/20', or a size like '2G'."
+                    .to_string(),
+            ),
+        );
+    }
+}
+
+fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
+    for (idx, svc) in cfg.quiesce.stop_openrc_services.iter().enumerate() {
+        if svc.trim().is_empty() {
+            report.push_error(
+                format!("quiesce.stop_openrc_services[{idx}]"),
+                "service name must not be empty or whitespace-only",
+                Some("Remove the empty entry from 'quiesce.stop_openrc_services'.".to_string()),
+            );
+        }
+    }
+    for (idx, svc) in cfg.quiesce.stop_brew_services.iter().enumerate() {
+        if svc.trim().is_empty() {
+            report.push_error(
+                format!("quiesce.stop_brew_services[{idx}]"),
+                "service name must not be empty or whitespace-only",
+                Some("Remove the empty entry from 'quiesce.stop_brew_services'.".to_string()),
+            );
+        }
+    }
+    for (idx, c) in cfg.quiesce.stop_docker_containers.iter().enumerate() {
+        if c.trim().is_empty() {
+            report.push_error(
+                format!("quiesce.stop_docker_containers[{idx}]"),
+                "container name must not be empty or whitespace-only",
+                Some("Remove the empty entry from 'quiesce.stop_docker_containers'.".to_string()),
+            );
+        }
+    }
+
+    // Cross-platform service hints (Layer 3 WARN)
+    if os == TargetOs::MacOs && !cfg.quiesce.stop_openrc_services.is_empty() {
+        report.push_warn(
+            "quiesce.stop_openrc_services",
+            "OpenRC services are configured on macOS and will be ignored",
+            Some(
+                "Move macOS services to 'quiesce.stop_brew_services' or clear 'stop_openrc_services'."
+                    .to_string(),
+            ),
+        );
+    }
+    if os.is_linux() && !cfg.quiesce.stop_brew_services.is_empty() {
+        report.push_warn(
+            "quiesce.stop_brew_services",
+            "Homebrew services are configured on Linux and will be ignored",
+            Some(
+                "Move Linux services to 'quiesce.stop_openrc_services' or clear 'stop_brew_services'."
+                    .to_string(),
+            ),
+        );
+    }
+
+    // Database logical dumps validation
+    let mut seen_names = HashSet::new();
+    let mut seen_outputs = HashSet::new();
+
+    for (idx, dump) in cfg.quiesce.db_dumps.iter().enumerate() {
+        let name = dump.name.trim();
+        let command = dump.command.trim();
+        let output = dump.output_filename.trim();
+
+        if name.is_empty() {
+            report.push_error(
+                format!("quiesce.db_dumps[{idx}].name"),
+                "must not be empty",
+                Some("Provide a unique identifier such as 'postgres-main'.".to_string()),
+            );
+        } else if !seen_names.insert(name.to_string()) {
+            report.push_error(
+                format!("quiesce.db_dumps[{idx}].name"),
+                format!("duplicate db_dumps name '{name}'"),
+                Some("Give each [[quiesce.db_dumps]] entry a unique name.".to_string()),
+            );
+        }
+
+        if command.is_empty() {
+            report.push_error(
+                format!("quiesce.db_dumps[{idx}].command"),
+                "must not be empty",
+                Some("Provide the shell command that writes the database dump to stdout.".to_string()),
+            );
+        }
+
+        if output.is_empty() {
+            report.push_error(
+                format!("quiesce.db_dumps[{idx}].output_filename"),
+                "must not be empty",
+                Some("Provide a filename such as 'mysql-all.sql'.".to_string()),
+            );
+        } else {
+            if output == "."
+                || output.contains("..")
+                || output.contains('/')
+                || output.contains('\\')
+            {
+                report.push_error(
+                    format!("quiesce.db_dumps[{idx}].output_filename"),
+                    format!(
+                        "must be a plain filename without '.', '..', '/', or '\\' (got '{output}')"
+                    ),
+                    Some("Use a plain filename such as 'mysql-all.sql'; it is stored under meta_dir/db_dumps/.".to_string()),
+                );
+            }
+            if !seen_outputs.insert(output.to_string()) {
+                report.push_error(
+                    format!("quiesce.db_dumps[{idx}].output_filename"),
+                    format!("duplicate db_dumps output_filename '{output}'"),
+                    Some("Give each [[quiesce.db_dumps]] entry a distinct output_filename.".to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn validate_duplicates(cfg: &Config, report: &mut ValidationReport) {
+    warn_duplicates(
+        "quiesce.stop_openrc_services",
+        &cfg.quiesce.stop_openrc_services,
+        false,
+        report,
+    );
+    warn_duplicates(
+        "quiesce.stop_brew_services",
+        &cfg.quiesce.stop_brew_services,
+        false,
+        report,
+    );
+    warn_duplicates(
+        "quiesce.stop_docker_containers",
+        &cfg.quiesce.stop_docker_containers,
+        false,
+        report,
+    );
+    warn_duplicates(
+        "backup.include_paths",
+        &cfg.backup.include_paths,
+        true,
+        report,
+    );
+}
+
+fn warn_duplicates(field: &str, items: &[String], normalize_path: bool, report: &mut ValidationReport) {
+    let mut seen = HashSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let key = if normalize_path {
+            normalize_posix_path(item)
+        } else {
+            item.trim().to_string()
+        };
+        if key.is_empty() {
+            continue;
+        }
+        if !seen.insert(key) {
+            report.push_warn(
+                format!("{field}[{idx}]"),
+                format!("duplicate entry '{item}'"),
+                Some(format!("Remove duplicate entries from '{field}'.")),
+            );
+        }
+    }
+}
+
+fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
+    let pw_str = cfg.repository.password_file.trim();
+    if !pw_str.is_empty() {
+        let pw_path = Path::new(pw_str);
+        match std::fs::metadata(pw_path) {
+            Err(err) => {
+                report.push_error(
+                    "repository.password_file",
+                    format!("password file '{pw_str}' does not exist or cannot be accessed: {err}"),
+                    Some(format!(
+                        "Create a strong passphrase file at '{pw_str}' with mode 0600."
+                    )),
+                );
+            }
+            Ok(meta) => {
+                if !meta.is_file() {
+                    report.push_error(
+                        "repository.password_file",
+                        format!("'{pw_str}' is not a regular file"),
+                        Some("Point 'repository.password_file' to a regular file containing the Restic password.".to_string()),
+                    );
+                } else {
+                    match std::fs::read(pw_path) {
+                        Err(err) => {
+                            report.push_error(
+                                "repository.password_file",
+                                format!("failed to read password file '{pw_str}': {err}"),
+                                Some("Verify read permissions on the password file.".to_string()),
+                            );
+                        }
+                        Ok(bytes) => {
+                            if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                                report.push_error(
+                                    "repository.password_file",
+                                    format!("password file '{pw_str}' is empty"),
+                                    Some("Write a strong non-empty passphrase into the password file.".to_string()),
+                                );
+                            }
+                        }
+                    }
+
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = meta.permissions().mode();
+                        if (mode & 0o077) != 0 {
+                            report.push_error(
+                                "repository.password_file",
+                                format!(
+                                    "password file '{pw_str}' has overly permissive mode {:04o}",
+                                    mode & 0o7777
+                                ),
+                                Some(format!("Run: chmod 600 {pw_str}")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+        let trimmed = inc.trim();
+        if !trimmed.is_empty() && !Path::new(trimmed).exists() {
+            report.push_warn(
+                format!("backup.include_paths[{idx}]"),
+                format!("path '{inc}' does not currently exist"),
+                Some("Verify the path spelling or create it before running backup.".to_string()),
+            );
+        }
+    }
+
+    if cfg.cloud.enabled {
+        let mount = cfg.cloud.mount_root.trim();
+        if !mount.is_empty() && !Path::new(mount).exists() {
+            report.push_warn(
+                "cloud.mount_root",
+                format!("cloud mount root '{mount}' does not currently exist"),
+                Some("Ensure CloudDrive2 is mounted before running cloud sync.".to_string()),
+            );
+        }
+    }
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Validates Restic `--read-data-subset` syntax:
+/// - `<1..=100>%` (e.g. `"5%"`)
+/// - `<N>/<M>` where `1 <= N <= M` (e.g. `"1/20"`)
+/// - `<positive_int><K|M|G|T>` case-insensitive (e.g. `"2G"`, `"500m"`)
+pub fn is_valid_restic_subset(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        return parse_ascii_u64(pct).is_some_and(|n| (1..=100).contains(&n));
+    }
+    if let Some((n_str, m_str)) = s.split_once('/') {
+        if let (Some(n), Some(m)) = (parse_ascii_u64(n_str), parse_ascii_u64(m_str)) {
+            return n >= 1 && n <= m;
+        }
+        return false;
+    }
+    let Some(last) = s.chars().last() else {
+        return false;
+    };
+    if matches!(last.to_ascii_uppercase(), 'K' | 'M' | 'G' | 'T') {
+        let num = &s[..s.len() - last.len_utf8()];
+        return parse_ascii_u64(num).is_some_and(|n| n >= 1);
+    }
+    false
+}
+
+/// Validates Restic `prune --max-unused` syntax:
+/// - `unlimited` (case-insensitive)
+/// - `<0..=100>%` (e.g. `"10%"`, `"0%"`)
+/// - `<int><B|K|M|G|T>` case-insensitive (e.g. `"500M"`, `"2G"`, `"0B"`)
+pub fn is_valid_prune_max_unused(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.eq_ignore_ascii_case("unlimited") {
+        return true;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        return parse_ascii_u64(pct).is_some_and(|n| n <= 100);
+    }
+    let Some(last) = s.chars().last() else {
+        return false;
+    };
+    if matches!(last.to_ascii_uppercase(), 'B' | 'K' | 'M' | 'G' | 'T') {
+        let num = &s[..s.len() - last.len_utf8()];
+        return parse_ascii_u64(num).is_some();
+    }
+    false
+}
+
+/// Returns a commented example TOML configuration matching the target platform.
+pub fn example_toml(os: TargetOs) -> &'static str {
+    match os {
+        TargetOs::MacOs => EXAMPLE_MACOS_TOML,
+        TargetOs::Alpine | TargetOs::Linux | TargetOs::Other => EXAMPLE_ALPINE_TOML,
+    }
+}
+
+const EXAMPLE_ALPINE_TOML: &str = r#"# alpine-vault configuration template for Alpine Linux
+# Default location: /etc/alpine-vault/config.toml
+
+[backup]
+mode = "full-system"                      # "full-system" | "directories"
+include_paths = []                        # Required when mode = "directories"
+extra_excludes = []                       # Additional exclude globs or paths
+exclude_docker_overlay2 = false           # Set true to skip re-pullable Docker image layers
+export_docker_volumes = "auto"            # "auto" | "always" | "never"
+exclude_docker_volumes = []               # Named Docker volumes to skip during tar export
+min_free_space_gib = 20                   # Minimum free space threshold for local repo partition
+
+[repository]
+storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+cache_dir = ""                            # Optional local SSD cache dir (recommended for direct-cloud)
+password_file = "/etc/alpine-vault/restic.key"
+pack_size_mib = 64                        # 4..=128 (recommended: 64 or 128)
+compression = "auto"                      # "auto" | "off" | "max"
+prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
+check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+
+[repository.retention]
+keep_last = 4
+keep_weekly = 4
+keep_monthly = 1
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
+verify_mode = "sha256"                    # "size" | "sha256"
+bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
+max_retries = 3
+retry_base_delay_secs = 5
+
+[quiesce]
+stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "nginx"]
+stop_brew_services = []
+stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
+command_timeout_secs = 300
+
+# Optional logical database dumps (stored under meta_dir/db_dumps/):
+# [[quiesce.db_dumps]]
+# name = "mysql-all"
+# command = "mysqldump --all-databases --single-transaction"
+# output_filename = "mysql-all.sql"
+# when = "before_stop"                    # "before_stop" | "while_stopped"
+
+[hooks]
+on_success_cmd = ""
+on_failure_cmd = ""
+"#;
+
+const EXAMPLE_MACOS_TOML: &str = r#"# alpine-vault configuration template for macOS
+# Recommended location: ~/.config/alpine-vault/config.toml
+
+[backup]
+mode = "directories"                      # macOS only supports "directories" (APFS SSV/SIP)
+include_paths = [
+    "/Users/admin/Documents",
+    "/Users/admin/Projects",
+]
+extra_excludes = []                       # Additional exclude globs or paths
+exclude_docker_overlay2 = false
+export_docker_volumes = "auto"            # "auto" exports Docker named volumes as tar on macOS
+exclude_docker_volumes = []
+min_free_space_gib = 20
+
+[repository]
+storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
+local_repo = "/Users/admin/Backups/alpine-vault/repo"
+meta_dir = "/Users/admin/Backups/alpine-vault/meta"
+cache_dir = ""                            # Optional local SSD cache dir (recommended for direct-cloud)
+password_file = "/Users/admin/.config/alpine-vault/restic.key"
+pack_size_mib = 64                        # 4..=128
+compression = "auto"                      # "auto" | "off" | "max"
+prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
+check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+
+[repository.retention]
+keep_last = 4
+keep_weekly = 4
+keep_monthly = 1
+
+[cloud]
+enabled = true
+mount_root = "/Volumes/CloudDrive"
+target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
+verify_mode = "sha256"                    # "size" | "sha256"
+bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
+max_retries = 3
+retry_base_delay_secs = 5
+
+[quiesce]
+stop_openrc_services = []
+stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
+stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
+command_timeout_secs = 300
+
+# Optional logical database dumps (stored under meta_dir/db_dumps/):
+# [[quiesce.db_dumps]]
+# name = "postgres-all"
+# command = "pg_dumpall -U postgres"
+# output_filename = "postgres-all.sql"
+# when = "before_stop"                    # "before_stop" | "while_stopped"
+
+[hooks]
+on_success_cmd = ""
+on_failure_cmd = ""
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn base_alpine_toml() -> &'static str {
+        r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
+
+[quiesce]
+stop_openrc_services = ["nginx", "mariadb"]
+stop_docker_containers = ["redis"]
+"#
+    }
+
+    #[test]
+    fn test_valid_alpine_config() {
+        let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
+        assert!(report.is_ok(true), "unexpected diagnostics: {}", report.format_human());
+        let cfg = cfg.expect("config should parse");
+        assert_eq!(cfg.backup.mode, BackupMode::FullSystem);
+        assert_eq!(cfg.backup.min_free_space_gib, 20);
+        assert_eq!(cfg.repository.pack_size_mib, 64);
+        assert_eq!(cfg.repository.compression, CompressionMode::Auto);
+        assert_eq!(cfg.repository.compression.as_str(), "auto");
+        assert_eq!(cfg.repository.retention.keep_last, 4);
+        assert_eq!(cfg.repository.retention.keep_weekly, 4);
+        assert_eq!(cfg.repository.retention.keep_monthly, 1);
+        assert_eq!(cfg.cloud.verify_mode, VerifyMode::Sha256);
+        assert_eq!(cfg.cloud.max_retries, 3);
+        assert_eq!(cfg.quiesce.command_timeout_secs, 300);
+        assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");
+        assert!(!cfg.should_export_docker_volumes(TargetOs::Alpine));
+        assert!(cfg.should_export_docker_volumes(TargetOs::MacOs));
+    }
+
+    #[test]
+    fn test_rejects_unknown_field_typo() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[repository.retention]
+keep_week = 4
+
+[cloud]
+enabled = false
+"#;
+        let (cfg, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(cfg.is_none());
+        assert!(report.has_errors());
+        let msg = &report.diagnostics[0].message;
+        assert!(msg.contains("keep_week"), "error should mention unknown field: {msg}");
+        assert!(msg.contains("line"), "error should preserve line info: {msg}");
+    }
+
+    #[test]
+    fn test_rejects_macos_full_system_mode() {
+        let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::MacOs, false);
+        assert!(cfg.is_some());
+        assert!(report.has_errors());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.field == "backup.mode"));
+    }
+
+    #[test]
+    fn test_rejects_nested_repo_and_meta_paths() {
+        let toml = r#"
+[backup]
+mode = "directories"
+include_paths = []
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "/var/backups/alpine-vault"
+meta_dir = "/var/backups/alpine-vault/meta"
+cache_dir = "/var/backups/alpine-vault/meta/cache"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive"
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "backup.include_paths" && d.severity == Severity::Error));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "repository.meta_dir" && d.severity == Severity::Error));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "repository.cache_dir" && d.severity == Severity::Error));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "cloud.target_repo" && d.severity == Severity::Error));
+    }
+
+    #[test]
+    fn test_rejects_direct_cloud_when_cloud_disabled() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "direct-cloud"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "repository.storage_mode" && d.severity == Severity::Error));
+
+        // Valid direct-cloud config uses cloud.target_repo as active_repo_path
+        let valid_direct = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "direct-cloud"
+meta_dir = "/var/backups/alpine-vault/meta"
+cache_dir = "/var/cache/alpine-vault"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+"#;
+        let (cfg, report2) = parse_and_validate_str(valid_direct, TargetOs::Alpine, false);
+        assert!(report2.is_ok(true), "{}", report2.format_human());
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.active_repo_path(), "/mnt/clouddrive/BaiduNetdisk/repo");
+    }
+
+    #[test]
+    fn test_rejects_invalid_pack_size_and_zero_retention() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+pack_size_mib = 256
+prune_max_unused = "150%"
+check_read_subset = "5/3"
+
+[repository.retention]
+keep_last = 0
+keep_weekly = 0
+keep_monthly = 0
+
+[cloud]
+enabled = false
+max_retries = 0
+
+[quiesce]
+command_timeout_secs = 5
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        let err_fields: HashSet<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.field.as_str())
+            .collect();
+        assert!(err_fields.contains("repository.pack_size_mib"));
+        assert!(err_fields.contains("repository.retention"));
+        assert!(err_fields.contains("repository.prune_max_unused"));
+        assert!(err_fields.contains("repository.check_read_subset"));
+        assert!(err_fields.contains("cloud.max_retries"));
+        assert!(err_fields.contains("quiesce.command_timeout_secs"));
+    }
+
+    #[test]
+    fn test_rejects_db_dump_path_traversal_and_duplicates() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+exclude_docker_volumes = ["   "]
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[quiesce]
+stop_openrc_services = [""]
+
+[[quiesce.db_dumps]]
+name = "db1"
+command = "mysqldump --all-databases"
+output_filename = "../escape.sql"
+
+[[quiesce.db_dumps]]
+name = "db1"
+command = ""
+output_filename = "sub/file.sql"
+
+[[quiesce.db_dumps]]
+name = "db2"
+command = "pg_dumpall"
+output_filename = "same.sql"
+
+[[quiesce.db_dumps]]
+name = "db3"
+command = "pg_dumpall"
+output_filename = "same.sql"
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.db_dumps[0].output_filename" && d.message.contains("..")));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.db_dumps[1].name" && d.message.contains("duplicate")));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.db_dumps[1].command"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.db_dumps[1].output_filename"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.db_dumps[3].output_filename" && d.message.contains("duplicate")));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "backup.exclude_docker_volumes[0]"));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.stop_openrc_services[0]"));
+    }
+
+    #[test]
+    fn test_warns_on_cross_platform_services_and_strict_mode() {
+        let toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/Users/admin/Docs", "/Users/admin/Docs/"]
+
+[repository]
+local_repo = "/Users/admin/Backups/repo"
+meta_dir = "/Users/admin/Backups/meta"
+password_file = "/Users/admin/.config/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[quiesce]
+stop_openrc_services = ["nginx"]
+stop_brew_services = ["redis", "redis"]
+stop_docker_containers = ["app", "app"]
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::MacOs, false);
+        assert!(!report.has_errors(), "{}", report.format_human());
+        assert!(report.has_warnings());
+        assert!(report.is_ok(false));
+        assert!(!report.is_ok(true));
+        assert_eq!(report.warn_count(), 4);
+        assert!(report.format_human().contains("[WARN]"));
+
+        // Linux with brew services also warns
+        let linux_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[quiesce]
+stop_brew_services = ["postgresql@16"]
+"#;
+        let (_, linux_report) = parse_and_validate_str(linux_toml, TargetOs::Alpine, false);
+        assert!(linux_report.is_ok(false));
+        assert!(!linux_report.is_ok(true));
+        assert!(linux_report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "quiesce.stop_brew_services" && d.severity == Severity::Warn));
+    }
+
+    #[test]
+    fn test_validates_password_file_existence_and_nonempty() {
+        // 1. Missing password file -> ERROR
+        let missing_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/nonexistent_alpine_vault_path_xyz"]
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/nonexistent_alpine_vault_key_xyz"
+
+[cloud]
+enabled = true
+mount_root = "/nonexistent_alpine_vault_mount_xyz"
+target_repo = "/nonexistent_alpine_vault_mount_xyz/repo"
+"#;
+        let (_, report) = parse_and_validate_str(missing_toml, TargetOs::Alpine, true);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "repository.password_file" && d.severity == Severity::Error));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "backup.include_paths[0]" && d.severity == Severity::Warn));
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "cloud.mount_root" && d.severity == Severity::Warn));
+
+        // 2. Empty password file -> ERROR
+        let empty_pw = NamedTempFile::new().expect("create temp file");
+        let empty_pw_str = empty_pw.path().to_string_lossy().replace('\\', "/");
+        let empty_toml = format!(
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "{empty_pw_str}"
+
+[cloud]
+enabled = false
+"#
+        );
+        let (_, empty_report) = parse_and_validate_str(&empty_toml, TargetOs::Alpine, true);
+        assert!(empty_report.diagnostics.iter().any(|d| {
+            d.field == "repository.password_file"
+                && d.severity == Severity::Error
+                && d.message.contains("empty")
+        }));
+
+        // 3. Non-empty password file -> passes (with chmod 600 on Unix)
+        let mut good_pw = NamedTempFile::new().expect("create temp file");
+        writeln!(good_pw, "super-secret-passphrase").expect("write password");
+        good_pw.flush().expect("flush password");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // First verify overly permissive mode triggers ERROR
+            std::fs::set_permissions(good_pw.path(), std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            let good_pw_str = good_pw.path().to_string_lossy().replace('\\', "/");
+            let perm_toml = format!(
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "{good_pw_str}"
+
+[cloud]
+enabled = false
+"#
+            );
+            let (_, perm_report) = parse_and_validate_str(&perm_toml, TargetOs::Alpine, true);
+            assert!(perm_report.diagnostics.iter().any(|d| {
+                d.field == "repository.password_file"
+                    && d.severity == Severity::Error
+                    && d.suggestion
+                        .as_deref()
+                        .is_some_and(|s| s.contains("chmod 600"))
+            }));
+
+            // Then tighten to 0600 and verify pass
+            std::fs::set_permissions(good_pw.path(), std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+        }
+
+        let good_pw_str = good_pw.path().to_string_lossy().replace('\\', "/");
+        let good_toml = format!(
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "{good_pw_str}"
+
+[cloud]
+enabled = false
+"#
+        );
+        let (_, good_report) = parse_and_validate_str(&good_toml, TargetOs::Alpine, true);
+        assert!(
+            good_report.is_ok(true),
+            "expected valid fs check: {}",
+            good_report.format_human()
+        );
+
+        // 4. load_and_validate on a real config file on disk
+        let mut cfg_file = NamedTempFile::new().expect("create temp config file");
+        write!(cfg_file, "{good_toml}").expect("write config");
+        cfg_file.flush().expect("flush config");
+        let (loaded_cfg, loaded_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+        assert!(loaded_cfg.is_some());
+        assert!(
+            loaded_report.is_ok(true),
+            "expected load_and_validate to pass: {}",
+            loaded_report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_example_templates_parse_and_validate_cleanly() {
+        let (alpine_cfg, alpine_report) =
+            parse_and_validate_str(example_toml(TargetOs::Alpine), TargetOs::Alpine, false);
+        assert!(alpine_cfg.is_some());
+        assert!(
+            alpine_report.is_ok(true),
+            "Alpine example failed validation:\n{}",
+            alpine_report.format_human()
+        );
+
+        let (macos_cfg, macos_report) =
+            parse_and_validate_str(example_toml(TargetOs::MacOs), TargetOs::MacOs, false);
+        assert!(macos_cfg.is_some());
+        assert!(
+            macos_report.is_ok(true),
+            "macOS example failed validation:\n{}",
+            macos_report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_restic_subset_and_prune_max_unused_validators() {
+        // Valid restic subsets
+        for ok in ["1%", "5%", "100%", "1/20", "5/5", "10K", "500m", "2G", "1t"] {
+            assert!(is_valid_restic_subset(ok), "expected valid subset: {ok}");
+        }
+        // Invalid restic subsets
+        for bad in ["", "0%", "101%", "+5%", "0/10", "5/4", "1/0", "0G", "5B", "G", "abc"] {
+            assert!(!is_valid_restic_subset(bad), "expected invalid subset: {bad}");
+        }
+
+        // Valid prune --max-unused
+        for ok in ["unlimited", "UNLIMITED", "0%", "10%", "100%", "0B", "500M", "2g", "1T", "12k"] {
+            assert!(
+                is_valid_prune_max_unused(ok),
+                "expected valid max_unused: {ok}"
+            );
+        }
+        // Invalid prune --max-unused
+        for bad in ["", "101%", "-1%", "+10%", "1/5", "500", "G", "10P", "never"] {
+            assert!(
+                !is_valid_prune_max_unused(bad),
+                "expected invalid max_unused: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_and_validate_missing_file_and_volume_export_modes() {
+        let (cfg, report) =
+            load_and_validate(Path::new("/nonexistent_alpine_vault_config_file.toml"), TargetOs::Alpine);
+        assert!(cfg.is_none());
+        assert!(report.has_errors());
+        assert_eq!(report.diagnostics[0].field, "config_file");
+
+        // Verify should_export_docker_volumes for Always / Never / Auto
+        let (mut cfg, _) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
+        let cfg = cfg.as_mut().unwrap();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Always;
+        assert!(cfg.should_export_docker_volumes(TargetOs::Alpine));
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        assert!(!cfg.should_export_docker_volumes(TargetOs::MacOs));
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Auto;
+        cfg.backup.mode = BackupMode::Directories;
+        assert!(cfg.should_export_docker_volumes(TargetOs::Alpine));
+    }
+
+    #[test]
+    fn test_rejects_relative_paths_and_cloud_repo_overlaps() {
+        let toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["relative/dir"]
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "relative/repo"
+meta_dir = "relative/meta"
+cache_dir = "relative/cache"
+password_file = "relative/key"
+
+[cloud]
+enabled = true
+mount_root = "relative/mnt"
+target_repo = "relative/mnt/repo"
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        let fields: HashSet<&str> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.field.as_str())
+            .collect();
+        assert!(fields.contains("backup.include_paths[0]"));
+        assert!(fields.contains("repository.local_repo"));
+        assert!(fields.contains("repository.meta_dir"));
+        assert!(fields.contains("repository.cache_dir"));
+        assert!(fields.contains("repository.password_file"));
+        assert!(fields.contains("cloud.mount_root"));
+        assert!(fields.contains("cloud.target_repo"));
+
+        // Cloud target_repo overlapping with local_repo and meta_dir
+        let overlap_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "/mnt/clouddrive/shared/repo"
+meta_dir = "/mnt/clouddrive/shared/repo/sub/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/shared/repo/sub"
+"#;
+        let (_, overlap_report) = parse_and_validate_str(overlap_toml, TargetOs::Alpine, false);
+        let cloud_errors = overlap_report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.field == "cloud.target_repo")
+            .count();
+        assert_eq!(cloud_errors, 2);
+
+        // local-mirror requires non-empty local_repo
+        let empty_local_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = ""
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (_, empty_local_report) =
+            parse_and_validate_str(empty_local_toml, TargetOs::Alpine, false);
+        assert!(empty_local_report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "repository.local_repo" && d.severity == Severity::Error));
+    }
+}

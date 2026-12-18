@@ -70,18 +70,54 @@ impl TargetOs {
     }
 }
 
-/// Normalize path string using forward slashes for cross-platform prefix checks.
+fn is_windows_drive(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Normalize path string using forward slashes, collapsing repeated slashes
+/// and lexically resolving `.` and `..` segments for cross-platform prefix checks.
 pub fn normalize_posix_path(p: &str) -> String {
     let trimmed = p.trim();
     let replaced = trimmed.replace('\\', "/");
     if replaced.is_empty() {
         return String::new();
     }
-    let stripped = replaced.trim_end_matches('/');
-    if stripped.is_empty() {
-        "/".to_string()
+
+    let is_abs = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if is_abs {
+                parts.pop();
+            } else if let Some(&last) = parts.last() {
+                if last == ".." {
+                    parts.push("..");
+                } else if !(parts.len() == 1 && is_windows_drive(last)) {
+                    parts.pop();
+                }
+            } else {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
     } else {
-        stripped.to_string()
+        parts.join("/")
     }
 }
 
@@ -134,6 +170,22 @@ mod tests {
         assert!(is_absolute_unix_or_native("/etc/alpine-vault"));
         assert!(!is_absolute_unix_or_native("relative/path"));
         assert!(!is_absolute_unix_or_native("   "));
+    }
+
+    #[test]
+    fn test_normalize_collapses_slashes_and_resolves_dots() {
+        assert_eq!(normalize_posix_path("/mnt//cd///repo/"), "/mnt/cd/repo");
+        assert_eq!(normalize_posix_path("/mnt/cd/../etc"), "/mnt/etc");
+        assert_eq!(normalize_posix_path("/mnt/cd/./repo"), "/mnt/cd/repo");
+        assert_eq!(normalize_posix_path("/../../etc"), "/etc");
+        assert_eq!(normalize_posix_path("a/b/../c/./d"), "a/c/d");
+        assert_eq!(normalize_posix_path("."), ".");
+
+        assert!(!path_is_same_or_under("/mnt/cd/../etc", "/mnt/cd"));
+        assert!(!path_is_same_or_under("/mnt/cd/..", "/mnt/cd"));
+        assert!(path_is_same_or_under("/mnt//cd/repo", "/mnt/cd"));
+        assert!(path_is_same_or_under("/mnt/cd/./repo", "/mnt/cd"));
+        assert!(path_is_same_or_under("/mnt/cd/sub/../repo", "/mnt/cd"));
     }
 
     #[test]
