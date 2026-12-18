@@ -86,7 +86,9 @@ fn unescape_proc_mount_field(raw: &str) -> String {
                 _ => {}
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -155,6 +157,29 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
     }
 
     false
+}
+
+struct ProbeGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> ProbeGuard<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
 }
 
 /// Verifies that the CloudDrive2 mountpoint is genuinely mounted, readable, and
@@ -228,6 +253,8 @@ pub fn verify_cloud_mount_health(
     let probe_path = target_repo.join(format!("{PROBE_PREFIX}-{pid}"));
     let payload = format!("alpine-vault-probe-pid-{pid}\n");
 
+    let mut probe_guard = ProbeGuard::new(&probe_path);
+
     fs::write(&probe_path, payload.as_bytes()).with_context(|| {
         format!(
             "failed to write cloud mount health probe '{}'",
@@ -235,30 +262,23 @@ pub fn verify_cloud_mount_health(
         )
     })?;
 
-    let read_res = fs::read_to_string(&probe_path).with_context(|| {
+    let read_back = fs::read_to_string(&probe_path).with_context(|| {
         format!(
             "failed to read back cloud mount health probe '{}'",
             probe_path.display()
         )
-    });
+    })?;
 
-    match read_res {
-        Ok(read_back) if read_back == payload => {}
-        Ok(read_back) => {
-            let _ = fs::remove_file(&probe_path);
-            bail!(
-                "cloud mount health probe '{}' content mismatch (expected {} bytes, read {} bytes)",
-                probe_path.display(),
-                payload.len(),
-                read_back.len()
-            );
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&probe_path);
-            return Err(err);
-        }
+    if read_back != payload {
+        bail!(
+            "cloud mount health probe '{}' content mismatch (expected {} bytes, read {} bytes)",
+            probe_path.display(),
+            payload.len(),
+            read_back.len()
+        );
     }
 
+    probe_guard.disarm();
     fs::remove_file(&probe_path).with_context(|| {
         format!(
             "failed to delete cloud mount health probe '{}'",
@@ -351,9 +371,11 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
 /// - Batch 1 (upload): `config`, `keys/*`, `data/*`
 /// - Batch 2 (upload): `index/*`, `snapshots/*`, and any other files
 /// - Batch 3 (delete): stale remote `snapshots/*`, `index/*`
-/// - Batch 4 (delete): stale remote `data/*`, `keys/*`, and any other files
+/// - Batch 4 (delete): stale remote `data/*`, `keys/*` (never `config`)
 ///
-/// Strictly ignores `locks/` and `.alpine-vault-probe*` files on both sides.
+/// Strictly ignores `locks/` and `.alpine-vault-probe*` files on both sides, and
+/// refuses to sync an uninitialized/empty local repository (missing `config`) onto
+/// a non-empty remote repository.
 pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
     if !local_repo.exists() || !local_repo.is_dir() {
         bail!(
@@ -374,6 +396,14 @@ pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
     } else {
         BTreeMap::new()
     };
+
+    if !local_files.contains_key("config") && !remote_files.is_empty() {
+        bail!(
+            "refusing to sync uninitialized or empty local repository '{}' (missing 'config') onto non-empty remote repository '{}'",
+            local_repo.display(),
+            remote_repo.display()
+        );
+    }
 
     let mut plan = SyncPlan::default();
 
@@ -397,7 +427,7 @@ pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
         if !local_files.contains_key(rel) {
             if rel.starts_with("snapshots/") || rel.starts_with("index/") {
                 plan.batch3_delete.push(rel.clone());
-            } else {
+            } else if rel.starts_with("data/") || rel.starts_with("keys/") {
                 plan.batch4_delete.push(rel.clone());
             }
         }
@@ -409,6 +439,15 @@ pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
     plan.batch4_delete.sort();
 
     Ok(plan)
+}
+
+fn finalize_sha256_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Computes the streaming SHA-256 hex digest (lowercase) of a file using a 256 KiB buffer.
@@ -428,17 +467,91 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
+    Ok(finalize_sha256_hex(hasher))
 }
 
 fn retry_backoff(base_delay_secs: u64, attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(6);
     Duration::from_secs(base_delay_secs.saturating_mul(1u64 << shift))
+}
+
+fn stream_copy_with_hash<F>(
+    src_file: &mut File,
+    src: &Path,
+    mut dst_file: File,
+    dst: &Path,
+    compute_hash: bool,
+    bandwidth_limit_mbps: u64,
+    sleep_fn: &mut F,
+) -> Result<(u64, Option<String>)>
+where
+    F: FnMut(Duration),
+{
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    let mut hasher = compute_hash.then(Sha256::new);
+    let bytes_per_sec = if bandwidth_limit_mbps > 0 {
+        Some((bandwidth_limit_mbps.saturating_mul(1024 * 1024)) as f64)
+    } else {
+        None
+    };
+
+    let start = Instant::now();
+    let mut total_written: u64 = 0;
+
+    loop {
+        let n = src_file
+            .read(&mut buf)
+            .with_context(|| format!("failed to read local file '{}'", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        if let Some(ref mut h) = hasher {
+            h.update(&buf[..n]);
+        }
+        dst_file
+            .write_all(&buf[..n])
+            .with_context(|| format!("failed to write remote file '{}'", dst.display()))?;
+        total_written = total_written.saturating_add(n as u64);
+
+        if let Some(rate) = bytes_per_sec {
+            if let Ok(expected_elapsed) =
+                Duration::try_from_secs_f64((total_written as f64) / rate)
+            {
+                let actual_elapsed = start.elapsed();
+                if expected_elapsed > actual_elapsed {
+                    sleep_fn(expected_elapsed - actual_elapsed);
+                }
+            }
+        }
+    }
+
+    dst_file
+        .flush()
+        .with_context(|| format!("failed to flush remote file '{}'", dst.display()))?;
+
+    match dst_file.sync_all() {
+        Ok(()) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            debug!(
+                path = %dst.display(),
+                error = %err,
+                "remote filesystem does not support fsync; continuing after flush"
+            );
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("failed to sync remote file '{}'", dst.display())));
+        }
+    }
+
+    drop(dst_file);
+
+    Ok((total_written, hasher.map(finalize_sha256_hex)))
 }
 
 fn copy_and_verify_file<F>(
@@ -450,6 +563,28 @@ fn copy_and_verify_file<F>(
 ) -> Result<u64>
 where
     F: FnMut(Duration),
+{
+    copy_and_verify_file_with(
+        src,
+        dst,
+        verify_mode,
+        bandwidth_limit_mbps,
+        sleep_fn,
+        sha256_file,
+    )
+}
+
+fn copy_and_verify_file_with<F, H>(
+    src: &Path,
+    dst: &Path,
+    verify_mode: VerifyMode,
+    bandwidth_limit_mbps: u64,
+    sleep_fn: &mut F,
+    remote_hash_fn: H,
+) -> Result<u64>
+where
+    F: FnMut(Duration),
+    H: FnOnce(&Path) -> Result<String>,
 {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -467,74 +602,54 @@ where
         .with_context(|| format!("failed to stat local file '{}'", src.display()))?
         .len();
 
-    let mut dst_file = File::create(dst)
+    let dst_file = File::create(dst)
         .with_context(|| format!("failed to create remote file '{}'", dst.display()))?;
 
-    let mut buf = vec![0u8; STREAM_BUF_SIZE];
-    let bytes_per_sec = if bandwidth_limit_mbps > 0 {
-        Some((bandwidth_limit_mbps.saturating_mul(1024 * 1024)) as f64)
-    } else {
-        None
-    };
+    let result = (|| -> Result<u64> {
+        let (total_written, local_hash) = stream_copy_with_hash(
+            &mut src_file,
+            src,
+            dst_file,
+            dst,
+            verify_mode == VerifyMode::Sha256,
+            bandwidth_limit_mbps,
+            sleep_fn,
+        )?;
 
-    let start = Instant::now();
-    let mut total_written: u64 = 0;
-
-    loop {
-        let n = src_file
-            .read(&mut buf)
-            .with_context(|| format!("failed to read local file '{}'", src.display()))?;
-        if n == 0 {
-            break;
-        }
-        dst_file
-            .write_all(&buf[..n])
-            .with_context(|| format!("failed to write remote file '{}'", dst.display()))?;
-        total_written = total_written.saturating_add(n as u64);
-
-        if let Some(rate) = bytes_per_sec {
-            let expected_elapsed = Duration::from_secs_f64((total_written as f64) / rate);
-            let actual_elapsed = start.elapsed();
-            if expected_elapsed > actual_elapsed {
-                sleep_fn(expected_elapsed - actual_elapsed);
-            }
-        }
-    }
-
-    dst_file
-        .flush()
-        .with_context(|| format!("failed to flush remote file '{}'", dst.display()))?;
-    dst_file
-        .sync_all()
-        .with_context(|| format!("failed to sync remote file '{}'", dst.display()))?;
-    drop(dst_file);
-
-    let remote_len = fs::metadata(dst)
-        .with_context(|| format!("failed to stat remote file '{}' after upload", dst.display()))?
-        .len();
-    if remote_len != expected_len {
-        bail!(
-            "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
-            dst.display(),
-            expected_len,
-            remote_len
-        );
-    }
-
-    if verify_mode == VerifyMode::Sha256 {
-        let local_hash = sha256_file(src)?;
-        let remote_hash = sha256_file(dst)?;
-        if remote_hash != local_hash {
+        let remote_len = fs::metadata(dst)
+            .with_context(|| {
+                format!("failed to stat remote file '{}' after upload", dst.display())
+            })?
+            .len();
+        if remote_len != expected_len {
             bail!(
-                "remote SHA-256 mismatch for '{}': local={} remote={}",
+                "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
                 dst.display(),
-                local_hash,
-                remote_hash
+                expected_len,
+                remote_len
             );
         }
+
+        if let Some(expected_hash) = local_hash {
+            let remote_hash = remote_hash_fn(dst)?;
+            if remote_hash != expected_hash {
+                bail!(
+                    "remote SHA-256 mismatch for '{}': local={} remote={}",
+                    dst.display(),
+                    expected_hash,
+                    remote_hash
+                );
+            }
+        }
+
+        Ok(total_written)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
     }
 
-    Ok(total_written)
+    result
 }
 
 /// Executes the 4-batch resumable, throttled, verified, and retried cloud sync.
@@ -1093,5 +1208,127 @@ clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         let err = verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo)
             .unwrap_err();
         assert!(err.to_string().contains("not mounted"));
+    }
+
+    #[test]
+    fn test_plan_sync_refuses_to_wipe_non_empty_remote_when_local_config_missing() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        // Remote has an existing Restic repository; local is empty / missing `config`
+        write_file(remote.path(), "config", b"remote-config");
+        write_file(remote.path(), "snapshots/snap-1", b"snap-data");
+        write_file(remote.path(), "data/00/pack-1", b"pack-data");
+
+        let err = plan_sync(local.path(), remote.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing 'config'"),
+            "unexpected error: {err}"
+        );
+
+        let cfg = CloudConfig::default();
+        let sync_err = execute_sync(local.path(), remote.path(), &cfg, false).unwrap_err();
+        assert!(sync_err.to_string().contains("missing 'config'"));
+
+        // Remote repository files must remain completely intact
+        assert!(join_rel_posix(remote.path(), "config").exists());
+        assert!(join_rel_posix(remote.path(), "snapshots/snap-1").exists());
+        assert!(join_rel_posix(remote.path(), "data/00/pack-1").exists());
+
+        // Also verify non-restic files at remote root are never scheduled in Batch 4
+        write_file(local.path(), "config", b"remote-config");
+        write_file(remote.path(), "README.txt", b"do-not-delete");
+        let plan = plan_sync(local.path(), remote.path()).unwrap();
+        assert!(!plan.batch4_delete.contains(&"README.txt".to_string()));
+        assert!(!plan.batch4_delete.contains(&"config".to_string()));
+        assert_eq!(plan.batch3_delete, vec!["snapshots/snap-1".to_string()]);
+        assert_eq!(plan.batch4_delete, vec!["data/00/pack-1".to_string()]);
+    }
+
+    #[test]
+    fn test_execute_sync_size_mode_and_config_in_batch1() {
+        let local = TempDir::new().unwrap();
+        let remote_parent = TempDir::new().unwrap();
+        let remote = remote_parent.path().join("fresh-remote-repo");
+
+        write_file(local.path(), "config", b"repo-config-v2");
+        write_file(local.path(), "keys/k1", b"key-json");
+        write_file(local.path(), "data/00/p1", b"pack-payload-bytes");
+        write_file(local.path(), "index/i1", b"index-bytes");
+        write_file(local.path(), "snapshots/s1", b"snap-bytes");
+
+        let plan = plan_sync(local.path(), &remote).unwrap();
+        assert_eq!(
+            plan.batch1_upload,
+            vec![
+                "config".to_string(),
+                "data/00/p1".to_string(),
+                "keys/k1".to_string(),
+            ]
+        );
+        assert_eq!(
+            plan.batch2_upload,
+            vec!["index/i1".to_string(), "snapshots/s1".to_string()]
+        );
+
+        let cfg = CloudConfig {
+            verify_mode: VerifyMode::Size,
+            bandwidth_limit_mbps: 1,
+            max_retries: 2,
+            retry_base_delay_secs: 1,
+            ..Default::default()
+        };
+
+        let mut throttle_sleeps = Vec::new();
+        let stats = execute_sync_with_sleep(local.path(), &remote, &cfg, false, |d| {
+            throttle_sleeps.push(d);
+        })
+        .unwrap();
+
+        assert_eq!(stats.uploaded_files, 5);
+        assert_eq!(stats.deleted_files, 0);
+        assert_eq!(stats.skipped_files, 0);
+
+        let diff = verify_remote_mirror(local.path(), &remote, VerifyMode::Sha256).unwrap();
+        assert!(diff.is_clean(), "expected clean mirror, got: {diff:?}");
+    }
+
+    #[test]
+    fn test_corrupted_upload_removes_remote_file_on_hash_mismatch() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        write_file(local.path(), "config", b"repo-config");
+        write_file(local.path(), "data/aa/pack1", b"original-pack-bytes");
+
+        let src = join_rel_posix(local.path(), "data/aa/pack1");
+        let dst = join_rel_posix(remote.path(), "data/aa/pack1");
+
+        let err = copy_and_verify_file_with(
+            &src,
+            &dst,
+            VerifyMode::Sha256,
+            0,
+            &mut |_| {},
+            |remote_dst| {
+                // Simulate silent same-size corruption on remote storage before verification reads it
+                fs::write(remote_dst, b"originaX-pack-bytes").unwrap();
+                sha256_file(remote_dst)
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !dst.exists(),
+            "corrupted same-size remote file must be removed so resumable sync retries it"
+        );
+
+        // Subsequent plan_sync still schedules the file for upload
+        let plan = plan_sync(local.path(), remote.path()).unwrap();
+        assert!(plan.batch1_upload.contains(&"data/aa/pack1".to_string()));
     }
 }
