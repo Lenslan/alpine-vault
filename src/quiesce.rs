@@ -28,15 +28,13 @@ fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
     let mut statuses = HashMap::new();
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else {
+        let (Some(name), Some(status)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if name.eq_ignore_ascii_case("Name") {
+        if name == "Name" && status == "Status" {
             continue;
         }
-        if let Some(status) = parts.next() {
-            statuses.insert(name.to_string(), status.to_string());
-        }
+        statuses.insert(name.to_string(), status.to_string());
     }
     statuses
 }
@@ -70,38 +68,31 @@ impl<'a> ServiceGuard<'a> {
         for container in dedup_preserving_order(&cfg.stop_docker_containers) {
             let inspect = CommandSpec::new("docker")
                 .args(["inspect", "-f", "{{.State.Running}}", &container]);
-            match runner.run(&inspect) {
-                Ok(out) if out.success() => {
-                    if out.stdout.trim() == "true" {
-                        let stop = CommandSpec::new("docker").args(["stop", &container]);
-                        let stop_out = runner.run(&stop).with_context(|| {
-                            format!("failed to execute docker stop for container '{container}'")
-                        })?;
-                        if !stop_out.success() {
-                            bail!(
-                                "docker stop '{container}' failed (exit {}): {}",
-                                stop_out.status_code,
-                                stop_out.stderr.trim()
-                            );
-                        }
-                        guard.stopped_docker.push(container);
+            let inspect_out = runner.run(&inspect).with_context(|| {
+                format!("failed to execute docker inspect for container '{container}'")
+            })?;
+            if inspect_out.success() {
+                if inspect_out.stdout.trim() == "true" {
+                    let stop = CommandSpec::new("docker").args(["stop", &container]);
+                    let stop_out = runner.run(&stop).with_context(|| {
+                        format!("failed to execute docker stop for container '{container}'")
+                    })?;
+                    if !stop_out.success() {
+                        bail!(
+                            "docker stop '{container}' failed (exit {}): {}",
+                            stop_out.status_code,
+                            stop_out.stderr.trim()
+                        );
                     }
+                    guard.stopped_docker.push(container);
                 }
-                Ok(out) => {
-                    tracing::warn!(
-                        container = %container,
-                        status = out.status_code,
-                        stderr = %out.stderr.trim(),
-                        "docker inspect failed; skipping container"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        container = %container,
-                        error = %err,
-                        "failed to run docker inspect; skipping container"
-                    );
-                }
+            } else {
+                tracing::warn!(
+                    container = %container,
+                    status = inspect_out.status_code,
+                    stderr = %inspect_out.stderr.trim(),
+                    "docker inspect failed; skipping container"
+                );
             }
         }
 
@@ -109,32 +100,24 @@ impl<'a> ServiceGuard<'a> {
         if os.is_linux() {
             for svc in dedup_preserving_order(&cfg.stop_openrc_services) {
                 let status = CommandSpec::new("rc-service").args([&svc, "status"]);
-                match runner.run(&status) {
-                    Ok(out) if out.success() => {
-                        let stop = CommandSpec::new("rc-service").args([&svc, "stop"]);
-                        let stop_out = runner.run(&stop).with_context(|| {
-                            format!("failed to execute rc-service stop for '{svc}'")
-                        })?;
-                        if !stop_out.success() {
-                            bail!(
-                                "rc-service '{svc}' stop failed (exit {}): {}",
-                                stop_out.status_code,
-                                stop_out.stderr.trim()
-                            );
-                        }
-                        guard.stopped_openrc.push(svc);
-                    }
-                    Ok(_) => {
-                        // Service is not started; skip without error.
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            service = %svc,
-                            error = %err,
-                            "failed to check rc-service status; skipping service"
+                let status_out = runner.run(&status).with_context(|| {
+                    format!("failed to execute rc-service status for '{svc}'")
+                })?;
+                if status_out.success() {
+                    let stop = CommandSpec::new("rc-service").args([&svc, "stop"]);
+                    let stop_out = runner.run(&stop).with_context(|| {
+                        format!("failed to execute rc-service stop for '{svc}'")
+                    })?;
+                    if !stop_out.success() {
+                        bail!(
+                            "rc-service '{svc}' stop failed (exit {}): {}",
+                            stop_out.status_code,
+                            stop_out.stderr.trim()
                         );
                     }
+                    guard.stopped_openrc.push(svc);
                 }
+                // Non-zero rc-service status means service is not started; skip without error.
             }
         }
 
@@ -142,7 +125,9 @@ impl<'a> ServiceGuard<'a> {
         if os == TargetOs::MacOs {
             let brew_services = dedup_preserving_order(&cfg.stop_brew_services);
             if !brew_services.is_empty() {
-                let list_cmd = CommandSpec::new("brew").args(["services", "list"]);
+                let list_cmd = CommandSpec::new("brew")
+                    .args(["services", "list"])
+                    .env("HOMEBREW_NO_COLOR", "1");
                 let list_out = runner
                     .run(&list_cmd)
                     .context("failed to execute `brew services list`")?;
@@ -276,8 +261,8 @@ fn validate_dump_filename(filename: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
-/// Runs configured logical database dumps matching `timing` and writes each stdout
-/// stream to `out_dir/<output_filename>`.
+/// Runs configured logical database dumps matching `timing` and streams each stdout
+/// directly to `out_dir/<output_filename>` via `CommandRunner::run_to_file`.
 pub fn run_db_dumps(
     runner: &dyn CommandRunner,
     dumps: &[DbDumpConfig],
@@ -289,23 +274,34 @@ pub fn run_db_dumps(
         return Ok(Vec::new());
     }
 
-    // Validate filenames before executing any commands.
-    for dump in &matching {
-        validate_dump_filename(&dump.output_filename)
+    // Validate filenames once before executing any commands.
+    let mut validated: Vec<(&DbDumpConfig, &str)> = Vec::with_capacity(matching.len());
+    for dump in matching {
+        let filename = validate_dump_filename(&dump.output_filename)
             .with_context(|| format!("invalid output_filename for db dump '{}'", dump.name))?;
+        validated.push((dump, filename));
     }
 
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create db dumps directory '{}'", out_dir.display()))?;
 
-    let mut created = Vec::with_capacity(matching.len());
-    for dump in matching {
-        let filename = validate_dump_filename(&dump.output_filename)?;
+    let mut created = Vec::with_capacity(validated.len());
+    for (dump, filename) in validated {
+        let target = out_dir.join(filename);
+        let tmp_target = out_dir.join(format!(".{filename}.tmp"));
         let spec = CommandSpec::new("sh").arg("-c").arg(&dump.command);
-        let output = runner
-            .run(&spec)
-            .with_context(|| format!("failed to execute db dump '{}'", dump.name))?;
+
+        let output = match runner.run_to_file(&spec, &tmp_target) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_target);
+                return Err(err)
+                    .with_context(|| format!("failed to execute db dump '{}'", dump.name));
+            }
+        };
+
         if !output.success() {
+            let _ = std::fs::remove_file(&tmp_target);
             bail!(
                 "db dump '{}' failed (exit {}): {}",
                 dump.name,
@@ -314,14 +310,17 @@ pub fn run_db_dumps(
             );
         }
 
-        let target = out_dir.join(filename);
-        std::fs::write(&target, output.stdout.as_bytes()).with_context(|| {
-            format!(
-                "failed to write db dump '{}' output to '{}'",
-                dump.name,
-                target.display()
-            )
-        })?;
+        if let Err(err) = std::fs::rename(&tmp_target, &target) {
+            let _ = std::fs::remove_file(&tmp_target);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to finalize db dump '{}' output at '{}'",
+                    dump.name,
+                    target.display()
+                )
+            });
+        }
+
         created.push(filename.to_string());
     }
 
@@ -505,7 +504,16 @@ mod tests {
             assert_eq!(guard.stopped_brew(), &["postgresql@16", "nginx"]);
         }
 
-        let calls = format_calls(&mock.calls());
+        let raw_calls = mock.calls();
+        let brew_list_call = raw_calls
+            .iter()
+            .find(|c| c.program == "brew" && c.args == ["services", "list"])
+            .expect("brew services list call should exist");
+        assert!(brew_list_call
+            .envs
+            .contains(&("HOMEBREW_NO_COLOR".to_string(), "1".to_string())));
+
+        let calls = format_calls(&raw_calls);
         assert_eq!(
             calls,
             vec![
@@ -520,6 +528,24 @@ mod tests {
                 "docker start web",
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_brew_services_list() {
+        let sample = "\n\
+            Name          Status  User  File\n\
+            postgresql@16 started admin ~/Library/LaunchAgents/homebrew.mxcl.postgresql@16.plist\n\
+            redis         none\n\
+            nginx         error   root  /Library/LaunchDaemons/homebrew.mxcl.nginx.plist\n\
+            Name          started admin /tmp/service-literally-named-Name.plist\n\
+            lonely_column_only\n";
+
+        let parsed = parse_brew_services_list(sample);
+        assert_eq!(parsed.get("postgresql@16").map(String::as_str), Some("started"));
+        assert_eq!(parsed.get("redis").map(String::as_str), Some("none"));
+        assert_eq!(parsed.get("nginx").map(String::as_str), Some("error"));
+        assert_eq!(parsed.get("Name").map(String::as_str), Some("started"));
+        assert!(!parsed.contains_key("lonely_column_only"));
     }
 
     #[test]
@@ -594,6 +620,8 @@ mod tests {
             .to_string();
         assert!(err.contains("mysql-main"));
         assert!(err.contains("access denied for user"));
+        assert!(!out_dir.join("mysql.sql").exists());
+        assert!(!out_dir.join(".mysql.sql.tmp").exists());
 
         // Unsafe filename rejected as defense-in-depth
         for bad_name in ["../escape.sql", "sub/file.sql", r"sub\file.sql", "."] {
@@ -605,5 +633,51 @@ mod tests {
             }];
             assert!(run_db_dumps(&mock, &bad_dump, DumpTiming::BeforeStop, &out_dir).is_err());
         }
+    }
+
+    #[test]
+    fn test_service_guard_propagates_spawn_error_and_rolls_back() {
+        struct SpawnFailOpenRcRunner {
+            inner: MockRunner,
+        }
+        impl CommandRunner for SpawnFailOpenRcRunner {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+                if spec.program == "rc-service" {
+                    anyhow::bail!("failed to spawn rc-service: permission denied");
+                }
+                self.inner.run(spec)
+            }
+        }
+
+        let inner = MockRunner::new();
+        inner.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        let runner = SpawnFailOpenRcRunner {
+            inner: inner.clone(),
+        };
+
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db".into()],
+            stop_openrc_services: vec!["mariadb".into()],
+            ..Default::default()
+        };
+
+        let err = ServiceGuard::quiesce(&runner, &cfg, TargetOs::Alpine)
+            .err()
+            .expect("spawn error should propagate")
+            .to_string();
+        assert!(err.contains("mariadb"));
+
+        // Docker container stopped before spawn error must be rolled back via Drop.
+        assert_eq!(
+            format_calls(&inner.calls()),
+            vec![
+                "docker inspect -f {{.State.Running}} db",
+                "docker stop db",
+                "docker start db",
+            ]
+        );
     }
 }

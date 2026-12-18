@@ -6,17 +6,26 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CompressionMode, RetentionConfig};
 use crate::runner::{CommandRunner, CommandSpec};
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotInfo {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub short_id: String,
     pub time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub hostname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub paths: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
 }
 
@@ -137,13 +146,18 @@ impl<'a> ResticRepo<'a> {
         if req.one_file_system {
             cmd = cmd.arg("--one-file-system");
         }
-        for tag in &req.tags {
+        for tag in req.tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--tag", tag]);
         }
-        for exclude in &req.excludes {
+        for exclude in req
+            .excludes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             cmd = cmd.args(["--exclude", exclude]);
         }
-        cmd = cmd.args(req.paths.iter().cloned());
+        cmd = cmd.arg("--").args(req.paths.iter().cloned());
 
         let out = self
             .runner
@@ -157,7 +171,7 @@ impl<'a> ResticRepo<'a> {
             );
         }
 
-        for line in out.stdout.lines() {
+        for line in out.stdout.lines().rev() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -183,6 +197,10 @@ impl<'a> ResticRepo<'a> {
         retention: &RetentionConfig,
         max_unused: &str,
     ) -> Result<String> {
+        if retention.keep_last == 0 && retention.keep_weekly == 0 && retention.keep_monthly == 0 {
+            bail!("restic forget --prune refused: retention policy must keep at least 1 snapshot");
+        }
+
         let mut cmd = self.base_cmd().args(["forget", "--prune"]);
         let max_unused = max_unused.trim();
         if !max_unused.is_empty() {
@@ -258,7 +276,12 @@ impl<'a> ResticRepo<'a> {
     }
 
     pub fn ls_paths(&self, snapshot: &str) -> Result<Vec<String>> {
-        let cmd = self.base_cmd().args(["ls", snapshot]);
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            bail!("restic ls requires a non-empty snapshot ID");
+        }
+
+        let cmd = self.base_cmd().args(["ls", "--", snapshot]);
         let out = self
             .runner
             .run(&cmd)
@@ -282,13 +305,19 @@ impl<'a> ResticRepo<'a> {
     }
 
     pub fn restore(&self, snapshot: &str, target: &Path, includes: &[String]) -> Result<()> {
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            bail!("restic restore requires a non-empty snapshot ID");
+        }
+
         let target_str = target.to_string_lossy().into_owned();
         let mut cmd = self
             .base_cmd()
-            .args(["restore", snapshot, "--target", &target_str]);
+            .args(["restore", "--target", &target_str]);
         for inc in includes {
             cmd = cmd.args(["--include", inc]);
         }
+        cmd = cmd.args(["--", snapshot]);
 
         let out = self
             .runner
@@ -316,7 +345,7 @@ mod tests {
         mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
         mock.push_response("restic check --read-data-subset=5%", CommandOutput::ok("no errors\n"));
         mock.push_response(
-            "restic ls latest",
+            "restic ls -- latest",
             CommandOutput::ok("snapshot abcdef12 of [/etc] at 2026-01-01:\n/etc\n/etc/hosts\n"),
         );
 
@@ -334,6 +363,7 @@ mod tests {
             repo.ls_paths("latest").unwrap(),
             vec!["/etc".to_string(), "/etc/hosts".to_string()]
         );
+        assert!(repo.ls_paths("   ").is_err());
 
         let calls = mock.calls();
         assert_eq!(calls.len(), 4);
@@ -375,8 +405,8 @@ mod tests {
         let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
         let req = BackupRequest {
             paths: vec!["/etc".into(), "/var/data".into()],
-            excludes: vec!["/tmp".into(), "*.log".into()],
-            tags: vec!["alpine-vault".into(), "scheduled".into()],
+            excludes: vec!["/tmp".into(), "   ".into(), "*.log".into()],
+            tags: vec!["alpine-vault".into(), "".into(), "scheduled".into()],
             one_file_system: true,
             compression: CompressionMode::Max,
             pack_size_mib: 64,
@@ -405,6 +435,7 @@ mod tests {
                 "/tmp",
                 "--exclude",
                 "*.log",
+                "--",
                 "/etc",
                 "/var/data",
             ]
@@ -472,6 +503,15 @@ mod tests {
                 "2",
             ]
         );
+
+        // All-zero retention is refused before invoking restic
+        let zero_retention = RetentionConfig {
+            keep_last: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+        };
+        assert!(repo.forget_and_prune(&zero_retention, "10%").is_err());
+        assert_eq!(mock.calls().len(), 2);
     }
 
     #[test]
@@ -491,7 +531,11 @@ mod tests {
                     },
                     {
                         "id": "2222222222222222",
-                        "time": "2026-12-17T02:00:00Z"
+                        "short_id": null,
+                        "time": "2026-12-17T02:00:00Z",
+                        "hostname": null,
+                        "paths": null,
+                        "tags": null
                     }
                 ]"#,
             ),
@@ -510,7 +554,9 @@ mod tests {
         assert_eq!(snaps[0].tags, vec!["alpine-vault"]);
         assert_eq!(snaps[1].id, "2222222222222222");
         assert_eq!(snaps[1].short_id, "");
+        assert_eq!(snaps[1].hostname, "");
         assert!(snaps[1].paths.is_empty());
+        assert!(snaps[1].tags.is_empty());
 
         assert!(repo.snapshots().unwrap().is_empty());
         assert!(repo.snapshots().unwrap().is_empty());
@@ -530,6 +576,11 @@ mod tests {
         repo.restore("latest", Path::new("/tmp/restore-target"), &includes)
             .unwrap();
 
+        // Empty snapshot rejected before invoking restic
+        assert!(repo
+            .restore("   ", Path::new("/tmp/restore-target"), &includes)
+            .is_err());
+
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].program, "restic");
@@ -539,13 +590,14 @@ mod tests {
                 "--cache-dir",
                 "/var/cache/alpine-vault",
                 "restore",
-                "latest",
                 "--target",
                 "/tmp/restore-target",
                 "--include",
                 "/etc/nginx",
                 "--include",
                 "/var/www",
+                "--",
+                "latest",
             ]
         );
         assert!(calls[0].envs.contains(&(

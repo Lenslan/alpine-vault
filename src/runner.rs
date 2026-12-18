@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -78,6 +79,19 @@ impl CommandOutput {
 pub trait CommandRunner: Send + Sync {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput>;
 
+    fn run_to_file(&self, spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
+        let out = self.run(spec)?;
+        if out.success() {
+            std::fs::write(stdout_path, out.stdout.as_bytes()).with_context(|| {
+                format!(
+                    "failed to write command output to {}",
+                    stdout_path.display()
+                )
+            })?;
+        }
+        Ok(out)
+    }
+
     fn which(&self, program: &str) -> bool {
         let probe = if cfg!(windows) {
             CommandSpec::new("where").arg(program)
@@ -123,6 +137,76 @@ impl CommandRunner for RealRunner {
         Ok(CommandOutput {
             status_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        })
+    }
+
+    fn run_to_file(&self, spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
+        let file = std::fs::File::create(stdout_path).with_context(|| {
+            format!(
+                "failed to create output file `{}` for command `{}`",
+                stdout_path.display(),
+                spec.program
+            )
+        })?;
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        for (k, v) in &spec.envs {
+            cmd.env(k, v);
+        }
+        cmd.stdout(Stdio::from(file)).stderr(Stdio::piped());
+        if spec.stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let spawn_res = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn command `{}`", spec.program));
+        // Drop `cmd` before any potential cleanup so its file handle is released on Windows.
+        drop(cmd);
+
+        let mut child = match spawn_res {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = std::fs::remove_file(stdout_path);
+                return Err(err);
+            }
+        };
+
+        if let Some(data) = &spec.stdin_data {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(err) = stdin.write_all(data) {
+                    drop(stdin);
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(stdout_path);
+                    return Err(err.into());
+                }
+            }
+        }
+
+        let output = match child
+            .wait_with_output()
+            .with_context(|| format!("failed waiting on command `{}`", spec.program))
+        {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = std::fs::remove_file(stdout_path);
+                return Err(err);
+            }
+        };
+
+        let status_code = output.status.code().unwrap_or(-1);
+        if status_code != 0 {
+            let _ = std::fs::remove_file(stdout_path);
+        }
+
+        Ok(CommandOutput {
+            status_code,
+            stdout: String::new(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         })
     }
@@ -233,5 +317,37 @@ mod tests {
         mock.allow_bin("restic");
         assert!(mock.which("restic"));
         assert!(!mock.which("docker"));
+    }
+
+    #[test]
+    fn test_run_to_file_writes_on_success_and_cleans_up_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("dump.sql");
+        let fail_path = dir.path().join("failed.sql");
+
+        let mock = MockRunner::new();
+        mock.push_response("sh -c dump", CommandOutput::ok("SELECT 1;\n"));
+        mock.push_response("sh -c bad", CommandOutput::err(1, "boom"));
+
+        let out = mock
+            .run_to_file(&CommandSpec::new("sh").args(["-c", "dump"]), &ok_path)
+            .unwrap();
+        assert!(out.success());
+        assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "SELECT 1;\n");
+
+        let fail_out = mock
+            .run_to_file(&CommandSpec::new("sh").args(["-c", "bad"]), &fail_path)
+            .unwrap();
+        assert!(!fail_out.success());
+        assert!(!fail_path.exists());
+
+        // RealRunner removes created output file if spawn fails
+        let real_missing = dir.path().join("real_missing.out");
+        let real_err = RealRunner.run_to_file(
+            &CommandSpec::new("definitely_nonexistent_alpine_vault_bin_xyz"),
+            &real_missing,
+        );
+        assert!(real_err.is_err());
+        assert!(!real_missing.exists());
     }
 }
