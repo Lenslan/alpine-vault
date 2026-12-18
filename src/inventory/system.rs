@@ -1,0 +1,754 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::{BackupMode, Config};
+use crate::inventory::docker_compose::generate_compose_from_inspect;
+use crate::platform::TargetOs;
+use crate::runner::{CommandRunner, CommandSpec};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BootloaderInfo {
+    pub firmware: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemInfo {
+    pub source_os: TargetOs,
+    pub hostname: String,
+    pub arch: String,
+    pub os_release: String,
+    pub kernel: String,
+    pub bootloader: Option<BootloaderInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostServicesInventory {
+    pub openrc_services: Vec<String>,
+    pub brew_services: Vec<String>,
+    pub launchd_plists: Vec<String>,
+    pub crontabs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub created_at: String,
+    pub source_os: TargetOs,
+    pub arch: String,
+    pub backup_mode: BackupMode,
+    pub include_paths: Vec<String>,
+    pub docker_available: bool,
+    pub container_count: usize,
+    pub named_volumes: Vec<String>,
+    pub bind_mount_sources: Vec<String>,
+    pub compose_file_paths: Vec<String>,
+    pub has_brewfile: bool,
+    pub db_dumps: Vec<String>,
+}
+
+fn run_stdout_opt(runner: &dyn CommandRunner, spec: &CommandSpec) -> Option<String> {
+    match runner.run(spec) {
+        Ok(out) if out.success() => Some(out.stdout),
+        Ok(out) => {
+            tracing::debug!(
+                program = %spec.program,
+                code = out.status_code,
+                stderr = %out.stderr.trim(),
+                "probe command exited non-zero"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::debug!(program = %spec.program, error = %err, "probe command failed to run");
+            None
+        }
+    }
+}
+
+fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let serialized = serde_json::to_string_pretty(value)
+        .with_context(|| format!("failed to serialize JSON for '{}'", path.display()))?;
+    fs::write(path, serialized)
+        .with_context(|| format!("failed to write '{}'", path.display()))?;
+    Ok(())
+}
+
+fn parse_json_lines(raw: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => items.push(v),
+            Err(err) => {
+                tracing::debug!(line = trimmed, error = %err, "skipping non-JSON line");
+            }
+        }
+    }
+    items
+}
+
+fn parse_openrc_services(rc_update_output: &str) -> Vec<String> {
+    let mut services = BTreeSet::new();
+    for line in rc_update_output.lines() {
+        if let Some((left, _right)) = line.split_once('|') {
+            let name = left.trim();
+            if !name.is_empty() {
+                services.insert(name.to_string());
+            }
+        }
+    }
+    services.into_iter().collect()
+}
+
+fn parse_brew_services(brew_list_output: &str) -> Vec<String> {
+    let mut services = BTreeSet::new();
+    for line in brew_list_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(name) = trimmed.split_whitespace().next() {
+            if name.eq_ignore_ascii_case("name") {
+                continue;
+            }
+            services.insert(name.to_string());
+        }
+    }
+    services.into_iter().collect()
+}
+
+fn probe_linux_bootloader() -> BootloaderInfo {
+    let firmware = if Path::new("/sys/firmware/efi").exists() {
+        "uefi"
+    } else {
+        "bios"
+    }
+    .to_string();
+
+    let kind = if Path::new("/boot/grub/grub.cfg").exists()
+        || Path::new("/etc/default/grub").exists()
+        || Path::new("/boot/efi/EFI/alpine/grubx64.efi").exists()
+    {
+        "grub"
+    } else if Path::new("/boot/extlinux.conf").exists()
+        || Path::new("/etc/update-extlinux.conf").exists()
+    {
+        "extlinux"
+    } else {
+        "unknown"
+    }
+    .to_string();
+
+    BootloaderInfo { firmware, kind }
+}
+
+fn collect_linux_crontabs(runner: &dyn CommandRunner) -> Vec<String> {
+    let mut entries = BTreeSet::new();
+
+    if let Ok(read_dir) = fs::read_dir("/etc/crontabs") {
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    let user = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    for line in content.lines() {
+                        let t = line.trim();
+                        if !t.is_empty() && !t.starts_with('#') {
+                            entries.insert(format!("{user}: {t}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(stdout) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
+        for line in stdout.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                entries.insert(t.to_string());
+            }
+        }
+    }
+
+    entries.into_iter().collect()
+}
+
+fn collect_macos_launchd_plists() -> Vec<String> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            search_dirs.push(PathBuf::from(home).join("Library/LaunchAgents"));
+        }
+    }
+    search_dirs.push(PathBuf::from("/Library/LaunchAgents"));
+    search_dirs.push(PathBuf::from("/Library/LaunchDaemons"));
+
+    let mut plists = BTreeSet::new();
+    for dir in search_dirs {
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("plist") {
+                    plists.insert(p.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    plists.into_iter().collect()
+}
+
+/// Collects host OS, package/service, and Docker inventory into `meta_dir` and returns the
+/// top-level `Manifest` (also persisted as `meta_dir/manifest.json`).
+pub fn collect_inventory(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+    meta_dir: &Path,
+) -> Result<Manifest> {
+    if meta_dir.exists() {
+        fs::remove_dir_all(meta_dir).with_context(|| {
+            format!(
+                "failed to clean existing metadata directory '{}'",
+                meta_dir.display()
+            )
+        })?;
+    }
+    let docker_dir = meta_dir.join("docker");
+    fs::create_dir_all(&docker_dir).with_context(|| {
+        format!(
+            "failed to create metadata directories under '{}'",
+            meta_dir.display()
+        )
+    })?;
+
+    let hostname = run_stdout_opt(runner, &CommandSpec::new("hostname"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let arch = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-m"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let kernel = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-r"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut host_services = HostServicesInventory::default();
+    let mut has_brewfile = false;
+    let os_release: String;
+    let bootloader: Option<BootloaderInfo>;
+
+    match os {
+        TargetOs::Alpine | TargetOs::Linux => {
+            os_release = fs::read_to_string("/etc/alpine-release")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    run_stdout_opt(runner, &CommandSpec::new("uname").arg("-s"))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| os.as_str().to_string());
+
+            if let Some(apk_pkgs) =
+                run_stdout_opt(runner, &CommandSpec::new("apk").args(["info", "-v"]))
+            {
+                fs::write(meta_dir.join("apk-packages.txt"), apk_pkgs)
+                    .context("failed to write apk-packages.txt")?;
+            }
+
+            if let Ok(world) = fs::read_to_string("/etc/apk/world") {
+                fs::write(meta_dir.join("apk-world.txt"), world)
+                    .context("failed to write apk-world.txt")?;
+            }
+
+            let rc_status =
+                run_stdout_opt(runner, &CommandSpec::new("rc-status").arg("-a")).unwrap_or_default();
+            let rc_update = run_stdout_opt(runner, &CommandSpec::new("rc-update").arg("show"))
+                .unwrap_or_default();
+            host_services.openrc_services = parse_openrc_services(&rc_update);
+            write_json_pretty(
+                &meta_dir.join("openrc-services.json"),
+                &json!({
+                    "services": host_services.openrc_services,
+                    "rc_status": rc_status,
+                    "rc_update": rc_update,
+                }),
+            )?;
+
+            let blkid = run_stdout_opt(runner, &CommandSpec::new("blkid")).unwrap_or_default();
+            let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
+            write_json_pretty(
+                &meta_dir.join("disks.json"),
+                &json!({
+                    "blkid": blkid,
+                    "fstab": fstab,
+                }),
+            )?;
+
+            bootloader = Some(probe_linux_bootloader());
+            host_services.crontabs = collect_linux_crontabs(runner);
+        }
+        TargetOs::MacOs => {
+            os_release = run_stdout_opt(runner, &CommandSpec::new("sw_vers"))
+                .map(|s| {
+                    s.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "macos".to_string());
+
+            bootloader = None;
+
+            let brewfile_path = meta_dir.join("Brewfile");
+            let file_arg = format!("--file={}", brewfile_path.display());
+            let brew_dump_ok = run_stdout_opt(
+                runner,
+                &CommandSpec::new("brew").args(["bundle", "dump", "--force", &file_arg]),
+            )
+            .is_some();
+            has_brewfile = brew_dump_ok && brewfile_path.exists();
+
+            let brew_services_raw =
+                run_stdout_opt(runner, &CommandSpec::new("brew").args(["services", "list"]))
+                    .unwrap_or_default();
+            host_services.brew_services = parse_brew_services(&brew_services_raw);
+            write_json_pretty(
+                &meta_dir.join("brew-services.json"),
+                &json!({
+                    "services": host_services.brew_services,
+                    "raw": brew_services_raw,
+                }),
+            )?;
+
+            host_services.launchd_plists = collect_macos_launchd_plists();
+
+            if let Some(cron) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
+                host_services.crontabs = cron
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(ToString::to_string)
+                    .collect();
+            }
+        }
+        TargetOs::Other => {
+            os_release = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-s"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "other".to_string());
+            bootloader = None;
+        }
+    }
+
+    // Docker collection (common to both OSes)
+    let docker_available =
+        run_stdout_opt(runner, &CommandSpec::new("docker").arg("info")).is_some();
+
+    let mut container_count = 0usize;
+    let mut named_volumes_set: BTreeSet<String> = BTreeSet::new();
+    let mut bind_mount_sources: Vec<String> = Vec::new();
+    let mut compose_file_paths: Vec<String> = Vec::new();
+
+    if docker_available {
+        if let Some(ps_out) = run_stdout_opt(runner, &CommandSpec::new("docker").args(["ps", "-aq"]))
+        {
+            let ids: Vec<String> = ps_out.split_whitespace().map(ToString::to_string).collect();
+            if !ids.is_empty() {
+                let mut inspect_spec = CommandSpec::new("docker").arg("inspect");
+                inspect_spec = inspect_spec.args(ids);
+                if let Some(inspect_json) = run_stdout_opt(runner, &inspect_spec) {
+                    fs::write(docker_dir.join("containers-inspect.json"), &inspect_json)
+                        .context("failed to write containers-inspect.json")?;
+
+                    let generated = generate_compose_from_inspect(&inspect_json)
+                        .context("failed to generate compose inventory from docker inspect")?;
+
+                    fs::write(
+                        docker_dir.join("docker-compose.generated.yml"),
+                        &generated.compose_yaml,
+                    )
+                    .context("failed to write docker-compose.generated.yml")?;
+
+                    write_json_pretty(
+                        &docker_dir.join("compose-files-index.json"),
+                        &generated.compose_file_paths,
+                    )?;
+
+                    container_count = generated.container_count;
+                    named_volumes_set.extend(generated.named_volumes);
+                    bind_mount_sources = generated.bind_mount_sources;
+                    compose_file_paths = generated.compose_file_paths;
+                }
+            }
+        }
+
+        if let Some(vol_out) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("docker").args(["volume", "ls", "--format", "{{json .}}"]),
+        ) {
+            let vol_entries = parse_json_lines(&vol_out);
+            for entry in &vol_entries {
+                if let Some(name) = entry.get("Name").and_then(Value::as_str) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        named_volumes_set.insert(trimmed.to_string());
+                    }
+                }
+            }
+            write_json_pretty(&docker_dir.join("volumes.json"), &vol_entries)?;
+        }
+
+        if let Some(net_out) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("docker").args(["network", "ls", "--format", "{{json .}}"]),
+        ) {
+            let net_entries = parse_json_lines(&net_out);
+            write_json_pretty(&docker_dir.join("networks.json"), &net_entries)?;
+        }
+    }
+
+    let system_info = SystemInfo {
+        source_os: os,
+        hostname,
+        arch: arch.clone(),
+        os_release,
+        kernel,
+        bootloader,
+    };
+    write_json_pretty(&meta_dir.join("system.json"), &system_info)?;
+    write_json_pretty(&meta_dir.join("host-services.json"), &host_services)?;
+
+    let manifest = Manifest {
+        schema_version: 1,
+        created_at: Utc::now().to_rfc3339(),
+        source_os: os,
+        arch,
+        backup_mode: cfg.backup.mode,
+        include_paths: cfg.backup.include_paths.clone(),
+        docker_available,
+        container_count,
+        named_volumes: named_volumes_set.into_iter().collect(),
+        bind_mount_sources,
+        compose_file_paths,
+        has_brewfile,
+        db_dumps: Vec::new(),
+    };
+    write_json_pretty(&meta_dir.join("manifest.json"), &manifest)?;
+
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_and_validate_str;
+    use crate::runner::{CommandOutput, MockRunner};
+    use tempfile::tempdir;
+
+    fn sample_alpine_config() -> Config {
+        let toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        parse_and_validate_str(toml, TargetOs::Alpine, false)
+            .0
+            .expect("valid alpine config")
+    }
+
+    fn sample_macos_config() -> Config {
+        let toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/Users/admin/Projects", "/Users/admin/Documents"]
+
+[repository]
+local_repo = "/Users/admin/Backups/repo"
+meta_dir = "/Users/admin/Backups/meta"
+password_file = "/Users/admin/.config/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        parse_and_validate_str(toml, TargetOs::MacOs, false)
+            .0
+            .expect("valid macos config")
+    }
+
+    fn sample_inspect_json() -> &'static str {
+        r#"[
+          {
+            "Name": "/web-app",
+            "Config": {
+              "Image": "nginx:alpine",
+              "Env": ["ENV=prod"],
+              "Labels": {
+                "com.docker.compose.project.config_files": "/srv/web/docker-compose.yml"
+              }
+            },
+            "HostConfig": {
+              "RestartPolicy": { "Name": "always", "MaximumRetryCount": 0 },
+              "PortBindings": {
+                "80/tcp": [{ "HostIp": "0.0.0.0", "HostPort": "8080" }]
+              },
+              "NetworkMode": "web_net"
+            },
+            "Mounts": [
+              { "Type": "bind", "Source": "/srv/web/html", "Destination": "/usr/share/nginx/html", "RW": true },
+              { "Type": "volume", "Name": "web_data", "Source": "/var/lib/docker/volumes/web_data/_data", "Destination": "/data", "RW": true }
+            ],
+            "NetworkSettings": {
+              "Networks": { "web_net": {} }
+            }
+          }
+        ]"#
+    }
+
+    /// Wrapper around `MockRunner` that also materializes `--file=<path>` when `brew bundle dump`
+    /// is invoked, matching real Homebrew behavior.
+    struct BrewMockRunner {
+        inner: MockRunner,
+    }
+
+    impl CommandRunner for BrewMockRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+            let out = self.inner.run(spec)?;
+            if spec.program == "brew"
+                && spec.args.first().map(String::as_str) == Some("bundle")
+                && out.success()
+            {
+                for arg in &spec.args {
+                    if let Some(path) = arg.strip_prefix("--file=") {
+                        fs::write(path, "brew \"restic\"\nbrew \"jq\"\n")?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn test_collect_inventory_alpine_with_docker() {
+        let dir = tempdir().expect("create tempdir");
+        let meta_dir = dir.path().join("meta");
+        // Seed a stale file to verify `collect_inventory` cleans `meta_dir`.
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(meta_dir.join("stale.txt"), "old").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("hostname", CommandOutput::ok("alpine-node-01\n"));
+        mock.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock.push_response("uname -r", CommandOutput::ok("6.6.32-0-lts\n"));
+        mock.push_response("uname -s", CommandOutput::ok("Linux\n"));
+        mock.push_response(
+            "apk info -v",
+            CommandOutput::ok("alpine-base-3.20.0-r0\ndocker-26.1.3-r0\n"),
+        );
+        mock.push_response(
+            "rc-status -a",
+            CommandOutput::ok("Runlevel: default\n docker [ started ]\n sshd [ started ]\n"),
+        );
+        mock.push_response(
+            "rc-update show",
+            CommandOutput::ok("               docker | default\n                 sshd | default\n"),
+        );
+        mock.push_response(
+            "blkid",
+            CommandOutput::ok("/dev/sda1: UUID=\"1234\" TYPE=\"ext4\"\n"),
+        );
+        mock.push_response(
+            "crontab -l",
+            CommandOutput::ok("# comment\n0 3 * * * /usr/local/bin/alpine-vault backup\n"),
+        );
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1.3\n"));
+        mock.push_response("docker ps -aq", CommandOutput::ok("abc123\n"));
+        mock.push_response("docker inspect abc123", CommandOutput::ok(sample_inspect_json()));
+        mock.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok(
+                "{\"Driver\":\"local\",\"Name\":\"web_data\"}\n{\"Driver\":\"local\",\"Name\":\"orphan_vol\"}\n",
+            ),
+        );
+        mock.push_response(
+            "docker network ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"bridge\",\"Name\":\"web_net\"}\n"),
+        );
+
+        let cfg = sample_alpine_config();
+        let manifest =
+            collect_inventory(&mock, &cfg, TargetOs::Alpine, &meta_dir).expect("collect inventory");
+
+        assert!(!meta_dir.join("stale.txt").exists());
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.source_os, TargetOs::Alpine);
+        assert_eq!(manifest.arch, "x86_64");
+        assert_eq!(manifest.backup_mode, BackupMode::FullSystem);
+        assert!(manifest.docker_available);
+        assert_eq!(manifest.container_count, 1);
+        // Includes both mounted `web_data` and unmounted `orphan_vol`.
+        assert_eq!(
+            manifest.named_volumes,
+            vec!["orphan_vol".to_string(), "web_data".to_string()]
+        );
+        assert_eq!(
+            manifest.bind_mount_sources,
+            vec!["/srv/web/html".to_string()]
+        );
+        assert_eq!(
+            manifest.compose_file_paths,
+            vec!["/srv/web/docker-compose.yml".to_string()]
+        );
+        assert!(!manifest.has_brewfile);
+
+        // Verify expected metadata artifacts exist on disk.
+        assert!(meta_dir.join("apk-packages.txt").exists());
+        assert!(meta_dir.join("openrc-services.json").exists());
+        assert!(meta_dir.join("disks.json").exists());
+        assert!(meta_dir.join("system.json").exists());
+        assert!(meta_dir.join("host-services.json").exists());
+        assert!(meta_dir.join("manifest.json").exists());
+        assert!(meta_dir.join("docker/containers-inspect.json").exists());
+        assert!(meta_dir.join("docker/docker-compose.generated.yml").exists());
+        assert!(meta_dir.join("docker/compose-files-index.json").exists());
+        assert!(meta_dir.join("docker/volumes.json").exists());
+        assert!(meta_dir.join("docker/networks.json").exists());
+
+        let sys: SystemInfo =
+            serde_json::from_str(&fs::read_to_string(meta_dir.join("system.json")).unwrap())
+                .unwrap();
+        assert_eq!(sys.hostname, "alpine-node-01");
+        assert_eq!(sys.kernel, "6.6.32-0-lts");
+        assert!(sys.bootloader.is_some());
+
+        let services: HostServicesInventory = serde_json::from_str(
+            &fs::read_to_string(meta_dir.join("host-services.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(services.openrc_services, vec!["docker", "sshd"]);
+        assert!(services
+            .crontabs
+            .iter()
+            .any(|c| c.contains("alpine-vault backup")));
+    }
+
+    #[test]
+    fn test_collect_inventory_macos_with_brewfile_and_docker() {
+        let dir = tempdir().expect("create tempdir");
+        let meta_dir = dir.path().join("meta");
+
+        let mock = MockRunner::new();
+        mock.push_response("hostname", CommandOutput::ok("macbook-pro.local\n"));
+        mock.push_response("uname -m", CommandOutput::ok("arm64\n"));
+        mock.push_response("uname -r", CommandOutput::ok("24.1.0\n"));
+        mock.push_response(
+            "sw_vers",
+            CommandOutput::ok("ProductName:\tmacOS\nProductVersion:\t15.1\nBuildVersion:\t24B83\n"),
+        );
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\npostgresql@16 started admin ~/Library/LaunchAgents/pg.plist\nredis         started admin ~/Library/LaunchAgents/redis.plist\n",
+            ),
+        );
+        mock.push_response("crontab -l", CommandOutput::ok("15 2 * * * echo backup\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0.3\n"));
+        mock.push_response("docker ps -aq", CommandOutput::ok("def456\n"));
+        mock.push_response("docker inspect def456", CommandOutput::ok(sample_inspect_json()));
+        mock.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"web_data\"}\n"),
+        );
+        mock.push_response(
+            "docker network ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"bridge\",\"Name\":\"web_net\"}\n"),
+        );
+
+        let runner = BrewMockRunner { inner: mock };
+        let cfg = sample_macos_config();
+        let manifest = collect_inventory(&runner, &cfg, TargetOs::MacOs, &meta_dir)
+            .expect("collect macos inventory");
+
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.source_os, TargetOs::MacOs);
+        assert_eq!(manifest.arch, "arm64");
+        assert_eq!(manifest.backup_mode, BackupMode::Directories);
+        assert_eq!(
+            manifest.include_paths,
+            vec![
+                "/Users/admin/Projects".to_string(),
+                "/Users/admin/Documents".to_string()
+            ]
+        );
+        assert!(manifest.has_brewfile);
+        assert!(meta_dir.join("Brewfile").exists());
+        assert!(meta_dir.join("brew-services.json").exists());
+        assert!(manifest.docker_available);
+        assert_eq!(manifest.container_count, 1);
+
+        let sys: SystemInfo =
+            serde_json::from_str(&fs::read_to_string(meta_dir.join("system.json")).unwrap())
+                .unwrap();
+        assert_eq!(sys.bootloader, None);
+        assert!(sys.os_release.contains("macOS"));
+        assert!(sys.os_release.contains("15.1"));
+
+        let services: HostServicesInventory = serde_json::from_str(
+            &fs::read_to_string(meta_dir.join("host-services.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(services.brew_services, vec!["postgresql@16", "redis"]);
+        assert_eq!(services.crontabs, vec!["15 2 * * * echo backup"]);
+    }
+
+    #[test]
+    fn test_collect_inventory_succeeds_without_docker() {
+        let dir = tempdir().expect("create tempdir");
+        let meta_dir = dir.path().join("meta");
+
+        let mock = MockRunner::new();
+        mock.push_response("hostname", CommandOutput::ok("minimal-alpine\n"));
+        mock.push_response("uname -m", CommandOutput::ok("aarch64\n"));
+        mock.push_response("uname -r", CommandOutput::ok("6.6.32-0-virt\n"));
+        mock.push_response("docker info", CommandOutput::err(1, "Cannot connect to Docker daemon"));
+
+        let cfg = sample_alpine_config();
+        let manifest = collect_inventory(&mock, &cfg, TargetOs::Alpine, &meta_dir)
+            .expect("collect without docker should succeed");
+
+        assert_eq!(manifest.schema_version, 1);
+        assert!(!manifest.docker_available);
+        assert_eq!(manifest.container_count, 0);
+        assert!(manifest.named_volumes.is_empty());
+        assert!(manifest.bind_mount_sources.is_empty());
+        assert!(manifest.compose_file_paths.is_empty());
+        assert!(meta_dir.join("manifest.json").exists());
+        assert!(meta_dir.join("system.json").exists());
+        assert!(!meta_dir.join("docker/containers-inspect.json").exists());
+    }
+}

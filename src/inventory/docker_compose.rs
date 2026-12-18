@@ -1,0 +1,779 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::platform::normalize_posix_path;
+use crate::runner::{CommandRunner, CommandSpec};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_null_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+// ---------------------------------------------------------------------------
+// `docker inspect` JSON deserialization models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectContainer {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    config: InspectConfig,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host_config: InspectHostConfig,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    mounts: Vec<InspectMount>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    network_settings: InspectNetworkSettings,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectConfig {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    image: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    env: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cmd: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    entrypoint: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    working_dir: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectRestartPolicy {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    maximum_retry_count: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectPortBinding {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host_port: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectDevice {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    path_on_host: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    path_in_container: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cgroup_permissions: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectHostConfig {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    restart_policy: InspectRestartPolicy,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    port_bindings: BTreeMap<String, Option<Vec<InspectPortBinding>>>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    network_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    privileged: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cap_add: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    devices: Vec<InspectDevice>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    extra_hosts: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    binds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectMount {
+    #[serde(rename = "Type", default, deserialize_with = "deserialize_null_default")]
+    mount_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    source: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    destination: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(rename = "RW", default = "default_true", deserialize_with = "deserialize_null_true")]
+    rw: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetworkSettings {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    networks: BTreeMap<String, serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Docker Compose YAML output models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeFile {
+    pub services: BTreeMap<String, ComposeService>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub networks: BTreeMap<String, ComposeNetwork>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub volumes: BTreeMap<String, ComposeVolume>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeService {
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entrypoint: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privileged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cap_add: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeNetwork {
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeVolume {
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeneratedDockerInventory {
+    pub compose_yaml: String,
+    pub bind_mount_sources: Vec<String>,
+    pub named_volumes: Vec<String>,
+    pub compose_file_paths: Vec<String>,
+    pub container_count: usize,
+}
+
+fn is_docker_socket_path(src: &str) -> bool {
+    let norm = normalize_posix_path(src);
+    norm == "/var/run/docker.sock" || norm == "/run/docker.sock"
+}
+
+fn format_restart_policy(rp: &InspectRestartPolicy) -> Option<String> {
+    let name = rp.name.trim();
+    if name.is_empty() || name == "no" {
+        return None;
+    }
+    if name == "on-failure" && rp.maximum_retry_count > 0 {
+        Some(format!("on-failure:{}", rp.maximum_retry_count))
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn format_port_bindings(
+    port_bindings: &BTreeMap<String, Option<Vec<InspectPortBinding>>>,
+) -> Vec<String> {
+    let mut ports = BTreeSet::new();
+    for (container_key, maybe_bindings) in port_bindings {
+        let Some(bindings) = maybe_bindings else {
+            continue;
+        };
+        let container_spec = container_key
+            .strip_suffix("/tcp")
+            .unwrap_or(container_key.as_str());
+
+        for b in bindings {
+            let host_ip = b.host_ip.trim();
+            let host_port = b.host_port.trim();
+            let entry = if host_port.is_empty() {
+                container_spec.to_string()
+            } else if host_ip.is_empty() || host_ip == "0.0.0.0" || host_ip == "::" {
+                format!("{host_port}:{container_spec}")
+            } else {
+                format!("{host_ip}:{host_port}:{container_spec}")
+            };
+            ports.insert(entry);
+        }
+    }
+    ports.into_iter().collect()
+}
+
+fn format_devices(devices: &[InspectDevice]) -> Vec<String> {
+    let mut out = Vec::new();
+    for d in devices {
+        if d.path_on_host.is_empty() || d.path_in_container.is_empty() {
+            continue;
+        }
+        if d.cgroup_permissions.is_empty() {
+            out.push(format!("{}:{}", d.path_on_host, d.path_in_container));
+        } else {
+            out.push(format!(
+                "{}:{}:{}",
+                d.path_on_host, d.path_in_container, d.cgroup_permissions
+            ));
+        }
+    }
+    out
+}
+
+fn is_bind_path_source(src: &str) -> bool {
+    src.starts_with('/')
+        || src.starts_with("./")
+        || src.starts_with("../")
+        || src.contains('/')
+        || src.contains('\\')
+}
+
+/// Converts raw `docker inspect` JSON array output into a deterministic `docker-compose.yml`
+/// along with deduplicated bind mount sources, named volumes, and original compose file paths.
+pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDockerInventory> {
+    let trimmed = inspect_json.trim();
+    if trimmed.is_empty() {
+        let compose_yaml =
+            serde_yaml::to_string(&ComposeFile::default()).context("serialize empty compose")?;
+        return Ok(GeneratedDockerInventory {
+            compose_yaml,
+            ..Default::default()
+        });
+    }
+
+    let containers: Vec<InspectContainer> =
+        serde_json::from_str(trimmed).context("failed to parse `docker inspect` JSON array")?;
+
+    let mut compose = ComposeFile::default();
+    let mut bind_sources = BTreeSet::new();
+    let mut named_volumes = BTreeSet::new();
+    let mut compose_files = BTreeSet::new();
+
+    for (idx, c) in containers.iter().enumerate() {
+        let raw_name = c.name.trim().trim_start_matches('/');
+        let service_name = if raw_name.is_empty() {
+            format!("container_{idx}")
+        } else {
+            raw_name.to_string()
+        };
+
+        let mut env = c.config.env.clone();
+        env.sort();
+
+        let ports = format_port_bindings(&c.host_config.port_bindings);
+
+        // Volumes: prefer `Mounts` when present, fall back to `HostConfig.Binds`.
+        let mut service_volumes = Vec::new();
+        if !c.mounts.is_empty() {
+            for m in &c.mounts {
+                match m.mount_type.as_str() {
+                    "bind" => {
+                        if m.source.is_empty() || m.destination.is_empty() {
+                            continue;
+                        }
+                        let ro_suffix = if m.rw { "" } else { ":ro" };
+                        service_volumes.push(format!("{}:{}{ro_suffix}", m.source, m.destination));
+                        if !is_docker_socket_path(&m.source) {
+                            bind_sources.insert(m.source.clone());
+                        }
+                    }
+                    "volume" => {
+                        let vol_name = if !m.name.is_empty() {
+                            m.name.as_str()
+                        } else {
+                            m.source.as_str()
+                        };
+                        if vol_name.is_empty() || m.destination.is_empty() {
+                            continue;
+                        }
+                        let ro_suffix = if m.rw { "" } else { ":ro" };
+                        service_volumes.push(format!("{vol_name}:{}{ro_suffix}", m.destination));
+                        named_volumes.insert(vol_name.to_string());
+                        compose
+                            .volumes
+                            .insert(vol_name.to_string(), ComposeVolume { external: true });
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for bind in &c.host_config.binds {
+                let trimmed_bind = bind.trim();
+                if trimmed_bind.is_empty() {
+                    continue;
+                }
+                service_volumes.push(trimmed_bind.to_string());
+                if let Some((src, _rest)) = trimmed_bind.split_once(':') {
+                    let src = src.trim();
+                    if src.is_empty() {
+                        continue;
+                    }
+                    if is_bind_path_source(src) {
+                        if !is_docker_socket_path(src) {
+                            bind_sources.insert(src.to_string());
+                        }
+                    } else {
+                        named_volumes.insert(src.to_string());
+                        compose
+                            .volumes
+                            .insert(src.to_string(), ComposeVolume { external: true });
+                    }
+                }
+            }
+        }
+
+        // Network mode / custom networks
+        let nm = c.host_config.network_mode.trim();
+        let (network_mode, service_networks) =
+            if nm == "host" || nm == "none" || nm.starts_with("container:") {
+                (Some(nm.to_string()), Vec::new())
+            } else {
+                let mut nets = Vec::new();
+                for net_name in c.network_settings.networks.keys() {
+                    if !matches!(net_name.as_str(), "bridge" | "default" | "host" | "none") {
+                        nets.push(net_name.clone());
+                        compose
+                            .networks
+                            .insert(net_name.clone(), ComposeNetwork { external: true });
+                    }
+                }
+                nets.sort();
+                (None, nets)
+            };
+
+        // Extract original compose file paths from standard Docker Compose label.
+        if let Some(cfg_files) = c.config.labels.get("com.docker.compose.project.config_files") {
+            for part in cfg_files.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    compose_files.insert(p.to_string());
+                }
+            }
+        }
+
+        let service = ComposeService {
+            image: c.config.image.clone(),
+            container_name: (!raw_name.is_empty()).then(|| raw_name.to_string()),
+            restart: format_restart_policy(&c.host_config.restart_policy),
+            entrypoint: c.config.entrypoint.clone(),
+            command: c.config.cmd.clone(),
+            working_dir: (!c.config.working_dir.trim().is_empty())
+                .then(|| c.config.working_dir.clone()),
+            user: (!c.config.user.trim().is_empty()).then(|| c.config.user.clone()),
+            environment: env,
+            ports,
+            volumes: service_volumes,
+            network_mode,
+            networks: service_networks,
+            privileged: c.host_config.privileged.then_some(true),
+            cap_add: c.host_config.cap_add.clone(),
+            devices: format_devices(&c.host_config.devices),
+            extra_hosts: c.host_config.extra_hosts.clone(),
+            labels: c.config.labels.clone(),
+        };
+
+        compose.services.insert(service_name, service);
+    }
+
+    let compose_yaml =
+        serde_yaml::to_string(&compose).context("failed to serialize generated compose YAML")?;
+
+    Ok(GeneratedDockerInventory {
+        compose_yaml,
+        bind_mount_sources: bind_sources.into_iter().collect(),
+        named_volumes: named_volumes.into_iter().collect(),
+        compose_file_paths: compose_files.into_iter().collect(),
+        container_count: containers.len(),
+    })
+}
+
+fn sanitize_archive_stem(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
+/// `.tar` archive into `out_dir` using an ephemeral `alpine` container.
+pub fn export_named_volumes(
+    runner: &dyn CommandRunner,
+    volumes: &[String],
+    exclude: &[String],
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(out_dir).with_context(|| {
+        format!(
+            "failed to create volume export directory '{}'",
+            out_dir.display()
+        )
+    })?;
+
+    let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+    let mut exported = Vec::new();
+
+    for vol in volumes {
+        let vol_trimmed = vol.trim();
+        if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
+            continue;
+        }
+
+        let safe_name = sanitize_archive_stem(vol_trimmed);
+        let tar_filename = format!("{safe_name}.tar");
+        let spec = CommandSpec::new("docker").args([
+            "run",
+            "--rm",
+            "-v",
+            &format!("{vol_trimmed}:/src:ro"),
+            "-v",
+            &format!("{out_dir_str}:/dst"),
+            "alpine",
+            "tar",
+            "-cf",
+            &format!("/dst/{tar_filename}"),
+            "-C",
+            "/src",
+            ".",
+        ]);
+
+        let out = runner
+            .run(&spec)
+            .with_context(|| format!("failed to run docker volume export for '{vol_trimmed}'"))?;
+        if !out.success() {
+            bail!(
+                "docker volume export failed for '{}' (exit {}): {}",
+                vol_trimmed,
+                out.status_code,
+                out.stderr.trim()
+            );
+        }
+
+        exported.push(out_dir.join(tar_filename));
+    }
+
+    Ok(exported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{CommandOutput, MockRunner};
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_generate_compose_from_mixed_mode_containers() {
+        let inspect_json = r#"[
+          {
+            "Name": "/manual-nginx",
+            "Config": {
+              "Image": "nginx:1.27-alpine",
+              "Env": ["Z_VAR=last", "A_VAR=first"],
+              "Cmd": ["nginx", "-g", "daemon off;"],
+              "Entrypoint": ["/docker-entrypoint.sh"],
+              "WorkingDir": "/etc/nginx",
+              "User": "101:101",
+              "Labels": null
+            },
+            "HostConfig": {
+              "RestartPolicy": { "Name": "on-failure", "MaximumRetryCount": 5 },
+              "PortBindings": {
+                "80/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "8080" }],
+                "443/tcp": [{ "HostIp": "0.0.0.0", "HostPort": "8443" }],
+                "53/udp": [{ "HostIp": "", "HostPort": "5353" }]
+              },
+              "NetworkMode": "frontend_net",
+              "Privileged": false,
+              "CapAdd": ["NET_BIND_SERVICE"],
+              "Devices": [
+                {
+                  "PathOnHost": "/dev/dri",
+                  "PathInContainer": "/dev/dri",
+                  "CgroupPermissions": "rwm"
+                }
+              ],
+              "ExtraHosts": ["host.docker.internal:host-gateway"],
+              "Binds": null
+            },
+            "Mounts": [
+              {
+                "Type": "bind",
+                "Source": "/srv/nginx/conf",
+                "Destination": "/etc/nginx/conf.d",
+                "RW": false
+              },
+              {
+                "Type": "bind",
+                "Source": "/var/run/docker.sock",
+                "Destination": "/var/run/docker.sock",
+                "RW": true
+              },
+              {
+                "Type": "volume",
+                "Name": "nginx_cache",
+                "Source": "/var/lib/docker/volumes/nginx_cache/_data",
+                "Destination": "/var/cache/nginx",
+                "RW": true
+              }
+            ],
+            "NetworkSettings": {
+              "Networks": {
+                "frontend_net": {},
+                "bridge": {}
+              }
+            }
+          },
+          {
+            "Name": "/app-postgres",
+            "Config": {
+              "Image": "postgres:16-alpine",
+              "Env": ["POSTGRES_USER=app"],
+              "Cmd": null,
+              "Entrypoint": null,
+              "WorkingDir": "",
+              "User": "",
+              "Labels": {
+                "com.docker.compose.project": "myapp",
+                "com.docker.compose.project.config_files": "/srv/myapp/docker-compose.yml, /srv/myapp/docker-compose.override.yml"
+              }
+            },
+            "HostConfig": {
+              "RestartPolicy": { "Name": "unless-stopped", "MaximumRetryCount": 0 },
+              "PortBindings": null,
+              "NetworkMode": "myapp_default",
+              "Privileged": false,
+              "CapAdd": null,
+              "Devices": null,
+              "ExtraHosts": null,
+              "Binds": [
+                "pg_data:/var/lib/postgresql/data",
+                "/srv/myapp/init:/docker-entrypoint-initdb.d:ro"
+              ]
+            },
+            "Mounts": [],
+            "NetworkSettings": {
+              "Networks": {
+                "myapp_default": {}
+              }
+            }
+          },
+          {
+            "Name": "/node-exporter",
+            "Config": {
+              "Image": "prom/node-exporter:latest",
+              "Env": [],
+              "Labels": {}
+            },
+            "HostConfig": {
+              "RestartPolicy": { "Name": "no", "MaximumRetryCount": 0 },
+              "NetworkMode": "host",
+              "Privileged": true
+            },
+            "Mounts": [
+              {
+                "Type": "bind",
+                "Source": "/run/docker.sock",
+                "Destination": "/run/docker.sock",
+                "RW": false
+              }
+            ],
+            "NetworkSettings": {
+              "Networks": {
+                "host": {}
+              }
+            }
+          }
+        ]"#;
+
+        let generated =
+            generate_compose_from_inspect(inspect_json).expect("generate compose should succeed");
+
+        assert_eq!(generated.container_count, 3);
+        assert_eq!(
+            generated.bind_mount_sources,
+            vec![
+                "/srv/myapp/init".to_string(),
+                "/srv/nginx/conf".to_string(),
+            ]
+        );
+        assert_eq!(
+            generated.named_volumes,
+            vec!["nginx_cache".to_string(), "pg_data".to_string()]
+        );
+        assert_eq!(
+            generated.compose_file_paths,
+            vec![
+                "/srv/myapp/docker-compose.override.yml".to_string(),
+                "/srv/myapp/docker-compose.yml".to_string(),
+            ]
+        );
+
+        let parsed: ComposeFile =
+            serde_yaml::from_str(&generated.compose_yaml).expect("generated YAML should parse");
+        assert_eq!(parsed.services.len(), 3);
+
+        let nginx = parsed.services.get("manual-nginx").expect("nginx service");
+        assert_eq!(nginx.image, "nginx:1.27-alpine");
+        assert_eq!(nginx.container_name.as_deref(), Some("manual-nginx"));
+        assert_eq!(nginx.restart.as_deref(), Some("on-failure:5"));
+        assert_eq!(nginx.working_dir.as_deref(), Some("/etc/nginx"));
+        assert_eq!(nginx.user.as_deref(), Some("101:101"));
+        assert_eq!(nginx.environment, vec!["A_VAR=first", "Z_VAR=last"]);
+        assert_eq!(
+            nginx.ports,
+            vec!["127.0.0.1:8080:80", "5353:53/udp", "8443:443"]
+        );
+        assert_eq!(
+            nginx.volumes,
+            vec![
+                "/srv/nginx/conf:/etc/nginx/conf.d:ro",
+                "/var/run/docker.sock:/var/run/docker.sock",
+                "nginx_cache:/var/cache/nginx",
+            ]
+        );
+        assert_eq!(nginx.network_mode, None);
+        assert_eq!(nginx.networks, vec!["frontend_net"]);
+        assert_eq!(nginx.privileged, None);
+        assert_eq!(nginx.cap_add, vec!["NET_BIND_SERVICE"]);
+        assert_eq!(nginx.devices, vec!["/dev/dri:/dev/dri:rwm"]);
+        assert_eq!(nginx.extra_hosts, vec!["host.docker.internal:host-gateway"]);
+
+        let pg = parsed.services.get("app-postgres").expect("pg service");
+        assert_eq!(pg.restart.as_deref(), Some("unless-stopped"));
+        assert_eq!(
+            pg.volumes,
+            vec![
+                "pg_data:/var/lib/postgresql/data",
+                "/srv/myapp/init:/docker-entrypoint-initdb.d:ro",
+            ]
+        );
+        assert_eq!(pg.networks, vec!["myapp_default"]);
+
+        let exporter = parsed
+            .services
+            .get("node-exporter")
+            .expect("node-exporter service");
+        assert_eq!(exporter.restart, None);
+        assert_eq!(exporter.network_mode.as_deref(), Some("host"));
+        assert!(exporter.networks.is_empty());
+        assert_eq!(exporter.privileged, Some(true));
+
+        assert_eq!(
+            parsed.networks.get("frontend_net"),
+            Some(&ComposeNetwork { external: true })
+        );
+        assert_eq!(
+            parsed.networks.get("myapp_default"),
+            Some(&ComposeNetwork { external: true })
+        );
+        assert!(!parsed.networks.contains_key("bridge"));
+        assert!(!parsed.networks.contains_key("host"));
+
+        assert_eq!(
+            parsed.volumes.get("nginx_cache"),
+            Some(&ComposeVolume { external: true })
+        );
+        assert_eq!(
+            parsed.volumes.get("pg_data"),
+            Some(&ComposeVolume { external: true })
+        );
+
+        // Empty / whitespace input handled cleanly
+        let empty_arr = generate_compose_from_inspect("[]").expect("empty array");
+        assert_eq!(empty_arr.container_count, 0);
+        let blank = generate_compose_from_inspect("   \n  ").expect("whitespace");
+        assert_eq!(blank.container_count, 0);
+    }
+
+    #[test]
+    fn test_export_named_volumes_respects_exclude_list() {
+        let dir = tempdir().expect("create tempdir");
+        let out_dir = dir.path().join("volumes");
+        let mock = MockRunner::new();
+
+        let volumes = vec![
+            "pg_data".to_string(),
+            "cache_scratch".to_string(),
+            "redis_data".to_string(),
+        ];
+        let exclude = vec!["cache_scratch".to_string()];
+
+        let exported =
+            export_named_volumes(&mock, &volumes, &exclude, &out_dir).expect("export volumes");
+
+        assert!(out_dir.exists());
+        assert_eq!(
+            exported,
+            vec![out_dir.join("pg_data.tar"), out_dir.join("redis_data.tar")]
+        );
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].program, "docker");
+        assert!(calls[0].args.contains(&"pg_data:/src:ro".to_string()));
+        assert!(calls[0].args.contains(&"/dst/pg_data.tar".to_string()));
+        assert!(calls[1].args.contains(&"redis_data:/src:ro".to_string()));
+        assert!(calls[1].args.contains(&"/dst/redis_data.tar".to_string()));
+
+        // Non-zero exit from docker returns error.
+        let failing = MockRunner::new();
+        failing.push_response("docker", CommandOutput::err(1, "volume not found"));
+        let err = export_named_volumes(&failing, &["bad_vol".to_string()], &[], &out_dir)
+            .expect_err("non-zero docker exit should fail");
+        assert!(err.to_string().contains("bad_vol"));
+        assert!(err.to_string().contains("volume not found"));
+    }
+}
