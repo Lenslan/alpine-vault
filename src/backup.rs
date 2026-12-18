@@ -448,6 +448,7 @@ fn execute_backup_stages(
         &cfg.quiesce.db_dumps,
         DumpTiming::BeforeStop,
         &db_dumps_dir,
+        cfg.quiesce.command_timeout_secs,
     )
     .context("before_stop db_dumps failed")?;
 
@@ -465,6 +466,7 @@ fn execute_backup_stages(
         &cfg.quiesce.db_dumps,
         DumpTiming::WhileStopped,
         &db_dumps_dir,
+        cfg.quiesce.command_timeout_secs,
     )
     .context("while_stopped db_dumps failed")?;
     dump_files.extend(while_stopped_dumps);

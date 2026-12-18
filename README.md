@@ -6,7 +6,7 @@
 
 - **标准 Restic 加密去重仓库**：100% 兼容官方 `restic` 客户端，无厂商锁定，支持随时纯 `restic` 应急逃生。
 - **6 阶段一致性备份管道**：配置校验与排他文件锁 → 系统/Docker/Homebrew 资产清点 → 数据库逻辑导出与 OpenRC/Brew/Docker 静默停止（RAII 守卫确保异常也立即拉起服务）→ Restic 快照 → 保留策略清理与抽样校验 → CloudDrive2 四阶段原子增量同步。
-- **FUSE / 网盘安全同步**：挂载点健康探针校验、零散文件写入 `.tmp` 后 `fsync` + 原子重命名、先上传 Pack 再更新快照元数据、远端 SHA-256 / Size 对账、指数退避重试与可选限速。
+- **FUSE / 网盘安全同步**：挂载点健康探针校验、直接顺序流式拷贝 + FUSE 安全 flush/sync、先上传 Pack 再更新快照元数据、远端 Size / SHA-256 逐文件校验（校验失败立即清理损坏目标文件）、指数退避重试与可选限速。
 - **双模式灾难恢复**：
   - `restore-alpine`：Alpine → Alpine 物理机全盘 1:1 恢复（自动重写 `/etc/fstab` UUID、重建 `mkinitfs` 并修复 UEFI/BIOS GRUB 或 extlinux）。
   - `restore-macos`：Alpine → macOS 跨平台迁移 / macOS → macOS 换机还原（自动导入 Docker 命名卷、重映射 `docker-compose.macos.yml`、Apple Silicon `--force-amd64` 支持、生成 `MIGRATION_REPORT.md`）。

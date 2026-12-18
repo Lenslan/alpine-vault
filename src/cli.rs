@@ -281,6 +281,19 @@ pub enum ConfigAction {
 
 /// Executes a parsed CLI command using the provided `CommandRunner` and `TargetOs`.
 pub fn execute(cli: Cli, runner: &dyn CommandRunner, os: TargetOs) -> Result<(), CliError> {
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    execute_with_io(cli, runner, os, &mut reader, &mut stdout)
+}
+
+pub(crate) fn execute_with_io(
+    cli: Cli,
+    runner: &dyn CommandRunner,
+    os: TargetOs,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<(), CliError> {
     match cli.command {
         Commands::Init {
             config,
@@ -422,14 +435,16 @@ pub fn execute(cli: Cli, runner: &dyn CommandRunner, os: TargetOs) -> Result<(),
             };
 
             if !opts.dry_run && !opts.yes {
-                let stdin = io::stdin();
-                let mut reader = stdin.lock();
-                let mut stdout = io::stdout();
-                let confirmed =
-                    prompt_alpine_restore_confirmation(&opts, &mut reader, &mut stdout)?;
+                let confirmed = prompt_alpine_restore_confirmation(&opts, reader, writer)?;
                 if !confirmed {
-                    println!("Restore aborted: confirmation did not match 'YES'.");
-                    return Ok(());
+                    let _ = writeln!(
+                        writer,
+                        "Restore aborted: confirmation did not match 'YES'."
+                    );
+                    return Err(CliError::CheckFailed {
+                        message: "restore aborted: confirmation did not match 'YES'".to_string(),
+                        already_printed: true,
+                    });
                 }
                 opts.yes = true;
             }
@@ -468,17 +483,24 @@ pub fn execute(cli: Cli, runner: &dyn CommandRunner, os: TargetOs) -> Result<(),
 
 fn load_validated_config(path: &Path, os: TargetOs) -> Result<Config, CliError> {
     let (maybe_cfg, report) = config::load_and_validate(path, os);
-    if report.has_errors() || maybe_cfg.is_none() {
+    if report.has_errors() {
         eprintln!("{}", report.format_human());
         return Err(CliError::ConfigValidation {
             message: format!("configuration validation failed for '{}'", path.display()),
             already_printed: true,
         });
     }
+    let Some(cfg) = maybe_cfg else {
+        eprintln!("{}", report.format_human());
+        return Err(CliError::ConfigValidation {
+            message: format!("configuration validation failed for '{}'", path.display()),
+            already_printed: true,
+        });
+    };
     if report.has_warnings() {
         eprintln!("{}", report.format_human());
     }
-    Ok(maybe_cfg.expect("checked is_some above"))
+    Ok(cfg)
 }
 
 fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
@@ -660,12 +682,12 @@ fn format_verify_report(report: &VerifyReport) -> String {
     lines.join("\n")
 }
 
-fn snapshot_short_id(s: &SnapshotInfo) -> &str {
-    if !s.short_id.trim().is_empty() {
-        s.short_id.trim()
+fn snapshot_short_id(s: &SnapshotInfo) -> String {
+    let trimmed = s.short_id.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
     } else {
-        let len = s.id.len().min(8);
-        &s.id[..len]
+        s.id.chars().take(8).collect()
     }
 }
 
@@ -674,9 +696,10 @@ fn format_snapshots_table(snapshots: &[SnapshotInfo]) -> String {
         return "No snapshots found.".to_string();
     }
 
-    let id_w = snapshots
+    let id_col: Vec<String> = snapshots.iter().map(snapshot_short_id).collect();
+    let id_w = id_col
         .iter()
-        .map(|s| snapshot_short_id(s).len())
+        .map(String::len)
         .max()
         .unwrap_or(2)
         .max("ID".len());
@@ -721,7 +744,7 @@ fn format_snapshots_table(snapshots: &[SnapshotInfo]) -> String {
         "-".repeat(host_w),
         "-".repeat(tags_w)
     ));
-    for (snap, tags) in snapshots.iter().zip(tags_col.iter()) {
+    for ((snap, id), tags) in snapshots.iter().zip(id_col.iter()).zip(tags_col.iter()) {
         let paths = if snap.paths.is_empty() {
             "-".to_string()
         } else {
@@ -729,10 +752,7 @@ fn format_snapshots_table(snapshots: &[SnapshotInfo]) -> String {
         };
         lines.push(format!(
             "{:<id_w$}  {:<time_w$}  {:<host_w$}  {:<tags_w$}  {paths}",
-            snapshot_short_id(snap),
-            snap.time,
-            snap.hostname,
-            tags
+            id, snap.time, snap.hostname, tags
         ));
     }
     lines.join("\n")
@@ -1195,5 +1215,92 @@ mod tests {
         let mut out_no = Vec::new();
         let mut in_no = Cursor::new(b"yes\n".as_slice());
         assert!(!prompt_alpine_restore_confirmation(&opts, &mut in_no, &mut out_no).unwrap());
+    }
+
+    #[test]
+    fn test_doctor_failure_verify_invalid_subset_and_restore_alpine_declined_exit_codes() {
+        let tmp = TempDir::new().unwrap();
+        let mock = MockRunner::new();
+
+        // 1. doctor failure (missing/invalid config) returns exit code 1
+        let missing_cfg = tmp.path().join("missing.toml");
+        let doctor_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "doctor",
+            "-c",
+            missing_cfg.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let doctor_err = execute(doctor_cli, &mock, TargetOs::Alpine).unwrap_err();
+        assert_eq!(doctor_err.exit_code(), 1);
+        assert!(doctor_err.already_printed());
+
+        // 2. verify --subset invalid returns exit code 2
+        let pw_file = tmp.path().join("restic.key");
+        fs::write(&pw_file, "strong-passphrase\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let local_repo = tmp.path().join("repo");
+        let meta_dir = tmp.path().join("meta");
+        let valid_cfg_path = tmp.path().join("valid.toml");
+        let valid_toml = format!(
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+            local_repo.to_string_lossy().replace('\\', "/"),
+            meta_dir.to_string_lossy().replace('\\', "/"),
+            pw_file.to_string_lossy().replace('\\', "/"),
+        );
+        fs::write(&valid_cfg_path, valid_toml).unwrap();
+
+        let verify_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "verify",
+            "-c",
+            valid_cfg_path.to_str().unwrap(),
+            "--subset",
+            "invalid",
+        ])
+        .unwrap();
+        let verify_err = execute(verify_cli, &mock, TargetOs::Alpine).unwrap_err();
+        assert_eq!(verify_err.exit_code(), 2);
+
+        // 3. restore-alpine declined confirmation & EOF return exit code 1 without calling restic
+        for stdin_bytes in [b"no\n".as_slice(), b"".as_slice()] {
+            let restore_cli = Cli::try_parse_from([
+                "alpine-vault",
+                "restore-alpine",
+                "--repo",
+                "/mnt/usb/repo",
+                "--password-file",
+                pw_file.to_str().unwrap(),
+                "--target",
+                "/mnt/target",
+            ])
+            .unwrap();
+            let mut reader = Cursor::new(stdin_bytes);
+            let mut writer = Vec::new();
+            let err =
+                execute_with_io(restore_cli, &mock, TargetOs::Alpine, &mut reader, &mut writer)
+                    .unwrap_err();
+            assert_eq!(err.exit_code(), 1);
+            assert!(err.already_printed());
+            assert!(String::from_utf8(writer).unwrap().contains("Restore aborted"));
+        }
+        assert!(mock.calls().is_empty());
     }
 }

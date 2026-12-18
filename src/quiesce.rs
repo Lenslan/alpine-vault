@@ -44,6 +44,7 @@ fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
 /// service in strict reverse order when dropped (including on mid-quiesce errors).
 pub struct ServiceGuard<'a> {
     runner: &'a dyn CommandRunner,
+    command_timeout_secs: u64,
     stopped_docker: Vec<String>,
     stopped_openrc: Vec<String>,
     stopped_brew: Vec<String>,
@@ -55,10 +56,12 @@ impl<'a> ServiceGuard<'a> {
         cfg: &QuiesceConfig,
         os: TargetOs,
     ) -> Result<Self> {
+        let timeout = cfg.command_timeout_secs;
         // Initialize guard FIRST so any mid-quiesce error automatically runs Drop
         // and restarts everything already stopped.
         let mut guard = Self {
             runner,
+            command_timeout_secs: timeout,
             stopped_docker: Vec::new(),
             stopped_openrc: Vec::new(),
             stopped_brew: Vec::new(),
@@ -67,13 +70,16 @@ impl<'a> ServiceGuard<'a> {
         // 1. Docker containers
         for container in dedup_preserving_order(&cfg.stop_docker_containers) {
             let inspect = CommandSpec::new("docker")
-                .args(["inspect", "-f", "{{.State.Running}}", &container]);
+                .args(["inspect", "-f", "{{.State.Running}}", &container])
+                .timeout_secs(timeout);
             let inspect_out = runner.run(&inspect).with_context(|| {
                 format!("failed to execute docker inspect for container '{container}'")
             })?;
             if inspect_out.success() {
                 if inspect_out.stdout.trim() == "true" {
-                    let stop = CommandSpec::new("docker").args(["stop", &container]);
+                    let stop = CommandSpec::new("docker")
+                        .args(["stop", &container])
+                        .timeout_secs(timeout);
                     let stop_out = runner.run(&stop).with_context(|| {
                         format!("failed to execute docker stop for container '{container}'")
                     })?;
@@ -99,12 +105,16 @@ impl<'a> ServiceGuard<'a> {
         // 2. OpenRC services (Alpine / Linux)
         if os.is_linux() {
             for svc in dedup_preserving_order(&cfg.stop_openrc_services) {
-                let status = CommandSpec::new("rc-service").args([&svc, "status"]);
+                let status = CommandSpec::new("rc-service")
+                    .args([&svc, "status"])
+                    .timeout_secs(timeout);
                 let status_out = runner.run(&status).with_context(|| {
                     format!("failed to execute rc-service status for '{svc}'")
                 })?;
                 if status_out.success() {
-                    let stop = CommandSpec::new("rc-service").args([&svc, "stop"]);
+                    let stop = CommandSpec::new("rc-service")
+                        .args([&svc, "stop"])
+                        .timeout_secs(timeout);
                     let stop_out = runner.run(&stop).with_context(|| {
                         format!("failed to execute rc-service stop for '{svc}'")
                     })?;
@@ -127,7 +137,8 @@ impl<'a> ServiceGuard<'a> {
             if !brew_services.is_empty() {
                 let list_cmd = CommandSpec::new("brew")
                     .args(["services", "list"])
-                    .env("HOMEBREW_NO_COLOR", "1");
+                    .env("HOMEBREW_NO_COLOR", "1")
+                    .timeout_secs(timeout);
                 let list_out = runner
                     .run(&list_cmd)
                     .context("failed to execute `brew services list`")?;
@@ -142,7 +153,9 @@ impl<'a> ServiceGuard<'a> {
                 let statuses = parse_brew_services_list(&list_out.stdout);
                 for svc in brew_services {
                     if statuses.get(&svc).map(String::as_str) == Some("started") {
-                        let stop = CommandSpec::new("brew").args(["services", "stop", &svc]);
+                        let stop = CommandSpec::new("brew")
+                            .args(["services", "stop", &svc])
+                            .timeout_secs(timeout);
                         let stop_out = runner.run(&stop).with_context(|| {
                             format!("failed to execute `brew services stop {svc}`")
                         })?;
@@ -179,7 +192,9 @@ impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
         // Strict reverse order: brew -> openrc -> docker.
         for svc in self.stopped_brew.iter().rev() {
-            let start = CommandSpec::new("brew").args(["services", "start", svc]);
+            let start = CommandSpec::new("brew")
+                .args(["services", "start", svc])
+                .timeout_secs(self.command_timeout_secs);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -201,7 +216,9 @@ impl Drop for ServiceGuard<'_> {
         }
 
         for svc in self.stopped_openrc.iter().rev() {
-            let start = CommandSpec::new("rc-service").args([svc, "start"]);
+            let start = CommandSpec::new("rc-service")
+                .args([svc, "start"])
+                .timeout_secs(self.command_timeout_secs);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -223,7 +240,9 @@ impl Drop for ServiceGuard<'_> {
         }
 
         for container in self.stopped_docker.iter().rev() {
-            let start = CommandSpec::new("docker").args(["start", container]);
+            let start = CommandSpec::new("docker")
+                .args(["start", container])
+                .timeout_secs(self.command_timeout_secs);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -268,6 +287,7 @@ pub fn run_db_dumps(
     dumps: &[DbDumpConfig],
     timing: DumpTiming,
     out_dir: &Path,
+    timeout_secs: u64,
 ) -> Result<Vec<String>> {
     let matching: Vec<&DbDumpConfig> = dumps.iter().filter(|d| d.when == timing).collect();
     if matching.is_empty() {
@@ -289,7 +309,10 @@ pub fn run_db_dumps(
     for (dump, filename) in validated {
         let target = out_dir.join(filename);
         let tmp_target = out_dir.join(format!(".{filename}.tmp"));
-        let spec = CommandSpec::new("sh").arg("-c").arg(&dump.command);
+        let spec = CommandSpec::new("sh")
+            .arg("-c")
+            .arg(&dump.command)
+            .timeout_secs(timeout_secs);
 
         let output = match runner.run_to_file(&spec, &tmp_target) {
             Ok(out) => out,
@@ -394,7 +417,14 @@ mod tests {
             assert!(guard.stopped_brew().is_empty());
         }
 
-        let calls = format_calls(&mock.calls());
+        let raw_calls = mock.calls();
+        assert!(
+            raw_calls
+                .iter()
+                .all(|c| c.timeout_secs == Some(cfg.command_timeout_secs)),
+            "all quiesce and restore commands should carry command_timeout_secs"
+        );
+        let calls = format_calls(&raw_calls);
         assert_eq!(
             calls,
             vec![
@@ -580,17 +610,18 @@ mod tests {
 
         // Run BeforeStop only
         let before_files =
-            run_db_dumps(&mock, &dumps, DumpTiming::BeforeStop, &out_dir).unwrap();
+            run_db_dumps(&mock, &dumps, DumpTiming::BeforeStop, &out_dir, 120).unwrap();
         assert_eq!(before_files, vec!["pg.sql"]);
         assert_eq!(
             std::fs::read_to_string(out_dir.join("pg.sql")).unwrap(),
             "-- postgres dump\nCREATE TABLE t(id int);\n"
         );
         assert!(!out_dir.join("sqlite.sql").exists());
+        assert_eq!(mock.calls()[0].timeout_secs, Some(120));
 
         // Run WhileStopped only
         let while_files =
-            run_db_dumps(&mock, &dumps, DumpTiming::WhileStopped, &out_dir).unwrap();
+            run_db_dumps(&mock, &dumps, DumpTiming::WhileStopped, &out_dir, 120).unwrap();
         assert_eq!(while_files, vec!["sqlite.sql"]);
         assert_eq!(
             std::fs::read_to_string(out_dir.join("sqlite.sql")).unwrap(),
@@ -598,8 +629,14 @@ mod tests {
         );
 
         // Empty timing match returns empty vec without invoking runner
-        let empty_files =
-            run_db_dumps(&mock, &[], DumpTiming::BeforeStop, &dir.path().join("unused")).unwrap();
+        let empty_files = run_db_dumps(
+            &mock,
+            &[],
+            DumpTiming::BeforeStop,
+            &dir.path().join("unused"),
+            120,
+        )
+        .unwrap();
         assert!(empty_files.is_empty());
         assert!(!dir.path().join("unused").exists());
 
@@ -615,7 +652,7 @@ mod tests {
             output_filename: "mysql.sql".into(),
             when: DumpTiming::BeforeStop,
         }];
-        let err = run_db_dumps(&err_mock, &failing_dump, DumpTiming::BeforeStop, &out_dir)
+        let err = run_db_dumps(&err_mock, &failing_dump, DumpTiming::BeforeStop, &out_dir, 120)
             .unwrap_err()
             .to_string();
         assert!(err.contains("mysql-main"));
@@ -631,7 +668,9 @@ mod tests {
                 output_filename: bad_name.into(),
                 when: DumpTiming::BeforeStop,
             }];
-            assert!(run_db_dumps(&mock, &bad_dump, DumpTiming::BeforeStop, &out_dir).is_err());
+            assert!(
+                run_db_dumps(&mock, &bad_dump, DumpTiming::BeforeStop, &out_dir, 120).is_err()
+            );
         }
     }
 
