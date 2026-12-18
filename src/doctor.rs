@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Serialize;
@@ -5,7 +6,7 @@ use serde::Serialize;
 use crate::cloud_sync::verify_cloud_mount_health;
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
-use crate::platform::TargetOs;
+use crate::platform::{path_is_same_or_under, TargetOs};
 use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
 
@@ -196,15 +197,50 @@ pub fn run_doctor(
         }
     }
 
-    // 5. Active Restic repository initialization & snapshot count
+    let cloud_probe_allowed = config_ok
+        && path_is_same_or_under(&cfg.cloud.target_repo, &cfg.cloud.mount_root);
+
+    // In direct-cloud mode, verify CloudDrive2 mount health BEFORE running `restic`
+    // against `cloud.target_repo`.
+    let direct_cloud_mount: Option<Result<(), String>> =
+        if cfg.repository.storage_mode == StorageMode::DirectCloud {
+            if !cfg.cloud.enabled {
+                Some(Err(
+                    "cloud sync disabled (cloud.enabled = false); invalid for direct-cloud mode"
+                        .to_string(),
+                ))
+            } else if !cloud_probe_allowed {
+                Some(Err(
+                    "skipped CloudDrive2 mount probe (configuration has errors or cloud.target_repo is not under cloud.mount_root)"
+                        .to_string(),
+                ))
+            } else {
+                let mount_root = Path::new(&cfg.cloud.mount_root);
+                let target_repo = Path::new(&cfg.cloud.target_repo);
+                Some(
+                    verify_cloud_mount_health(runner, os, mount_root, target_repo)
+                        .map_err(|err| format!("CloudDrive2 mount health check failed: {err}")),
+                )
+            }
+        } else {
+            None
+        };
+
+    // 5. Active Restic repository initialization & snapshot IDs
     let cache_dir = optional_cache_dir(&cfg.repository.cache_dir);
-    let mut active_snapshot_count: Option<usize> = None;
+    let mut local_snapshot_ids: Option<BTreeSet<String>> = None;
 
     if !restic_ok {
         checks.push(DoctorCheck {
             name: "repository".to_string(),
             ok: false,
             detail: "skipped (restic binary unavailable)".to_string(),
+        });
+    } else if let Some(Err(ref mount_err)) = direct_cloud_mount {
+        checks.push(DoctorCheck {
+            name: "repository".to_string(),
+            ok: false,
+            detail: format!("skipped ({mount_err})"),
         });
     } else {
         let active_repo_path = cfg.active_repo_path();
@@ -225,13 +261,14 @@ pub fn run_doctor(
         } else {
             match repo.snapshots() {
                 Ok(snaps) => {
-                    active_snapshot_count = Some(snaps.len());
+                    let count = snaps.len();
+                    let ids: BTreeSet<String> = snaps.into_iter().map(|s| s.id).collect();
+                    local_snapshot_ids = Some(ids);
                     checks.push(DoctorCheck {
                         name: "repository".to_string(),
                         ok: true,
                         detail: format!(
-                            "initialized at '{active_repo_path}' ({} snapshot(s))",
-                            snaps.len()
+                            "initialized at '{active_repo_path}' ({count} snapshot(s))"
                         ),
                     });
                 }
@@ -248,12 +285,34 @@ pub fn run_doctor(
         }
     }
 
-    // 6. CloudDrive2 mount health & local-vs-remote snapshot alignment
-    if !cfg.cloud.enabled {
+    // 6. CloudDrive2 mount health & local-vs-remote snapshot ID alignment
+    if let Some(direct_res) = direct_cloud_mount {
+        match direct_res {
+            Ok(()) => checks.push(DoctorCheck {
+                name: "cloud".to_string(),
+                ok: true,
+                detail: format!(
+                    "mount healthy at '{}' (target_repo: '{}')",
+                    cfg.cloud.mount_root, cfg.cloud.target_repo
+                ),
+            }),
+            Err(detail) => checks.push(DoctorCheck {
+                name: "cloud".to_string(),
+                ok: false,
+                detail,
+            }),
+        }
+    } else if !cfg.cloud.enabled {
         checks.push(DoctorCheck {
             name: "cloud".to_string(),
             ok: true,
             detail: "cloud sync disabled (cloud.enabled = false)".to_string(),
+        });
+    } else if !cloud_probe_allowed {
+        checks.push(DoctorCheck {
+            name: "cloud".to_string(),
+            ok: false,
+            detail: "skipped CloudDrive2 mount probe (configuration has errors or cloud.target_repo is not under cloud.mount_root)".to_string(),
         });
     } else {
         let mount_root = Path::new(&cfg.cloud.mount_root);
@@ -267,7 +326,7 @@ pub fn run_doctor(
                 });
             }
             Ok(()) => {
-                if cfg.repository.storage_mode == StorageMode::LocalMirror && restic_ok {
+                if restic_ok {
                     let remote_repo = ResticRepo::new(
                         runner,
                         &cfg.cloud.target_repo,
@@ -276,35 +335,46 @@ pub fn run_doctor(
                     );
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
-                            let remote_count = remote_snaps.len();
-                            match active_snapshot_count {
-                                Some(local_count) if local_count == remote_count => {
-                                    checks.push(DoctorCheck {
-                                        name: "cloud".to_string(),
-                                        ok: true,
-                                        detail: format!(
-                                            "mount healthy at '{}'; snapshots aligned ({local_count} local / {remote_count} remote)",
-                                            cfg.cloud.mount_root
-                                        ),
-                                    });
-                                }
-                                Some(local_count) => {
-                                    checks.push(DoctorCheck {
-                                        name: "cloud".to_string(),
-                                        ok: false,
-                                        detail: format!(
-                                            "mount healthy at '{}', but snapshot count differs ({local_count} local vs {remote_count} remote); run 'alpine-vault sync'",
-                                            cfg.cloud.mount_root
-                                        ),
-                                    });
+                            let remote_ids: BTreeSet<String> =
+                                remote_snaps.into_iter().map(|s| s.id).collect();
+                            match local_snapshot_ids {
+                                Some(ref local_ids) => {
+                                    let missing_on_remote =
+                                        local_ids.difference(&remote_ids).count();
+                                    let extra_on_remote =
+                                        remote_ids.difference(local_ids).count();
+                                    if missing_on_remote == 0 && extra_on_remote == 0 {
+                                        checks.push(DoctorCheck {
+                                            name: "cloud".to_string(),
+                                            ok: true,
+                                            detail: format!(
+                                                "mount healthy at '{}'; snapshots aligned ({} local / {} remote)",
+                                                cfg.cloud.mount_root,
+                                                local_ids.len(),
+                                                remote_ids.len()
+                                            ),
+                                        });
+                                    } else {
+                                        checks.push(DoctorCheck {
+                                            name: "cloud".to_string(),
+                                            ok: false,
+                                            detail: format!(
+                                                "mount healthy at '{}', but snapshot IDs diverge ({} local vs {} remote: {missing_on_remote} missing on remote, {extra_on_remote} extra on remote); run 'alpine-vault sync'",
+                                                cfg.cloud.mount_root,
+                                                local_ids.len(),
+                                                remote_ids.len()
+                                            ),
+                                        });
+                                    }
                                 }
                                 None => {
                                     checks.push(DoctorCheck {
                                         name: "cloud".to_string(),
                                         ok: true,
                                         detail: format!(
-                                            "mount healthy at '{}'; remote repository has {remote_count} snapshot(s)",
-                                            cfg.cloud.mount_root
+                                            "mount healthy at '{}'; remote repository has {} snapshot(s)",
+                                            cfg.cloud.mount_root,
+                                            remote_ids.len()
                                         ),
                                     });
                                 }
@@ -412,7 +482,7 @@ target_repo = "{}"
         );
         fs::write(&valid_cfg_path, &valid_toml).unwrap();
 
-        let snap_json = r#"[{"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":["alpine-vault"]}]"#;
+        let snap_1 = r#"[{"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":["alpine-vault"]}]"#;
 
         let mock_ok = MockRunner::new();
         mock_ok.allow_bin("restic");
@@ -427,9 +497,9 @@ target_repo = "{}"
         );
         mock_ok.push_response("restic cat config", CommandOutput::ok("{}\n"));
         // Local snapshots
-        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_json));
-        // Remote snapshots (aligned: 1 == 1)
-        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_json));
+        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        // Remote snapshots (aligned: {"1111"} == {"1111"})
+        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
 
         let ok_checks = run_doctor(&mock_ok, &valid_cfg_path, TargetOs::Other);
         assert_eq!(ok_checks.len(), 6);
@@ -440,25 +510,116 @@ target_repo = "{}"
             .iter()
             .any(|c| c.name == "cloud" && c.detail.contains("1 local / 1 remote")));
 
-        // 3. Snapshot mismatch between local (2) and remote (1) -> cloud check fails,
+        // 3. Same-count divergent snapshot IDs ({"1111"} vs {"9999"}) -> cloud check fails with missing/extra counts,
         //    and missing docker binary when unused remains non-fatal (ok = true).
-        let two_snaps = r#"[
-            {"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
-            {"id":"2222","short_id":"2222","time":"2026-12-19T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}
-        ]"#;
-        let mock_mismatch = MockRunner::new();
-        mock_mismatch.allow_bin("restic");
-        mock_mismatch.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-        mock_mismatch.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_mismatch.push_response("restic snapshots --json", CommandOutput::ok(two_snaps));
-        mock_mismatch.push_response("restic snapshots --json", CommandOutput::ok(snap_json));
+        let snap_other = r#"[{"id":"9999","short_id":"9999","time":"2026-12-19T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}]"#;
+        let mock_diverge = MockRunner::new();
+        mock_diverge.allow_bin("restic");
+        mock_diverge.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+        mock_diverge.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_other));
 
-        let mismatch_checks = run_doctor(&mock_mismatch, &valid_cfg_path, TargetOs::Other);
-        assert_eq!(mismatch_checks.len(), 6);
-        let docker_check = mismatch_checks.iter().find(|c| c.name == "docker").unwrap();
+        let diverge_checks = run_doctor(&mock_diverge, &valid_cfg_path, TargetOs::Other);
+        assert_eq!(diverge_checks.len(), 6);
+        let docker_check = diverge_checks.iter().find(|c| c.name == "docker").unwrap();
         assert!(docker_check.ok, "unused docker should be non-fatal");
-        let cloud_check = mismatch_checks.iter().find(|c| c.name == "cloud").unwrap();
-        assert!(!cloud_check.ok, "snapshot count mismatch must fail cloud check");
-        assert!(cloud_check.detail.contains("2 local vs 1 remote"));
+        let cloud_check = diverge_checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(
+            !cloud_check.ok,
+            "divergent snapshot IDs must fail cloud check even with equal counts"
+        );
+        assert!(cloud_check.detail.contains("1 missing on remote"));
+        assert!(cloud_check.detail.contains("1 extra on remote"));
+
+        // 4. DirectCloud with unmounted cloud root must verify mount FIRST and NOT run restic against target_repo.
+        let unmounted_root = tmp.path().join("unmounted_cloud");
+        let unmounted_repo = unmounted_root.join("repo");
+        let direct_cfg_path = tmp.path().join("direct.toml");
+        let direct_toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+
+[repository]
+storage_mode = "direct-cloud"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+"#,
+            toml_path(&data_dir),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+            toml_path(&unmounted_root),
+            toml_path(&unmounted_repo),
+        );
+        fs::write(&direct_cfg_path, &direct_toml).unwrap();
+
+        let mock_direct = MockRunner::new();
+        mock_direct.allow_bin("restic");
+        mock_direct.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+
+        let direct_checks = run_doctor(&mock_direct, &direct_cfg_path, TargetOs::Other);
+        assert_eq!(direct_checks.len(), 6);
+        let repo_check = direct_checks.iter().find(|c| c.name == "repository").unwrap();
+        let direct_cloud_check = direct_checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(!repo_check.ok);
+        assert!(!direct_cloud_check.ok);
+        // Only `restic version` should have been executed; no `restic cat` or `restic snapshots`.
+        assert!(!mock_direct
+            .calls()
+            .iter()
+            .any(|c| c.program == "restic" && c.args.first().map(String::as_str) != Some("version")));
+
+        // 5. Semantic config error (target_repo outside mount_root) must skip mount probe without creating dirs.
+        let outside_target = tmp.path().join("outside_should_not_be_created");
+        let bad_cloud_cfg_path = tmp.path().join("bad_cloud.toml");
+        let bad_cloud_toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+            toml_path(&cloud_mount),
+            toml_path(&outside_target),
+        );
+        fs::write(&bad_cloud_cfg_path, &bad_cloud_toml).unwrap();
+
+        let mock_bad = MockRunner::new();
+        mock_bad.allow_bin("restic");
+        mock_bad.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+        mock_bad.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_bad.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+
+        let bad_checks = run_doctor(&mock_bad, &bad_cloud_cfg_path, TargetOs::Other);
+        assert!(!bad_checks[0].ok);
+        let bad_cloud_check = bad_checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(!bad_cloud_check.ok);
+        assert!(bad_cloud_check.detail.contains("skipped"));
+        assert!(
+            !outside_target.exists(),
+            "mount probe must not create directories when config has errors"
+        );
     }
 }
