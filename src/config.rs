@@ -403,7 +403,7 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
                 "config_file",
                 format!("failed to read config file '{}': {err}", path.display()),
                 Some(
-                    "Verify the config file exists and is readable, or generate one with 'alpine-vault config init'."
+                    "Verify the config file exists and is readable, or generate one with 'alpine-vault init --write-example'."
                         .to_string(),
                 ),
             );
@@ -674,6 +674,20 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 Some("Keep cloud repository and metadata directory paths separate.".to_string()),
             );
         }
+
+        if target_non_empty
+            && cache_dir_non_empty
+            && paths_overlap(&cfg.repository.cache_dir, &cfg.cloud.target_repo)
+        {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "'{}' must not overlap with cloud.target_repo '{}'",
+                    cfg.repository.cache_dir, cfg.cloud.target_repo
+                ),
+                Some("Use a separate local directory for 'cache_dir'.".to_string()),
+            );
+        }
     }
 }
 
@@ -873,7 +887,7 @@ fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut Validatio
                 report.push_error(
                     format!("quiesce.db_dumps[{idx}].output_filename"),
                     format!(
-                        "must be a plain filename without '.', '..', '/', or '\\' (got '{output}')"
+                        "must be a plain filename (cannot be '.' or contain '..', '/', or '\\') (got '{output}')"
                     ),
                     Some("Use a plain filename such as 'mysql-all.sql'; it is stored under meta_dir/db_dumps/.".to_string()),
                 );
@@ -912,6 +926,12 @@ fn validate_duplicates(cfg: &Config, report: &mut ValidationReport) {
         "backup.include_paths",
         &cfg.backup.include_paths,
         true,
+        report,
+    );
+    warn_duplicates(
+        "backup.exclude_docker_volumes",
+        &cfg.backup.exclude_docker_volumes,
+        false,
         report,
     );
 }
@@ -1033,8 +1053,7 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
 /// - `<N>/<M>` where `1 <= N <= M` (e.g. `"1/20"`)
 /// - `<positive_int><K|M|G|T>` case-insensitive (e.g. `"2G"`, `"500m"`)
 pub fn is_valid_restic_subset(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() {
+    if s.is_empty() || s != s.trim() {
         return false;
     }
     if let Some(pct) = s.strip_suffix('%') {
@@ -1061,8 +1080,7 @@ pub fn is_valid_restic_subset(s: &str) -> bool {
 /// - `<0..=100>%` (e.g. `"10%"`, `"0%"`)
 /// - `<int><B|K|M|G|T>` case-insensitive (e.g. `"500M"`, `"2G"`, `"0B"`)
 pub fn is_valid_prune_max_unused(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() {
+    if s.is_empty() || s != s.trim() {
         return false;
     }
     if s.eq_ignore_ascii_case("unlimited") {
@@ -1486,6 +1504,7 @@ output_filename = "same.sql"
 [backup]
 mode = "directories"
 include_paths = ["/Users/admin/Docs", "/Users/admin/Docs/"]
+exclude_docker_volumes = ["bigdata", "bigdata"]
 
 [repository]
 local_repo = "/Users/admin/Backups/repo"
@@ -1505,7 +1524,10 @@ stop_docker_containers = ["app", "app"]
         assert!(report.has_warnings());
         assert!(report.is_ok(false));
         assert!(!report.is_ok(true));
-        assert_eq!(report.warn_count(), 4);
+        assert_eq!(report.warn_count(), 5);
+        assert!(report.diagnostics.iter().any(|d| {
+            d.field == "backup.exclude_docker_volumes[1]" && d.severity == Severity::Warn
+        }));
         assert!(report.format_human().contains("[WARN]"));
 
         // Linux with brew services also warns
@@ -1691,8 +1713,11 @@ enabled = false
         for ok in ["1%", "5%", "100%", "1/20", "5/5", "10K", "500m", "2G", "1t"] {
             assert!(is_valid_restic_subset(ok), "expected valid subset: {ok}");
         }
-        // Invalid restic subsets
-        for bad in ["", "0%", "101%", "+5%", "0/10", "5/4", "1/0", "0G", "5B", "G", "abc"] {
+        // Invalid restic subsets (including leading/trailing whitespace)
+        for bad in [
+            "", " 5% ", "5% ", " 2G", "0%", "101%", "+5%", "0/10", "5/4", "1/0", "0G", "5B", "G",
+            "abc",
+        ] {
             assert!(!is_valid_restic_subset(bad), "expected invalid subset: {bad}");
         }
 
@@ -1703,8 +1728,11 @@ enabled = false
                 "expected valid max_unused: {ok}"
             );
         }
-        // Invalid prune --max-unused
-        for bad in ["", "101%", "-1%", "+10%", "1/5", "500", "G", "10P", "never"] {
+        // Invalid prune --max-unused (including leading/trailing whitespace)
+        for bad in [
+            "", " 10% ", "10% ", " unlimited", "101%", "-1%", "+10%", "1/5", "500", "G", "10P",
+            "never",
+        ] {
             assert!(
                 !is_valid_prune_max_unused(bad),
                 "expected invalid max_unused: {bad}"
@@ -1719,6 +1747,10 @@ enabled = false
         assert!(cfg.is_none());
         assert!(report.has_errors());
         assert_eq!(report.diagnostics[0].field, "config_file");
+        assert!(report.diagnostics[0]
+            .suggestion
+            .as_deref()
+            .is_some_and(|s| s.contains("alpine-vault init --write-example")));
 
         // Verify should_export_docker_volumes for Always / Never / Auto
         let (mut cfg, _) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
@@ -1766,7 +1798,7 @@ target_repo = "relative/mnt/repo"
         assert!(fields.contains("cloud.mount_root"));
         assert!(fields.contains("cloud.target_repo"));
 
-        // Cloud target_repo overlapping with local_repo and meta_dir
+        // Cloud target_repo overlapping with local_repo, meta_dir, and cache_dir
         let overlap_toml = r#"
 [backup]
 mode = "full-system"
@@ -1775,6 +1807,7 @@ mode = "full-system"
 storage_mode = "local-mirror"
 local_repo = "/mnt/clouddrive/shared/repo"
 meta_dir = "/mnt/clouddrive/shared/repo/sub/meta"
+cache_dir = "/mnt/clouddrive/shared/repo/sub/cache"
 password_file = "/etc/alpine-vault/restic.key"
 
 [cloud]
@@ -1789,6 +1822,11 @@ target_repo = "/mnt/clouddrive/shared/repo/sub"
             .filter(|d| d.severity == Severity::Error && d.field == "cloud.target_repo")
             .count();
         assert_eq!(cloud_errors, 2);
+        assert!(overlap_report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.field == "repository.cache_dir"
+                && d.message.contains("cloud.target_repo")
+        }));
 
         // local-mirror requires non-empty local_repo
         let empty_local_toml = r#"
