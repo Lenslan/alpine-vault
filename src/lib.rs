@@ -1,3 +1,4 @@
+pub mod cloud_sync;
 pub mod config;
 pub mod inventory;
 pub mod lock;
