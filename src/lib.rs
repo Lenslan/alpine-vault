@@ -1,5 +1,7 @@
+pub mod backup;
 pub mod cloud_sync;
 pub mod config;
+pub mod doctor;
 pub mod inventory;
 pub mod lock;
 pub mod platform;
