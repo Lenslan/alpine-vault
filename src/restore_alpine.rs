@@ -6,7 +6,9 @@ use anyhow::{bail, Context, Result};
 use tracing::{error, info, warn};
 
 use crate::inventory::SystemInfo;
-use crate::platform::{normalize_posix_path, path_is_same_or_under, TargetOs};
+use crate::platform::{
+    normalize_posix_path, path_is_same_or_under, unescape_proc_mount_field, TargetOs,
+};
 use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
 
@@ -337,13 +339,6 @@ pub fn parse_findmnt_pairs(output: &str, target_root: &str) -> HashMap<String, S
     map
 }
 
-fn unescape_proc_mount_field(raw: &str) -> String {
-    raw.replace(r"\040", " ")
-        .replace(r"\011", "\t")
-        .replace(r"\012", "\n")
-        .replace(r"\134", r"\")
-}
-
 /// Parses `/proc/mounts` lines under `target_root`, returning `relative_mountpoint -> device`
 /// for block/device mounts (e.g. `/dev/sda2`) so Alpine Live ISOs without `findmnt` can resolve
 /// target partition UUIDs via `blkid`.
@@ -457,7 +452,9 @@ impl Drop for ChrootMountGuard<'_> {
     fn drop(&mut self) {
         for dst in self.mounted.iter().rev() {
             let dst_str = dst.to_string_lossy().into_owned();
-            let spec = CommandSpec::new("umount").arg(&dst_str);
+            let spec = CommandSpec::new("umount")
+                .arg(&dst_str)
+                .ignore_shutdown(true);
             match self.runner.run(&spec) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -1566,6 +1563,10 @@ root=\"/dev/sda3\"
         for (i, src) in expected_srcs.iter().rev().enumerate() {
             let umount_call = &calls[n + i];
             assert_eq!(umount_call.program, "umount");
+            assert!(
+                umount_call.ignore_shutdown,
+                "umount during ChrootMountGuard drop must set ignore_shutdown(true)"
+            );
             let expected_suffix = src.trim_start_matches('/');
             let normalized_arg = umount_call.args[0].replace('\\', "/");
             assert!(

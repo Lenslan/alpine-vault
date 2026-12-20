@@ -40,7 +40,9 @@ verify_mode = "size"                      # "size" recommended for CloudDrive2/B
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
-io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
+defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 
 [quiesce]
 stop_openrc_services = []

@@ -147,7 +147,7 @@ pub fn is_absolute_unix_or_native(p: &str) -> bool {
 
 /// Unescapes standard octal escape sequences used in Linux `/proc/mounts`
 /// (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
-fn unescape_proc_mount_field(raw: &str) -> String {
+pub fn unescape_proc_mount_field(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;

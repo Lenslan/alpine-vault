@@ -153,6 +153,10 @@ pub enum Commands {
         /// Verify SHA-256 of existing remote files with matching sizes and re-upload any corrupted files
         #[arg(long)]
         verify_existing: bool,
+
+        /// Delete stale remote files even when `cloud.defer_delete = true`
+        #[arg(long)]
+        prune_remote: bool,
     },
 
     /// Verify Restic repository integrity and CloudDrive2 mirror consistency
@@ -387,10 +391,11 @@ pub(crate) fn execute_with_io(
             config,
             dry_run,
             verify_existing,
+            prune_remote,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let stats = backup::run_sync(runner, &cfg, os, dry_run, verify_existing)?;
+            let stats = backup::run_sync(runner, &cfg, os, dry_run, verify_existing, prune_remote)?;
             println!("{}", format_sync_summary(&stats, dry_run));
             Ok(())
         }
@@ -1037,12 +1042,13 @@ mod tests {
             _ => panic!("expected Backup"),
         }
 
-        // 4. sync (including --verify-existing)
+        // 4. sync (including --verify-existing and --prune-remote)
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "sync",
             "--dry-run",
             "--verify-existing",
+            "--prune-remote",
         ])
         .unwrap();
         match cli.command {
@@ -1050,10 +1056,12 @@ mod tests {
                 config,
                 dry_run,
                 verify_existing,
+                prune_remote,
             } => {
                 assert!(config.is_none());
                 assert!(dry_run);
                 assert!(verify_existing);
+                assert!(prune_remote);
             }
             _ => panic!("expected Sync"),
         }

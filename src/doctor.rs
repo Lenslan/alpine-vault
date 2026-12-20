@@ -233,6 +233,7 @@ pub fn run_doctor(
                         false,
                         cfg.cloud.io_timeout_secs,
                     )
+                    .map(|_| ())
                     .map_err(|err| format!("CloudDrive2 mount health check failed: {err}")),
                 )
             }
@@ -346,7 +347,7 @@ pub fn run_doctor(
                     detail: format!("CloudDrive2 mount health check failed: {err}"),
                 });
             }
-            Ok(()) => {
+            Ok(_token) => {
                 if restic_ok {
                     let remote_repo = ResticRepo::new(
                         runner,

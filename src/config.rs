@@ -171,8 +171,8 @@ pub struct RepositoryConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyMode {
-    Size,
     #[default]
+    Size,
     Sha256,
 }
 
@@ -195,6 +195,10 @@ pub struct CloudConfig {
     pub retry_base_delay_secs: u64,
     #[serde(default = "default_io_timeout_secs")]
     pub io_timeout_secs: u64,
+    #[serde(default)]
+    pub defer_delete: bool,
+    #[serde(default)]
+    pub post_upload_settle_secs: u64,
 }
 
 impl Default for CloudConfig {
@@ -208,6 +212,8 @@ impl Default for CloudConfig {
             max_retries: default_max_retries(),
             retry_base_delay_secs: default_retry_base_delay_secs(),
             io_timeout_secs: default_io_timeout_secs(),
+            defer_delete: false,
+            post_upload_settle_secs: 0,
         }
     }
 }
@@ -1241,7 +1247,9 @@ verify_mode = "size"                      # "size" recommended for CloudDrive2/B
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
-io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
+defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 
 [quiesce]
 stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "nginx"]
@@ -1304,7 +1312,9 @@ verify_mode = "size"                      # "size" recommended for CloudDrive2/B
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
-io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
+defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 
 [quiesce]
 stop_openrc_services = []
@@ -1369,9 +1379,11 @@ stop_docker_containers = ["redis"]
         assert_eq!(cfg.repository.retention.keep_last, 4);
         assert_eq!(cfg.repository.retention.keep_weekly, 4);
         assert_eq!(cfg.repository.retention.keep_monthly, 1);
-        assert_eq!(cfg.cloud.verify_mode, VerifyMode::Sha256);
+        assert_eq!(cfg.cloud.verify_mode, VerifyMode::Size);
         assert_eq!(cfg.cloud.max_retries, 3);
         assert_eq!(cfg.cloud.io_timeout_secs, 60);
+        assert!(!cfg.cloud.defer_delete);
+        assert_eq!(cfg.cloud.post_upload_settle_secs, 0);
         assert_eq!(cfg.quiesce.command_timeout_secs, 300);
         assert_eq!(cfg.hooks.timeout_secs, 60);
         assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");

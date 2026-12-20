@@ -191,11 +191,14 @@ impl<'a> ServiceGuard<'a> {
 impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
         // Strict reverse order: brew -> openrc -> docker.
+        // All restart commands set `ignore_shutdown(true)` so SIGINT/SIGTERM during backup
+        // cannot kill service recovery (timeout_secs still protects against hangs).
         for svc in self.stopped_brew.iter().rev() {
             let start = CommandSpec::new("brew")
                 .args(["services", "start", svc])
                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                .timeout_secs(self.command_timeout_secs);
+                .timeout_secs(self.command_timeout_secs)
+                .ignore_shutdown(true);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -219,7 +222,8 @@ impl Drop for ServiceGuard<'_> {
         for svc in self.stopped_openrc.iter().rev() {
             let start = CommandSpec::new("rc-service")
                 .args([svc, "start"])
-                .timeout_secs(self.command_timeout_secs);
+                .timeout_secs(self.command_timeout_secs)
+                .ignore_shutdown(true);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -243,7 +247,8 @@ impl Drop for ServiceGuard<'_> {
         for container in self.stopped_docker.iter().rev() {
             let start = CommandSpec::new("docker")
                 .args(["start", container])
-                .timeout_secs(self.command_timeout_secs);
+                .timeout_secs(self.command_timeout_secs)
+                .ignore_shutdown(true);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -420,6 +425,15 @@ mod tests {
                 .all(|c| c.timeout_secs == Some(cfg.command_timeout_secs)),
             "all quiesce and restore commands should carry command_timeout_secs"
         );
+        // All restart commands in Drop must ignore shutdown signals; stop/inspect commands must not.
+        for c in &raw_calls {
+            let is_start = c.args.iter().any(|a| a == "start");
+            assert_eq!(
+                c.ignore_shutdown, is_start,
+                "unexpected ignore_shutdown={} for {} {:?}",
+                c.ignore_shutdown, c.program, c.args
+            );
+        }
         let calls = format_calls(&raw_calls);
         assert_eq!(
             calls,

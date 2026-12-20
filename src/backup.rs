@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::cloud_sync::{
-    execute_sync, execute_sync_with_options, verify_cloud_mount_health, verify_remote_mirror,
-    SyncStats, VerifyDiff,
+    assert_mount_still_alive, execute_sync_with_options, parse_data_sample,
+    verify_cloud_mount_health, verify_remote_mirror, DataSample, SyncStats, VerifyDiff,
 };
 use crate::config::{validate_config, BackupMode, Config, DumpTiming, StorageMode};
 use crate::inventory::{collect_inventory, export_named_volumes, SystemInfo};
@@ -258,7 +258,13 @@ fn write_last_run_report(cfg: &Config, report: &LastRunReport) {
     }
 }
 
-fn run_hook(runner: &dyn CommandRunner, cmd: &str, timeout_secs: u64, report: &LastRunReport) {
+fn run_hook(
+    runner: &dyn CommandRunner,
+    cmd: &str,
+    timeout_secs: u64,
+    report: &LastRunReport,
+    ignore_shutdown: bool,
+) {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return;
@@ -268,6 +274,7 @@ fn run_hook(runner: &dyn CommandRunner, cmd: &str, timeout_secs: u64, report: &L
         .arg("-c")
         .arg(trimmed)
         .timeout_secs(timeout_secs)
+        .ignore_shutdown(ignore_shutdown)
         .env("ALPINE_VAULT_STATUS", &report.status)
         .env(
             "ALPINE_VAULT_SNAPSHOT_ID",
@@ -346,12 +353,17 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
             true,
             cfg.cloud.io_timeout_secs,
         ) {
-            Ok(()) => {
-                let stats = execute_sync(
+            Ok(mount_token) => {
+                let mount_check = || assert_mount_still_alive(&mount_token, os);
+                let stats = execute_sync_with_options(
                     Path::new(&cfg.repository.local_repo),
                     target_repo,
                     &cfg.cloud,
                     false,
+                    false,
+                    false,
+                    Some(&mount_check),
+                    std::thread::sleep,
                 )
                 .context("failed to sync initialized repository metadata to cloud target")?;
                 lines.push(format!(
@@ -631,7 +643,7 @@ fn execute_backup_stages(
         let t6 = Instant::now();
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        verify_cloud_mount_health(
+        let mount_token = verify_cloud_mount_health(
             runner,
             os,
             mount_root,
@@ -640,11 +652,16 @@ fn execute_backup_stages(
             cfg.cloud.io_timeout_secs,
         )
         .context("stage 6 CloudDrive2 mount health check failed")?;
-        let sync_stats = execute_sync(
+        let mount_check = || assert_mount_still_alive(&mount_token, os);
+        let sync_stats = execute_sync_with_options(
             Path::new(&cfg.repository.local_repo),
             target_repo,
             &cfg.cloud,
             false,
+            false,
+            false,
+            Some(&mount_check),
+            std::thread::sleep,
         )
         .context("stage 6 CloudDrive2 incremental sync failed")?;
         progress.uploaded_files = sync_stats.uploaded_files;
@@ -736,6 +753,7 @@ pub fn run_backup_with_options(
                 &cfg.hooks.on_success_cmd,
                 cfg.hooks.timeout_secs,
                 &report,
+                false,
             );
             Ok(report)
         }
@@ -763,6 +781,7 @@ pub fn run_backup_with_options(
                     &cfg.hooks.on_failure_cmd,
                     cfg.hooks.timeout_secs,
                     &report,
+                    report.status == "failure",
                 );
             }
             Err(err)
@@ -801,6 +820,7 @@ pub fn run_sync(
     os: TargetOs,
     dry_run: bool,
     verify_existing: bool,
+    prune_remote: bool,
 ) -> Result<SyncStats> {
     if !cfg.cloud.enabled {
         bail!("cloud sync is disabled (cloud.enabled = false)");
@@ -822,7 +842,7 @@ pub fn run_sync(
 
     let mount_root = Path::new(&cfg.cloud.mount_root);
     let target_repo = Path::new(&cfg.cloud.target_repo);
-    verify_cloud_mount_health(
+    let mount_token = verify_cloud_mount_health(
         runner,
         os,
         mount_root,
@@ -830,37 +850,17 @@ pub fn run_sync(
         !dry_run,
         cfg.cloud.io_timeout_secs,
     )?;
+    let mount_check = || assert_mount_still_alive(&mount_token, os);
     execute_sync_with_options(
         Path::new(&cfg.repository.local_repo),
         target_repo,
         &cfg.cloud,
         dry_run,
         verify_existing,
+        prune_remote,
+        Some(&mount_check),
         std::thread::sleep,
     )
-}
-
-/// Parses a percentage (1..=100) from a Restic `--read-data-subset` expression
-/// (e.g. `"5%"` -> `Some(5)`, `"1/20"` -> `Some(5)`, `"2G"` -> `None`).
-fn parse_subset_percent(subset: &str) -> Option<u8> {
-    let trimmed = subset.trim();
-    if let Some(pct_str) = trimmed.strip_suffix('%') {
-        if let Ok(pct) = pct_str.parse::<u8>() {
-            if (1..=100).contains(&pct) {
-                return Some(pct);
-            }
-        }
-        return None;
-    }
-    if let Some((_n_str, m_str)) = trimmed.split_once('/') {
-        if let Ok(m) = m_str.parse::<u64>() {
-            if m >= 1 {
-                let pct = 100u64.div_ceil(m).clamp(1, 100) as u8;
-                return Some(pct);
-            }
-        }
-    }
-    None
 }
 
 /// Runs `restic check` on the active repository and (in `local-mirror` mode with cloud enabled)
@@ -903,16 +903,16 @@ pub fn run_verify(
             false,
             cfg.cloud.io_timeout_secs,
         )?;
-        let sample_percent = if full_hash {
-            None
+        let data_sample = if full_hash {
+            DataSample::All
         } else {
-            parse_subset_percent(effective_subset).or(Some(5))
+            parse_data_sample(effective_subset)
         };
         Some(verify_remote_mirror(
             Path::new(&cfg.repository.local_repo),
             target_repo,
             cfg.cloud.verify_mode,
-            sample_percent,
+            data_sample,
         )?)
     } else {
         None
@@ -1054,6 +1054,8 @@ mod tests {
                 max_retries: 2,
                 retry_base_delay_secs: 0,
                 io_timeout_secs: 60,
+                defer_delete: false,
+                post_upload_settle_secs: 0,
             },
             quiesce: QuiesceConfig {
                 stop_openrc_services: vec![],
@@ -1217,6 +1219,7 @@ mod tests {
             .find(|c| c.program == "sh" && c.args == ["-c", "echo ok"])
             .expect("on_success_cmd hook should be invoked");
         assert_eq!(hook_call.timeout_secs, Some(60));
+        assert!(!hook_call.ignore_shutdown);
         assert!(hook_call
             .envs
             .contains(&("ALPINE_VAULT_STATUS".to_string(), "success".to_string())));
@@ -1362,11 +1365,12 @@ mod tests {
             .as_deref()
             .is_some_and(|e| e.contains("disk full during pack write")));
 
-        // on_failure_cmd hook must be invoked with ALPINE_VAULT_STATUS=failure and non-empty error
+        // on_failure_cmd hook must be invoked with ALPINE_VAULT_STATUS=failure, ignore_shutdown=true, and non-empty error
         let fail_hook = calls
             .iter()
             .find(|c| c.program == "sh" && c.args == ["-c", "echo fail"])
             .expect("on_failure_cmd hook should be invoked");
+        assert!(fail_hook.ignore_shutdown);
         assert!(fail_hook
             .envs
             .contains(&("ALPINE_VAULT_STATUS".to_string(), "failure".to_string())));
@@ -1424,7 +1428,7 @@ mod tests {
             "blocked invocation must not overwrite active backup's last-run.json"
         );
         // run_sync (!dry_run) must also respect FileLock
-        let sync_lock_err = run_sync(&mock, &cfg, TargetOs::Other, false, false)
+        let sync_lock_err = run_sync(&mock, &cfg, TargetOs::Other, false, false, false)
             .expect_err("run_sync should fail on lock contention");
         assert!(sync_lock_err.to_string().contains("already running"));
         drop(held_lock);
@@ -1459,16 +1463,17 @@ mod tests {
         assert!(offline_summary.contains(&offline_cfg.repository.password_file));
 
         // run_sync dry_run and error in direct-cloud / cloud-disabled modes
-        let sync_stats = run_sync(&init_mock, &cfg, TargetOs::Other, true, false).expect("run_sync");
+        let sync_stats =
+            run_sync(&init_mock, &cfg, TargetOs::Other, true, false, false).expect("run_sync");
         assert_eq!(sync_stats.skipped_files, 4);
 
         let mut direct_cfg = cfg.clone();
         direct_cfg.repository.storage_mode = StorageMode::DirectCloud;
-        assert!(run_sync(&init_mock, &direct_cfg, TargetOs::Other, false, false).is_err());
+        assert!(run_sync(&init_mock, &direct_cfg, TargetOs::Other, false, false, false).is_err());
 
         let mut disabled_cfg = cfg.clone();
         disabled_cfg.cloud.enabled = false;
-        assert!(run_sync(&init_mock, &disabled_cfg, TargetOs::Other, false, false).is_err());
+        assert!(run_sync(&init_mock, &disabled_cfg, TargetOs::Other, false, false, false).is_err());
 
         // last_run_path falls back to <meta_dir>/last-run.json when meta_dir has no parent
         let mut root_meta_cfg = cfg.clone();

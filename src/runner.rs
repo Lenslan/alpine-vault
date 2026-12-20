@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -15,6 +15,8 @@ pub struct CommandSpec {
     pub stdin_data: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
     pub stream_stderr: bool,
+    pub ignore_shutdown: bool,
+    pub max_stdout_bytes: Option<usize>,
 }
 
 impl CommandSpec {
@@ -26,6 +28,8 @@ impl CommandSpec {
             stdin_data: None,
             timeout_secs: None,
             stream_stderr: false,
+            ignore_shutdown: false,
+            max_stdout_bytes: None,
         }
     }
 
@@ -60,6 +64,16 @@ impl CommandSpec {
 
     pub fn stream_stderr(mut self, enabled: bool) -> Self {
         self.stream_stderr = enabled;
+        self
+    }
+
+    pub fn ignore_shutdown(mut self, enabled: bool) -> Self {
+        self.ignore_shutdown = enabled;
+        self
+    }
+
+    pub fn max_stdout_bytes(mut self, limit: usize) -> Self {
+        self.max_stdout_bytes = Some(limit);
         self
     }
 }
@@ -121,6 +135,87 @@ pub trait CommandRunner: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct RealRunner;
+
+fn is_priority_json_line(line: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(line);
+    s.contains("\"message_type\":\"summary\"")
+        || s.contains("\"message_type\":\"error\"")
+        || s.contains("\"message_type\": \"summary\"")
+        || s.contains("\"message_type\": \"error\"")
+}
+
+/// Reads stdout line-by-line while capping RAM usage:
+/// - Retains ALL lines containing `"message_type":"summary"` or `"message_type":"error"`
+///   up to `limit` bytes total.
+/// - Retains a rolling tail buffer of recent non-priority lines capped at `limit` bytes.
+/// - Always drains the underlying reader to EOF so child processes never stall on a full pipe.
+fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let mut priority = Vec::new();
+    let mut tail: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut tail_bytes: usize = 0;
+
+    loop {
+        line_buf.clear();
+        let n = buf_reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        if limit == 0 {
+            continue;
+        }
+
+        if is_priority_json_line(&line_buf) {
+            if priority.len() < limit {
+                let remaining = limit - priority.len();
+                if line_buf.len() <= remaining {
+                    priority.extend_from_slice(&line_buf);
+                } else {
+                    priority.extend_from_slice(&line_buf[..remaining]);
+                }
+            }
+        } else if line_buf.len() >= limit {
+            tail.clear();
+            let start = line_buf.len() - limit;
+            tail.push_back(line_buf[start..].to_vec());
+            tail_bytes = limit;
+        } else {
+            tail_bytes += line_buf.len();
+            tail.push_back(line_buf.clone());
+            while tail_bytes > limit {
+                if let Some(evicted) = tail.pop_front() {
+                    tail_bytes = tail_bytes.saturating_sub(evicted.len());
+                } else {
+                    tail_bytes = 0;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(tail_bytes + priority.len() + 1);
+    for chunk in tail {
+        out.extend_from_slice(&chunk);
+    }
+    if !priority.is_empty() {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&priority);
+    }
+    Ok(out)
+}
+
+fn spawn_stdout_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_stdout_bytes: Option<usize>,
+) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
+    match max_stdout_bytes {
+        None => spawn_pipe_reader(pipe, None),
+        Some(limit) => pipe.map(|reader| thread::spawn(move || read_bounded_stdout(reader, limit))),
+    }
+}
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
@@ -206,11 +301,16 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
-fn wait_with_optional_timeout(
+fn wait_with_optional_timeout_with_shutdown<F>(
     child: &mut Child,
     program: &str,
     timeout_secs: Option<u64>,
-) -> Result<ExitStatus> {
+    ignore_shutdown: bool,
+    mut shutdown_requested: F,
+) -> Result<ExitStatus>
+where
+    F: FnMut() -> bool,
+{
     let deadline = timeout_secs.map(|secs| (secs, Instant::now() + Duration::from_secs(secs)));
     loop {
         match child
@@ -219,7 +319,7 @@ fn wait_with_optional_timeout(
         {
             Some(status) => return Ok(status),
             None => {
-                if crate::lock::is_shutdown_requested() {
+                if !ignore_shutdown && shutdown_requested() {
                     terminate_child(child);
                     bail!("command '{program}' interrupted by termination signal");
                 }
@@ -236,6 +336,21 @@ fn wait_with_optional_timeout(
             }
         }
     }
+}
+
+fn wait_with_optional_timeout(
+    child: &mut Child,
+    program: &str,
+    timeout_secs: Option<u64>,
+    ignore_shutdown: bool,
+) -> Result<ExitStatus> {
+    wait_with_optional_timeout_with_shutdown(
+        child,
+        program,
+        timeout_secs,
+        ignore_shutdown,
+        crate::lock::is_shutdown_requested,
+    )
 }
 
 impl CommandRunner for RealRunner {
@@ -261,7 +376,7 @@ impl CommandRunner for RealRunner {
             .spawn()
             .with_context(|| format!("failed to spawn command `{}`", spec.program))?;
 
-        let stdout_handle = spawn_pipe_reader(child.stdout.take(), None);
+        let stdout_handle = spawn_stdout_reader(child.stdout.take(), spec.max_stdout_bytes);
         let stderr_handle = spawn_pipe_reader(
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
@@ -278,7 +393,12 @@ impl CommandRunner for RealRunner {
             }
         }
 
-        let status = wait_with_optional_timeout(&mut child, &spec.program, spec.timeout_secs)?;
+        let status = wait_with_optional_timeout(
+            &mut child,
+            &spec.program,
+            spec.timeout_secs,
+            spec.ignore_shutdown,
+        )?;
         let stdout = join_pipe_reader(stdout_handle);
         let stderr = join_pipe_reader(stderr_handle);
 
@@ -346,8 +466,12 @@ impl CommandRunner for RealRunner {
             }
         }
 
-        let status = match wait_with_optional_timeout(&mut child, &spec.program, spec.timeout_secs)
-        {
+        let status = match wait_with_optional_timeout(
+            &mut child,
+            &spec.program,
+            spec.timeout_secs,
+            spec.ignore_shutdown,
+        ) {
             Ok(status) => status,
             Err(err) => {
                 let _ = std::fs::remove_file(stdout_path);
@@ -567,5 +691,182 @@ mod tests {
             "missing second line in stderr: {:?}",
             out.stderr
         );
+    }
+
+    #[test]
+    fn test_real_runner_ignore_shutdown_allows_cleanup_command_when_flag_set() {
+        // Verify CommandSpec defaults and builder methods
+        let default_spec = CommandSpec::new("docker");
+        assert!(!default_spec.ignore_shutdown);
+        assert_eq!(default_spec.max_stdout_bytes, None);
+
+        let cleanup_spec = CommandSpec::new("docker")
+            .ignore_shutdown(true)
+            .max_stdout_bytes(4096);
+        assert!(cleanup_spec.ignore_shutdown);
+        assert_eq!(cleanup_spec.max_stdout_bytes, Some(4096));
+
+        let spawn_slow = || {
+            if cfg!(windows) {
+                Command::new("ping")
+                    .args(["-n", "6", "127.0.0.1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn slow ping")
+            } else {
+                Command::new("sleep")
+                    .arg("5")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn slow sleep")
+            }
+        };
+
+        // 1. With ignore_shutdown = false and shutdown requested -> immediately interrupted
+        let mut child_interrupt = spawn_slow();
+        let err = wait_with_optional_timeout_with_shutdown(
+            &mut child_interrupt,
+            "slow-cmd",
+            Some(10),
+            false,
+            || true,
+        )
+        .expect_err("non-cleanup command must abort when shutdown is requested");
+        assert!(
+            err.to_string().contains("interrupted by termination signal"),
+            "unexpected error: {err}"
+        );
+
+        // 2. With ignore_shutdown = true and shutdown requested -> cleanup command runs to completion
+        let mut child_cleanup = if cfg!(windows) {
+            Command::new("cmd")
+                .args(["/C", "echo cleanup-done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn cleanup cmd")
+        } else {
+            Command::new("sh")
+                .args(["-c", "echo cleanup-done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn cleanup sh")
+        };
+        let status = wait_with_optional_timeout_with_shutdown(
+            &mut child_cleanup,
+            "cleanup-cmd",
+            Some(10),
+            true,
+            || true,
+        )
+        .expect("cleanup command with ignore_shutdown=true must succeed even when shutdown is set");
+        assert!(status.success());
+
+        // 3. Even with ignore_shutdown = true, timeout_secs is still enforced
+        let mut child_timeout = spawn_slow();
+        let timeout_err = wait_with_optional_timeout_with_shutdown(
+            &mut child_timeout,
+            "hung-cleanup",
+            Some(1),
+            true,
+            || true,
+        )
+        .expect_err("ignore_shutdown=true must still enforce timeout_secs");
+        assert!(
+            timeout_err.to_string().contains("timed out after 1s"),
+            "unexpected timeout error: {timeout_err}"
+        );
+    }
+
+    #[test]
+    fn test_bounded_stdout_reader_retains_summary_and_caps_memory() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        for i in 0..500 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"status\",\"percent_done\":0.1,\"item\":\"/early/file-{i:04}\"}}\n"
+            ));
+        }
+        let error_line = r#"{"message_type":"error","during":"archival","item":"/etc/secret","error":"permission denied"}"#;
+        payload.push_str(error_line);
+        payload.push('\n');
+
+        for i in 0..2000 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"status\",\"percent_done\":0.5,\"item\":\"/mid/file-{i:04}\"}}\n"
+            ));
+        }
+        let summary_line =
+            r#"{"message_type":"summary","files_new":100,"snapshot_id":"deadbeef12345678"}"#;
+        payload.push_str(summary_line);
+        payload.push('\n');
+
+        for i in 0..500 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"status\",\"percent_done\":0.99,\"item\":\"/tail/file-{i:04}\"}}\n"
+            ));
+        }
+        assert!(
+            payload.len() > 200_000,
+            "test input should be large (>200 KB), got {} bytes",
+            payload.len()
+        );
+
+        let limit = 1024;
+        let captured = read_bounded_stdout(Cursor::new(payload.as_bytes()), limit).unwrap();
+        let captured_str = String::from_utf8(captured).unwrap();
+
+        // Memory strictly bounded (at most limit for tail + limit for priority + 1 newline)
+        assert!(
+            captured_str.len() <= limit * 2 + 1,
+            "captured stdout ({} bytes) exceeded bounded cap",
+            captured_str.len()
+        );
+        // Priority error & summary lines are preserved despite 200KB+ of status lines
+        assert!(
+            captured_str.contains(error_line),
+            "missing retained error line in bounded stdout"
+        );
+        assert!(
+            captured_str.contains(summary_line),
+            "missing retained summary line in bounded stdout"
+        );
+        // Latest tail line is preserved while early noise was evicted
+        assert!(
+            captured_str.contains("/tail/file-0499"),
+            "missing latest tail line"
+        );
+        assert!(
+            !captured_str.contains("/early/file-0000"),
+            "early non-priority status lines should have been evicted"
+        );
+
+        // Also verify RealRunner::run wires max_stdout_bytes cleanly
+        let spec = if cfg!(windows) {
+            CommandSpec::new("cmd")
+                .args([
+                    "/C",
+                    "echo {\"message_type\":\"summary\",\"snapshot_id\":\"abc123\"}",
+                ])
+                .max_stdout_bytes(512)
+        } else {
+            CommandSpec::new("sh")
+                .args([
+                    "-c",
+                    r#"echo '{"message_type":"summary","snapshot_id":"abc123"}'"#,
+                ])
+                .max_stdout_bytes(512)
+        };
+        let out = RealRunner.run(&spec).expect("bounded RealRunner::run");
+        assert!(out.success());
+        assert!(out.stdout.contains("abc123"));
     }
 }

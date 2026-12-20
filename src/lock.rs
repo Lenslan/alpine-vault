@@ -55,10 +55,12 @@ fn try_acquire_at(path: &Path) -> std::result::Result<FileLock, LockAttemptError
 
 impl FileLock {
     /// Acquires an exclusive lock at `primary`, falling back to `fallback` only if `primary`
-    /// cannot be created or opened (e.g., due to permission or missing parent directory errors).
+    /// cannot be created or opened due to a non-permission error (e.g. missing parent directory
+    /// or read-only filesystem) and `primary != fallback`.
     ///
-    /// If the lock is already held by another process, returns an error immediately without
-    /// falling back.
+    /// If the lock is already held by another process, or if opening `primary` fails with
+    /// `PermissionDenied` (indicating another user such as root owns the lock), returns an
+    /// error immediately without falling back to avoid split-brain concurrency.
     pub fn acquire(primary: &Path, fallback: &Path) -> Result<Self> {
         match try_acquire_at(primary) {
             Ok(lock) => Ok(lock),
@@ -69,6 +71,18 @@ impl FileLock {
                 );
             }
             Err(LockAttemptError::Io(primary_err)) => {
+                if primary_err.kind() == io::ErrorKind::PermissionDenied {
+                    bail!(
+                        "cannot open primary lock '{}' (permission denied — likely owned by another user such as root; run as the same user)",
+                        primary.display()
+                    );
+                }
+                if primary == fallback {
+                    return Err(anyhow!(
+                        "failed to acquire lock at '{}': {primary_err}",
+                        primary.display()
+                    ));
+                }
                 tracing::debug!(
                     primary = %primary.display(),
                     fallback = %fallback.display(),
@@ -248,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn test_file_lock_falls_back_when_primary_cannot_be_opened() {
+    fn test_file_lock_falls_back_when_primary_cannot_be_opened_and_rejects_contention() {
         let dir = tempdir().expect("create tempdir");
         // Create a regular file at `blocker`, so `blocker/alpine-vault.lock` cannot be opened.
         let blocker = dir.path().join("blocker");
@@ -259,6 +273,52 @@ mod tests {
         let lock = FileLock::acquire(&primary, &fallback).expect("fallback lock should succeed");
         assert_eq!(lock.path(), fallback.as_path());
         assert!(fallback.exists());
+
+        // Contention on the fallback lock must fail cleanly.
+        let err = FileLock::acquire(&primary, &fallback)
+            .expect_err("contended fallback lock should fail");
+        assert!(
+            err.to_string()
+                .contains("another alpine-vault instance is already running"),
+            "unexpected contention error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_file_lock_refuses_fallback_on_permission_denied() {
+        let dir = tempdir().expect("create tempdir");
+        let primary = dir.path().join("root-owned.lock");
+        let fallback = dir.path().join("fallback.lock");
+        fs::write(&primary, b"").expect("create lock file");
+
+        let mut perms = fs::metadata(&primary).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&primary, perms).expect("set readonly");
+
+        // Confirm the OS enforces PermissionDenied for this user (e.g. non-root Unix or Windows).
+        let probe_denied = matches!(
+            OpenOptions::new().read(true).write(true).open(&primary),
+            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+        );
+        if probe_denied {
+            let err = FileLock::acquire(&primary, &fallback)
+                .expect_err("PermissionDenied on primary must not silently fall back");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("permission denied"),
+                "expected permission denied error, got: {msg}"
+            );
+            assert!(
+                !fallback.exists(),
+                "fallback lock must NOT be created on PermissionDenied"
+            );
+        }
+
+        // Restore writability so TempDir cleanup succeeds on Windows.
+        let mut restore_perms = fs::metadata(&primary).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        restore_perms.set_readonly(false);
+        let _ = fs::set_permissions(&primary, restore_perms);
     }
 
     #[test]
