@@ -33,6 +33,8 @@ pub struct SnapshotInfo {
 pub struct BackupOutcome {
     pub snapshot_id: String,
     pub partial_warning: Option<String>,
+    pub error_paths: Vec<String>,
+    pub total_files_processed: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +42,7 @@ pub struct BackupRequest {
     pub paths: Vec<String>,
     pub excludes: Vec<String>,
     pub tags: Vec<String>,
+    pub host_id: Option<String>,
     pub one_file_system: bool,
     pub compression: CompressionMode,
     pub pack_size_mib: u32,
@@ -66,25 +69,51 @@ fn stale_lock_hint(stderr: &str) -> &'static str {
     }
 }
 
-fn parse_backup_snapshot_id(stdout: &str) -> String {
-    for line in stdout.lines().rev() {
+fn parse_backup_json_output(stdout: &str) -> (String, Option<u64>, Vec<String>) {
+    let mut snapshot_id: Option<String> = None;
+    let mut total_files_processed: Option<u64> = None;
+    let mut error_paths: Vec<String> = Vec::new();
+
+    for line in stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if val.get("message_type").and_then(|v| v.as_str()) == Some("summary") {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        match val.get("message_type").and_then(|v| v.as_str()) {
+            Some("summary") => {
                 if let Some(id) = val
                     .get("snapshot_id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    return id.to_string();
+                    snapshot_id = Some(id.to_string());
+                }
+                if let Some(total) = val.get("total_files_processed").and_then(|v| v.as_u64()) {
+                    total_files_processed = Some(total);
                 }
             }
+            Some("error") => {
+                if let Some(item) = val
+                    .get("item")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    error_paths.push(item.to_string());
+                }
+            }
+            _ => {}
         }
     }
-    "unknown".to_string()
+
+    (
+        snapshot_id.unwrap_or_else(|| "unknown".to_string()),
+        total_files_processed,
+        error_paths,
+    )
 }
 
 /// Wrapper around the official `restic` CLI binary.
@@ -96,6 +125,8 @@ pub struct ResticRepo<'a> {
     repo_path: String,
     password_file: String,
     cache_dir: Option<String>,
+    no_cache: bool,
+    timeout_secs: Option<u64>,
 }
 
 /// Returns true if `repo` looks like a remote Restic backend URI (e.g. `s3:`, `sftp:`, `rest:`, `rclone:`).
@@ -128,15 +159,32 @@ impl<'a> ResticRepo<'a> {
             repo_path: repo_path.into(),
             password_file: password_file.into(),
             cache_dir: normalized_cache,
+            no_cache: false,
+            timeout_secs: None,
         }
+    }
+
+    pub fn with_no_cache(mut self, no_cache: bool) -> Self {
+        self.no_cache = no_cache;
+        self
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: Option<u64>) -> Self {
+        self.timeout_secs = timeout_secs.filter(|&s| s > 0);
+        self
     }
 
     fn base_cmd(&self) -> CommandSpec {
         let mut cmd = CommandSpec::new("restic")
             .env("RESTIC_REPOSITORY", &self.repo_path)
             .env("RESTIC_PASSWORD_FILE", &self.password_file);
-        if let Some(ref dir) = self.cache_dir {
+        if self.no_cache {
+            cmd = cmd.arg("--no-cache");
+        } else if let Some(ref dir) = self.cache_dir {
             cmd = cmd.args(["--cache-dir", dir]);
+        }
+        if let Some(secs) = self.timeout_secs {
+            cmd = cmd.timeout_secs(secs);
         }
         cmd
     }
@@ -183,6 +231,7 @@ impl<'a> ResticRepo<'a> {
         let mut cmd = self
             .base_cmd()
             .stream_stderr(true)
+            .max_stdout_bytes(4 * 1024 * 1024)
             .args([
                 "backup",
                 "--json",
@@ -194,6 +243,14 @@ impl<'a> ResticRepo<'a> {
 
         if req.one_file_system {
             cmd = cmd.arg("--one-file-system");
+        }
+        if let Some(host) = req
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd = cmd.args(["--host", host]);
         }
         for tag in req.tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--tag", tag]);
@@ -213,12 +270,15 @@ impl<'a> ResticRepo<'a> {
             .run(&cmd)
             .context("failed to execute `restic backup`")?;
 
-        let snapshot_id = parse_backup_snapshot_id(&out.stdout);
+        let (snapshot_id, total_files_processed, error_paths) =
+            parse_backup_json_output(&out.stdout);
 
         if out.status_code == 0 {
             return Ok(BackupOutcome {
                 snapshot_id,
                 partial_warning: None,
+                error_paths,
+                total_files_processed,
             });
         }
 
@@ -227,10 +287,12 @@ impl<'a> ResticRepo<'a> {
                 "restic backup exited with code 3 (partial backup; snapshot created with skipped/unreadable files): {}",
                 out.stderr.trim()
             );
-            tracing::warn!(snapshot_id = %snapshot_id, "{warning}");
+            tracing::warn!(snapshot_id = %snapshot_id, error_paths = ?error_paths, "{warning}");
             return Ok(BackupOutcome {
                 snapshot_id,
                 partial_warning: Some(warning),
+                error_paths,
+                total_files_processed,
             });
         }
 
@@ -272,7 +334,7 @@ impl<'a> ResticRepo<'a> {
             "forget",
             "--prune",
             "--group-by",
-            "host,tags",
+            "host",
             "--tag",
             "alpine-vault",
         ]);
@@ -565,16 +627,18 @@ mod tests {
         let ndjson = concat!(
             r#"{"message_type":"status","percent_done":0.5}"#,
             "\n",
-            r#"{"message_type":"summary","files_new":12,"snapshot_id":"deadbeef12345678"}"#,
+            r#"{"message_type":"summary","files_new":12,"total_files_processed":42,"snapshot_id":"deadbeef12345678"}"#,
             "\n"
         );
         mock.push_response("restic", CommandOutput::ok(ndjson));
 
-        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None)
+            .with_timeout_secs(Some(7200));
         let req = BackupRequest {
             paths: vec!["/etc".into(), "/var/data".into()],
             excludes: vec!["/tmp".into(), "   ".into(), "*.log".into()],
             tags: vec!["alpine-vault".into(), "".into(), "scheduled".into()],
+            host_id: Some("alpine-prod-01".into()),
             one_file_system: true,
             compression: CompressionMode::Max,
             pack_size_mib: 64,
@@ -584,10 +648,14 @@ mod tests {
         let outcome = repo.backup(&req).unwrap();
         assert_eq!(outcome.snapshot_id, "deadbeef12345678");
         assert!(outcome.partial_warning.is_none());
+        assert!(outcome.error_paths.is_empty());
+        assert_eq!(outcome.total_files_processed, Some(42));
 
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
         assert!(calls[0].stream_stderr);
+        assert_eq!(calls[0].max_stdout_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(calls[0].timeout_secs, Some(7200));
         assert_eq!(
             calls[0].args,
             vec![
@@ -598,6 +666,8 @@ mod tests {
                 "--pack-size",
                 "64",
                 "--one-file-system",
+                "--host",
+                "alpine-prod-01",
                 "--tag",
                 "alpine-vault",
                 "--tag",
@@ -632,23 +702,32 @@ mod tests {
             paths: vec!["/etc".into()],
             excludes: vec![],
             tags: vec!["alpine-vault".into()],
+            host_id: None,
             one_file_system: true,
             compression: CompressionMode::Auto,
             pack_size_mib: 64,
             allow_partial_backup: true,
         };
 
-        // Exit code 3 with valid snapshot_id & allow_partial_backup=true -> Ok with partial_warning
+        // Exit code 3 with valid snapshot_id & allow_partial_backup=true -> Ok with partial_warning and parsed error_paths
         mock.push_response(
             "restic",
             CommandOutput {
                 status_code: 3,
-                stdout: r#"{"message_type":"summary","snapshot_id":"partial12345678"}"#.to_string(),
+                stdout: concat!(
+                    r#"{"message_type":"error","error":{"message":"permission denied"},"during":"archival","item":"/var/run/sock"}"#,
+                    "\n",
+                    r#"{"message_type":"summary","total_files_processed":100,"snapshot_id":"partial12345678"}"#,
+                    "\n"
+                )
+                .to_string(),
                 stderr: "open /var/run/sock: permission denied\n".to_string(),
             },
         );
         let outcome = repo.backup(&req).expect("partial backup should succeed");
         assert_eq!(outcome.snapshot_id, "partial12345678");
+        assert_eq!(outcome.total_files_processed, Some(100));
+        assert_eq!(outcome.error_paths, vec!["/var/run/sock".to_string()]);
         assert!(outcome
             .partial_warning
             .as_deref()
@@ -755,7 +834,7 @@ mod tests {
                 "forget",
                 "--prune",
                 "--group-by",
-                "host,tags",
+                "host",
                 "--tag",
                 "alpine-vault",
                 "--host",
@@ -785,7 +864,7 @@ mod tests {
                 "forget",
                 "--prune",
                 "--group-by",
-                "host,tags",
+                "host",
                 "--tag",
                 "alpine-vault",
                 "--max-unused",
@@ -981,5 +1060,36 @@ mod tests {
         );
         assert_eq!(repo.snapshot_meta_dir_tag("nonexistent"), None);
         assert_eq!(repo.snapshot_meta_dir_tag("   "), None);
+    }
+
+    #[test]
+    fn test_restic_no_cache_overrides_cache_dir_and_sets_timeout() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic --no-cache snapshots --json",
+            CommandOutput::ok("[]\n"),
+        );
+
+        let repo = ResticRepo::new(
+            &mock,
+            "/mnt/clouddrive/repo",
+            "/etc/alpine-vault/restic.key",
+            Some("/var/cache/alpine-vault".into()),
+        )
+        .with_no_cache(true)
+        .with_timeout_secs(Some(300));
+
+        assert!(repo.snapshots().unwrap().is_empty());
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].args, vec!["--no-cache", "snapshots", "--json"]);
+        assert!(!calls[0].args.iter().any(|a| a == "--cache-dir"));
+        assert_eq!(calls[0].timeout_secs, Some(300));
+
+        // timeout_secs Some(0) is treated as None
+        let repo_no_timeout = ResticRepo::new(&mock, "/r", "/k", None).with_timeout_secs(Some(0));
+        mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+        assert!(repo_no_timeout.snapshots().unwrap().is_empty());
+        assert_eq!(mock.calls()[1].timeout_secs, None);
     }
 }

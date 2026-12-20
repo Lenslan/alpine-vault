@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,16 @@ pub struct BackupConfig {
     pub docker_helper_image: String,
     #[serde(default = "default_min_free_space_gib")]
     pub min_free_space_gib: u64,
+    #[serde(default = "default_true")]
+    pub auto_discover_mounts: bool,
+    #[serde(default)]
+    pub auto_include_docker_binds: bool,
+    #[serde(default)]
+    pub include_anonymous_docker_volumes: bool,
+    #[serde(default = "default_true")]
+    pub cleanup_sensitive_meta_after_backup: bool,
+    #[serde(default = "default_max_backup_age_days")]
+    pub max_backup_age_days: u64,
 }
 
 impl Default for BackupConfig {
@@ -89,6 +99,11 @@ impl Default for BackupConfig {
             exclude_docker_volumes: Vec::new(),
             docker_helper_image: default_docker_helper_image(),
             min_free_space_gib: default_min_free_space_gib(),
+            auto_discover_mounts: default_true(),
+            auto_include_docker_binds: false,
+            include_anonymous_docker_volumes: false,
+            cleanup_sensitive_meta_after_backup: default_true(),
+            max_backup_age_days: default_max_backup_age_days(),
         }
     }
 }
@@ -164,6 +179,10 @@ pub struct RepositoryConfig {
     pub allow_partial_backup: bool,
     #[serde(default = "default_true")]
     pub auto_prune: bool,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub restic_timeout_secs: u64,
     #[serde(default)]
     pub retention: RetentionConfig,
 }
@@ -247,6 +266,8 @@ pub struct QuiesceConfig {
     pub stop_docker_containers: Vec<String>,
     #[serde(default = "default_command_timeout_secs")]
     pub command_timeout_secs: u64,
+    #[serde(default = "default_docker_stop_timeout_secs")]
+    pub docker_stop_timeout_secs: u64,
     #[serde(default)]
     pub db_dumps: Vec<DbDumpConfig>,
 }
@@ -258,6 +279,7 @@ impl Default for QuiesceConfig {
             stop_brew_services: Vec::new(),
             stop_docker_containers: Vec::new(),
             command_timeout_secs: default_command_timeout_secs(),
+            docker_stop_timeout_secs: default_docker_stop_timeout_secs(),
             db_dumps: Vec::new(),
         }
     }
@@ -322,6 +344,12 @@ fn default_io_timeout_secs() -> u64 {
 }
 fn default_command_timeout_secs() -> u64 {
     300
+}
+fn default_docker_stop_timeout_secs() -> u64 {
+    60
+}
+fn default_max_backup_age_days() -> u64 {
+    8
 }
 fn default_hook_timeout_secs() -> u64 {
     60
@@ -497,6 +525,48 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     path_is_same_or_under(a, b) || path_is_same_or_under(b, a)
 }
 
+fn abs_path_suggestion(raw: &str, default_hint: &str) -> String {
+    if raw.trim().starts_with('~') {
+        "tilde '~' is not expanded automatically in TOML; write the full absolute path (e.g. '/Users/<user>/...')".to_string()
+    } else {
+        default_hint.to_string()
+    }
+}
+
+/// Canonicalizes `path` or its nearest existing ancestor + remaining suffix components,
+/// returning a normalized POSIX path string for symlink-aware overlap detection.
+fn canonicalize_best_effort(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(trimmed);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return normalize_posix_path(&canon.to_string_lossy());
+    }
+
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut full: PathBuf = canon_parent;
+            for part in suffix.into_iter().rev() {
+                full.push(part);
+            }
+            return normalize_posix_path(&full.to_string_lossy());
+        }
+        cur = parent;
+    }
+
+    normalize_posix_path(trimmed)
+}
+
 fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
     // Required absolute paths: meta_dir & password_file
     if !is_absolute_unix_or_native(&cfg.repository.meta_dir) {
@@ -506,7 +576,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 "must be a non-empty absolute path (got '{}')",
                 cfg.repository.meta_dir
             ),
-            Some("Use an absolute path such as '/var/backups/alpine-vault/meta'.".to_string()),
+            Some(abs_path_suggestion(
+                &cfg.repository.meta_dir,
+                "Use an absolute path such as '/var/backups/alpine-vault/meta'.",
+            )),
         );
     }
     if !is_absolute_unix_or_native(&cfg.repository.password_file) {
@@ -516,7 +589,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 "must be a non-empty absolute path (got '{}')",
                 cfg.repository.password_file
             ),
-            Some("Use an absolute path such as '/etc/alpine-vault/restic.key'.".to_string()),
+            Some(abs_path_suggestion(
+                &cfg.repository.password_file,
+                "Use an absolute path such as '/etc/alpine-vault/restic.key'.",
+            )),
         );
     }
 
@@ -541,7 +617,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                         "must be an absolute path when specified (got '{}')",
                         cfg.repository.local_repo
                     ),
-                    Some("Set an absolute path or leave 'local_repo = \"\"'.".to_string()),
+                    Some(abs_path_suggestion(
+                        &cfg.repository.local_repo,
+                        "Set an absolute path or leave 'local_repo = \"\"'.",
+                    )),
                 );
             }
         }
@@ -562,10 +641,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                         "must be an absolute path (got '{}')",
                         cfg.repository.local_repo
                     ),
-                    Some(
-                        "Use an absolute path such as '/var/backups/alpine-vault/repo'."
-                            .to_string(),
-                    ),
+                    Some(abs_path_suggestion(
+                        &cfg.repository.local_repo,
+                        "Use an absolute path such as '/var/backups/alpine-vault/repo'.",
+                    )),
                 );
             }
         }
@@ -580,7 +659,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 "must be an absolute path when non-empty (got '{}')",
                 cfg.repository.cache_dir
             ),
-            Some("Set an absolute path or leave 'cache_dir = \"\"'.".to_string()),
+            Some(abs_path_suggestion(
+                &cfg.repository.cache_dir,
+                "Set an absolute path or leave 'cache_dir = \"\"'.",
+            )),
         );
     }
 
@@ -593,7 +675,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                     "must be a non-empty absolute path when cloud.enabled = true (got '{}')",
                     cfg.cloud.mount_root
                 ),
-                Some("Set 'cloud.mount_root' to the CloudDrive2 mount point (e.g. '/mnt/clouddrive').".to_string()),
+                Some(abs_path_suggestion(
+                    &cfg.cloud.mount_root,
+                    "Set 'cloud.mount_root' to the CloudDrive2 mount point (e.g. '/mnt/clouddrive').",
+                )),
             );
         }
         if !is_absolute_unix_or_native(&cfg.cloud.target_repo) {
@@ -603,7 +688,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                     "must be a non-empty absolute path when cloud.enabled = true (got '{}')",
                     cfg.cloud.target_repo
                 ),
-                Some("Set 'cloud.target_repo' to a subdirectory under 'cloud.mount_root'.".to_string()),
+                Some(abs_path_suggestion(
+                    &cfg.cloud.target_repo,
+                    "Set 'cloud.target_repo' to a subdirectory under 'cloud.mount_root'.",
+                )),
             );
         }
     }
@@ -614,7 +702,10 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
             report.push_error(
                 format!("backup.include_paths[{idx}]"),
                 format!("must be a non-empty absolute path (got '{inc}')"),
-                Some("Specify an absolute directory or file path.".to_string()),
+                Some(abs_path_suggestion(
+                    inc,
+                    "Specify an absolute directory or file path.",
+                )),
             );
         }
     }
@@ -827,6 +918,38 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    if cfg.backup.max_backup_age_days < 1 {
+        report.push_error(
+            "backup.max_backup_age_days",
+            format!("must be >= 1 day (got {})", cfg.backup.max_backup_age_days),
+            Some("Set 'backup.max_backup_age_days' to at least 1 (default: 8).".to_string()),
+        );
+    }
+
+    if !cfg.repository.host_id.is_empty()
+        && cfg.repository.host_id.chars().any(char::is_whitespace)
+    {
+        report.push_error(
+            "repository.host_id",
+            format!(
+                "must not contain whitespace when specified (got '{}')",
+                cfg.repository.host_id
+            ),
+            Some("Use a stable single-token identifier such as 'alpine-prod-01' or 'alice-macbook'.".to_string()),
+        );
+    }
+
+    if cfg.repository.restic_timeout_secs > 0 && cfg.repository.restic_timeout_secs < 60 {
+        report.push_error(
+            "repository.restic_timeout_secs",
+            format!(
+                "must be 0 (no timeout) or >= 60 seconds (got {})",
+                cfg.repository.restic_timeout_secs
+            ),
+            Some("Set 'repository.restic_timeout_secs = 0' for no timeout or >= 60 (e.g. 21600 for 6 hours).".to_string()),
+        );
+    }
+
     if cfg.quiesce.command_timeout_secs < 10 {
         report.push_error(
             "quiesce.command_timeout_secs",
@@ -835,6 +958,17 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
                 cfg.quiesce.command_timeout_secs
             ),
             Some("Set 'quiesce.command_timeout_secs' to at least 10 (default: 300).".to_string()),
+        );
+    }
+
+    if cfg.quiesce.docker_stop_timeout_secs < 5 {
+        report.push_error(
+            "quiesce.docker_stop_timeout_secs",
+            format!(
+                "must be >= 5 seconds (got {})",
+                cfg.quiesce.docker_stop_timeout_secs
+            ),
+            Some("Set 'quiesce.docker_stop_timeout_secs' to at least 5 (default: 60).".to_string()),
         );
     }
 
@@ -970,6 +1104,15 @@ fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut Validatio
                 format!("quiesce.db_dumps[{idx}].command"),
                 "must not be empty",
                 Some("Provide the shell command that writes the database dump to stdout.".to_string()),
+            );
+        } else if command.contains('|') && !command.contains("pipefail") {
+            report.push_warn(
+                format!("quiesce.db_dumps[{idx}].command"),
+                "shell pipeline '|' without 'pipefail' can mask upstream database dump failures (e.g. mysqldump/pg_dump failing before gzip)",
+                Some(
+                    "Wrap with 'bash -o pipefail -c \"...\"' or omit '| gzip' since Restic already applies Zstd compression and deduplicates uncompressed SQL much better."
+                        .to_string(),
+                ),
             );
         }
 
@@ -1140,6 +1283,159 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
             );
         }
     }
+
+    // P3-1: Symlink-aware canonicalized overlap checks (e.g. macOS `/var` vs `/private/var`).
+    validate_canonical_path_overlaps(cfg, report);
+}
+
+fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport) {
+    let raw_meta = cfg.repository.meta_dir.trim();
+    let raw_local = cfg.repository.local_repo.trim();
+    let raw_cache = cfg.repository.cache_dir.trim();
+    let raw_mount = cfg.cloud.mount_root.trim();
+    let raw_target = cfg.cloud.target_repo.trim();
+
+    let canon_meta = canonicalize_best_effort(raw_meta);
+    let canon_local = canonicalize_best_effort(raw_local);
+    let canon_cache = canonicalize_best_effort(raw_cache);
+    let canon_mount = canonicalize_best_effort(raw_mount);
+    let canon_target = canonicalize_best_effort(raw_target);
+
+    if !raw_meta.is_empty()
+        && !raw_local.is_empty()
+        && !paths_overlap(raw_meta, raw_local)
+        && paths_overlap(&canon_meta, &canon_local)
+    {
+        report.push_error(
+            "repository.meta_dir",
+            format!(
+                "canonicalized meta_dir '{canon_meta}' overlaps with canonicalized local_repo '{canon_local}' via symlink"
+            ),
+            Some("Place 'meta_dir' and 'local_repo' in distinct non-overlapping real directories.".to_string()),
+        );
+    }
+
+    if !raw_cache.is_empty() {
+        if !raw_meta.is_empty()
+            && !paths_overlap(raw_cache, raw_meta)
+            && paths_overlap(&canon_cache, &canon_meta)
+        {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "canonicalized cache_dir '{canon_cache}' overlaps with canonicalized meta_dir '{canon_meta}' via symlink"
+                ),
+                Some("Use a separate real directory for 'cache_dir'.".to_string()),
+            );
+        }
+        if !raw_local.is_empty()
+            && !paths_overlap(raw_cache, raw_local)
+            && paths_overlap(&canon_cache, &canon_local)
+        {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "canonicalized cache_dir '{canon_cache}' overlaps with canonicalized local_repo '{canon_local}' via symlink"
+                ),
+                Some("Use a separate real directory for 'cache_dir'.".to_string()),
+            );
+        }
+    }
+
+    if cfg.cloud.enabled {
+        if !raw_mount.is_empty() && !raw_target.is_empty() {
+            let lexically_strictly_under = path_is_same_or_under(raw_target, raw_mount)
+                && normalize_posix_path(raw_target) != normalize_posix_path(raw_mount);
+            let canon_strictly_under =
+                path_is_same_or_under(&canon_target, &canon_mount) && canon_target != canon_mount;
+            if lexically_strictly_under && !canon_strictly_under {
+                report.push_error(
+                    "cloud.target_repo",
+                    format!(
+                        "canonicalized target_repo '{canon_target}' resolves outside canonicalized mount_root '{canon_mount}' via symlink"
+                    ),
+                    Some("Ensure 'cloud.target_repo' does not traverse symlinks escaping 'cloud.mount_root'.".to_string()),
+                );
+            }
+        }
+        if !raw_target.is_empty()
+            && !raw_local.is_empty()
+            && !paths_overlap(raw_target, raw_local)
+            && paths_overlap(&canon_target, &canon_local)
+        {
+            report.push_error(
+                "cloud.target_repo",
+                format!(
+                    "canonicalized target_repo '{canon_target}' overlaps with canonicalized local_repo '{canon_local}' via symlink"
+                ),
+                Some("Keep local and cloud repository directories completely separate.".to_string()),
+            );
+        }
+        if !raw_target.is_empty()
+            && !raw_meta.is_empty()
+            && !paths_overlap(raw_target, raw_meta)
+            && paths_overlap(&canon_target, &canon_meta)
+        {
+            report.push_error(
+                "cloud.target_repo",
+                format!(
+                    "canonicalized target_repo '{canon_target}' overlaps with canonicalized meta_dir '{canon_meta}' via symlink"
+                ),
+                Some("Keep cloud repository and metadata directories separate.".to_string()),
+            );
+        }
+        if !raw_target.is_empty()
+            && !raw_cache.is_empty()
+            && !paths_overlap(raw_cache, raw_target)
+            && paths_overlap(&canon_cache, &canon_target)
+        {
+            report.push_error(
+                "repository.cache_dir",
+                format!(
+                    "canonicalized cache_dir '{canon_cache}' overlaps with canonicalized cloud.target_repo '{canon_target}' via symlink"
+                ),
+                Some("Use a separate local directory for 'cache_dir'.".to_string()),
+            );
+        }
+    }
+
+    // Check backup.include_paths against repo / cache / cloud target for symlink alias overlaps
+    // (which would bypass Restic's lexical `--exclude` rules and risk recursive backup loops).
+    for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+        let raw_inc = inc.trim();
+        if raw_inc.is_empty() {
+            continue;
+        }
+        let canon_inc = canonicalize_best_effort(raw_inc);
+        let check_targets = [
+            ("repository.local_repo", raw_local, canon_local.as_str()),
+            ("repository.cache_dir", raw_cache, canon_cache.as_str()),
+            (
+                "cloud.target_repo",
+                if cfg.cloud.enabled { raw_target } else { "" },
+                canon_target.as_str(),
+            ),
+        ];
+        for (target_field, raw_t, canon_t) in check_targets {
+            if raw_t.is_empty() {
+                continue;
+            }
+            let inc_inside_target = path_is_same_or_under(&canon_inc, canon_t);
+            let symlink_alias_overlap =
+                !paths_overlap(raw_inc, raw_t) && paths_overlap(&canon_inc, canon_t);
+            if inc_inside_target || symlink_alias_overlap {
+                report.push_error(
+                    format!("backup.include_paths[{idx}]"),
+                    format!(
+                        "canonicalized include path '{canon_inc}' overlaps with {target_field} '{canon_t}' (risk of backing up repository/cache or bypassing excludes via symlink)"
+                    ),
+                    Some(format!(
+                        "Use consistent canonical paths or move '{target_field}' outside 'backup.include_paths'."
+                    )),
+                );
+            }
+        }
+    }
 }
 
 fn parse_ascii_u64(s: &str) -> Option<u64> {
@@ -1220,6 +1516,11 @@ export_docker_volumes = "auto"            # "auto" | "always" | "never"
 exclude_docker_volumes = []               # Named Docker volumes to skip during tar export
 docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
 min_free_space_gib = 20                   # Minimum free space threshold for local repo & meta_dir
+auto_discover_mounts = true               # Auto-include separate local disk partitions via /proc/self/mountinfo
+auto_include_docker_binds = false         # In directories mode, auto-include Docker bind-mount sources not in include_paths
+include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
+cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
+max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -1233,6 +1534,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+host_id = ""                              # Optional stable Restic --host identifier (no whitespace)
+restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
 keep_last = 4
@@ -1256,6 +1559,7 @@ stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "ngin
 stop_brew_services = []
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]
@@ -1285,6 +1589,11 @@ export_docker_volumes = "auto"            # "auto" exports Docker named volumes 
 exclude_docker_volumes = []
 docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
 min_free_space_gib = 20
+auto_discover_mounts = true
+auto_include_docker_binds = false         # Set true to auto-include Docker bind-mount sources not in include_paths
+include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
+cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
+max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -1298,6 +1607,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
+restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
 keep_last = 4
@@ -1321,6 +1632,7 @@ stop_openrc_services = []
 stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]
@@ -2066,5 +2378,168 @@ enabled = false
             .diagnostics
             .iter()
             .any(|d| d.field == "repository.local_repo" && d.severity == Severity::Error));
+    }
+
+    #[test]
+    fn test_new_fields_defaults_validation_pipe_warn_and_tilde_hint() {
+        // 1. Defaults on base config
+        let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
+        assert!(report.is_ok(true));
+        let cfg = cfg.unwrap();
+        assert!(cfg.backup.auto_discover_mounts);
+        assert!(!cfg.backup.auto_include_docker_binds);
+        assert!(!cfg.backup.include_anonymous_docker_volumes);
+        assert!(cfg.backup.cleanup_sensitive_meta_after_backup);
+        assert_eq!(cfg.backup.max_backup_age_days, 8);
+        assert_eq!(cfg.repository.host_id, "");
+        assert_eq!(cfg.repository.restic_timeout_secs, 0);
+        assert_eq!(cfg.quiesce.docker_stop_timeout_secs, 60);
+
+        // 2. Invalid new numeric / format fields + tilde hint
+        let bad_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["~/Documents"]
+max_backup_age_days = 0
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "~/meta"
+password_file = "~/.config/alpine-vault/restic.key"
+host_id = "bad host"
+restic_timeout_secs = 30
+
+[cloud]
+enabled = false
+
+[quiesce]
+docker_stop_timeout_secs = 3
+"#;
+        let (_, bad_report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        let err_fields: HashSet<&str> = bad_report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.field.as_str())
+            .collect();
+        assert!(err_fields.contains("backup.max_backup_age_days"));
+        assert!(err_fields.contains("repository.host_id"));
+        assert!(err_fields.contains("repository.restic_timeout_secs"));
+        assert!(err_fields.contains("quiesce.docker_stop_timeout_secs"));
+
+        // Tilde suggestions on ~/... paths
+        for field in [
+            "backup.include_paths[0]",
+            "repository.meta_dir",
+            "repository.password_file",
+        ] {
+            let diag = bad_report
+                .diagnostics
+                .iter()
+                .find(|d| d.field == field)
+                .unwrap_or_else(|| panic!("expected diagnostic for {field}"));
+            assert!(
+                diag.suggestion
+                    .as_deref()
+                    .is_some_and(|s| s.contains("tilde '~' is not expanded")),
+                "expected tilde hint for {field}, got: {:?}",
+                diag.suggestion
+            );
+        }
+
+        // 3. DB dump pipeline without pipefail -> WARN; with pipefail -> no WARN
+        let pipe_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+host_id = "alpine-node-01"
+restic_timeout_secs = 3600
+
+[cloud]
+enabled = false
+
+[quiesce]
+docker_stop_timeout_secs = 90
+
+[[quiesce.db_dumps]]
+name = "pg-gzip"
+command = "pg_dumpall -U postgres | gzip"
+output_filename = "pg.sql.gz"
+
+[[quiesce.db_dumps]]
+name = "pg-safe"
+command = "bash -o pipefail -c 'pg_dumpall -U postgres | gzip'"
+output_filename = "pg-safe.sql.gz"
+"#;
+        let (_, pipe_report) = parse_and_validate_str(pipe_toml, TargetOs::Alpine, false);
+        assert!(!pipe_report.has_errors(), "{}", pipe_report.format_human());
+        assert_eq!(pipe_report.warn_count(), 1);
+        let pipe_warn = &pipe_report.diagnostics[0];
+        assert_eq!(pipe_warn.severity, Severity::Warn);
+        assert_eq!(pipe_warn.field, "quiesce.db_dumps[0].command");
+        assert!(pipe_warn
+            .suggestion
+            .as_deref()
+            .is_some_and(|s| s.contains("pipefail") && s.contains("Zstd")));
+    }
+
+    #[test]
+    fn test_canonicalize_best_effort_and_include_overlap_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let nonexistent_child = real_root.join("future").join("subdir");
+        let canon = canonicalize_best_effort(&nonexistent_child.to_string_lossy());
+        let expected_parent = normalize_posix_path(
+            &std::fs::canonicalize(&real_root)
+                .unwrap()
+                .to_string_lossy(),
+        );
+        assert_eq!(canon, format!("{expected_parent}/future/subdir"));
+
+        // include_paths inside local_repo is caught when check_fs == true
+        let mut pw = NamedTempFile::new().unwrap();
+        writeln!(pw, "secret").unwrap();
+        pw.flush().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(pw.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let repo_dir = dir.path().join("repo");
+        let nested_inc = repo_dir.join("data");
+        std::fs::create_dir_all(&nested_inc).unwrap();
+        let meta_dir = dir.path().join("meta");
+        let toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+
+[repository]
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+            nested_inc.to_string_lossy().replace('\\', "/"),
+            repo_dir.to_string_lossy().replace('\\', "/"),
+            meta_dir.to_string_lossy().replace('\\', "/"),
+            pw.path().to_string_lossy().replace('\\', "/"),
+        );
+        let (_, report) = parse_and_validate_str(&toml, TargetOs::Alpine, true);
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Error && d.field == "backup.include_paths[0]"
+            }),
+            "expected include_paths overlap error, got: {}",
+            report.format_human()
+        );
     }
 }

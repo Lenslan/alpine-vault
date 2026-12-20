@@ -7,14 +7,12 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::backup::{last_run_path, LastRunReport};
-use crate::cloud_sync::verify_cloud_mount_health;
+use crate::cloud_sync::{sha256_file, verify_cloud_mount_health};
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
 use crate::platform::{path_is_same_or_under, TargetOs};
 use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
-
-const LAST_RUN_STALE_MAX_SECS: i64 = 8 * 86_400;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -169,37 +167,28 @@ pub fn run_doctor(
         }
     }
 
-    // 4. Local disk space check
-    match cfg.repository.storage_mode {
-        StorageMode::LocalMirror => match available_space_gib(Path::new(&cfg.repository.local_repo))
-        {
-            Ok(avail) => {
-                let ok = avail >= cfg.backup.min_free_space_gib;
-                checks.push(DoctorCheck {
-                    name: "disk_space".to_string(),
-                    ok,
-                    detail: format!(
-                        "{avail} GiB available for '{}' (minimum required: {} GiB)",
-                        cfg.repository.local_repo, cfg.backup.min_free_space_gib
-                    ),
-                });
-            }
-            Err(err) => {
-                checks.push(DoctorCheck {
-                    name: "disk_space".to_string(),
-                    ok: false,
-                    detail: format!(
-                        "failed to query free disk space for '{}': {err}",
-                        cfg.repository.local_repo
-                    ),
-                });
-            }
-        },
-        StorageMode::DirectCloud => {
+    // 4. Local disk space check (local_repo in local-mirror; meta_dir in direct-cloud)
+    let space_path = match cfg.repository.storage_mode {
+        StorageMode::LocalMirror => &cfg.repository.local_repo,
+        StorageMode::DirectCloud => &cfg.repository.meta_dir,
+    };
+    match available_space_gib(Path::new(space_path)) {
+        Ok(avail) => {
+            let ok = avail >= cfg.backup.min_free_space_gib;
             checks.push(DoctorCheck {
                 name: "disk_space".to_string(),
-                ok: true,
-                detail: "skipped (storage_mode = direct-cloud does not use local_repo)".to_string(),
+                ok,
+                detail: format!(
+                    "{avail} GiB available for '{}' (minimum required: {} GiB)",
+                    space_path, cfg.backup.min_free_space_gib
+                ),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "disk_space".to_string(),
+                ok: false,
+                detail: format!("failed to query free disk space for '{space_path}': {err}"),
             });
         }
     }
@@ -243,6 +232,8 @@ pub fn run_doctor(
 
     // 5. Active Restic repository initialization & snapshot IDs
     let cache_dir = optional_cache_dir(&cfg.repository.cache_dir);
+    let restic_timeout =
+        (cfg.repository.restic_timeout_secs > 0).then_some(cfg.repository.restic_timeout_secs);
     let mut local_snapshot_ids: Option<BTreeSet<String>> = None;
 
     if !restic_ok {
@@ -264,7 +255,8 @@ pub fn run_doctor(
             active_repo_path,
             &cfg.repository.password_file,
             cache_dir.clone(),
-        );
+        )
+        .with_timeout_secs(restic_timeout);
         if !repo.is_initialized() {
             checks.push(DoctorCheck {
                 name: "repository".to_string(),
@@ -348,13 +340,52 @@ pub fn run_doctor(
                 });
             }
             Ok(_token) => {
-                if restic_ok {
+                // P0-2: Verify local vs remote Restic `config` identity (SHA-256) in local-mirror mode
+                // to detect alien or mismatched cloud repositories before any sync.
+                let local_cfg = Path::new(&cfg.repository.local_repo).join("config");
+                let remote_cfg = target_repo.join("config");
+                let config_identity_err: Option<String> = if local_cfg.is_file()
+                    && remote_cfg.is_file()
+                {
+                    match (sha256_file(&local_cfg), sha256_file(&remote_cfg)) {
+                        (Ok(local_hash), Ok(remote_hash)) if local_hash != remote_hash => Some(
+                            format!(
+                                "local and remote Restic repository 'config' SHA-256 mismatch \
+                                 (local={local_hash}, remote={remote_hash}); remote '{}' appears to belong to a different repository",
+                                cfg.cloud.target_repo
+                            ),
+                        ),
+                        (Err(err), _) => Some(format!(
+                            "failed to hash local repository config '{}': {err}",
+                            local_cfg.display()
+                        )),
+                        (_, Err(err)) => Some(format!(
+                            "failed to hash remote repository config '{}': {err}",
+                            remote_cfg.display()
+                        )),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(mismatch_detail) = config_identity_err {
+                    checks.push(DoctorCheck {
+                        name: "cloud".to_string(),
+                        ok: false,
+                        detail: mismatch_detail,
+                    });
+                } else if restic_ok {
+                    // P2-7: Use `--no-cache` when querying remote mirror so stale local cache
+                    // never masks missing/divergent remote snapshots.
                     let remote_repo = ResticRepo::new(
                         runner,
                         &cfg.cloud.target_repo,
                         &cfg.repository.password_file,
                         cache_dir,
-                    );
+                    )
+                    .with_no_cache(true)
+                    .with_timeout_secs(restic_timeout);
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
                             let remote_ids: BTreeSet<String> =
@@ -453,7 +484,7 @@ pub fn run_doctor(
                 });
             }
             Ok(lr) => {
-                if lr.status != "success" {
+                if lr.status != "success" && lr.status != "partial_success" {
                     let err_detail = lr
                         .error
                         .as_deref()
@@ -469,6 +500,8 @@ pub fn run_doctor(
                         ),
                     });
                 } else {
+                    let max_age_days = cfg.backup.max_backup_age_days.max(1);
+                    let max_age_secs = (max_age_days.min(36_500) as i64) * 86_400;
                     match DateTime::parse_from_rfc3339(&lr.finished_at) {
                         Err(err) => {
                             checks.push(DoctorCheck {
@@ -481,32 +514,50 @@ pub fn run_doctor(
                             });
                         }
                         Ok(finished_dt) => {
-                            let age_secs = (Utc::now() - finished_dt.with_timezone(&Utc)).num_seconds();
-                            if age_secs > LAST_RUN_STALE_MAX_SECS {
+                            let age_secs =
+                                (Utc::now() - finished_dt.with_timezone(&Utc)).num_seconds();
+                            if age_secs > max_age_secs {
                                 let age_days = age_secs / 86_400;
                                 checks.push(DoctorCheck {
                                     name: "last_run".to_string(),
                                     ok: false,
                                     detail: format!(
-                                        "last successful backup is stale ({age_days} day(s) old, finished_at='{}'); exceeds 8-day threshold",
+                                        "last successful backup is stale ({age_days} day(s) old, finished_at='{}'); exceeds {max_age_days}-day threshold",
                                         lr.finished_at
                                     ),
                                 });
                             } else {
                                 let snap = lr.snapshot_id.as_deref().unwrap_or("unknown");
-                                let warn_suffix = if lr.warnings.is_empty() {
-                                    String::new()
+                                if lr.status == "partial_success" {
+                                    let first_warn = lr
+                                        .warnings
+                                        .first()
+                                        .map(|w| format!(": {w}"))
+                                        .unwrap_or_default();
+                                    checks.push(DoctorCheck {
+                                        name: "last_run".to_string(),
+                                        ok: true,
+                                        detail: format!(
+                                            "WARNING: last backup completed with partial_success at '{}' (snapshot {snap}, {} warning(s)){first_warn}",
+                                            lr.finished_at,
+                                            lr.warnings.len()
+                                        ),
+                                    });
                                 } else {
-                                    format!(" with {} warning(s)", lr.warnings.len())
-                                };
-                                checks.push(DoctorCheck {
-                                    name: "last_run".to_string(),
-                                    ok: true,
-                                    detail: format!(
-                                        "last backup succeeded at '{}' (snapshot {snap}){warn_suffix}",
-                                        lr.finished_at
-                                    ),
-                                });
+                                    let warn_suffix = if lr.warnings.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" with {} warning(s)", lr.warnings.len())
+                                    };
+                                    checks.push(DoctorCheck {
+                                        name: "last_run".to_string(),
+                                        ok: true,
+                                        detail: format!(
+                                            "last backup succeeded at '{}' (snapshot {snap}){warn_suffix}",
+                                            lr.finished_at
+                                        ),
+                                    });
+                                }
                             }
                         }
                     }
@@ -608,14 +659,21 @@ target_repo = "{}"
         mock_ok.push_response("restic cat config", CommandOutput::ok("{}\n"));
         // Local snapshots
         mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
-        // Remote snapshots (aligned: {"1111"} == {"1111"})
-        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        // Remote snapshots (aligned: {"1111"} == {"1111"}, queried with --no-cache)
+        mock_ok.push_response(
+            "restic --no-cache snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
 
         let ok_checks = run_doctor(&mock_ok, &valid_cfg_path, TargetOs::Other);
         assert_eq!(ok_checks.len(), 7);
         for c in &ok_checks {
             assert!(c.ok, "expected check '{}' to pass, got: {}", c.name, c.detail);
         }
+        assert!(mock_ok
+            .calls()
+            .iter()
+            .any(|c| c.program == "restic" && c.args == ["--no-cache", "snapshots", "--json"]));
         assert!(ok_checks
             .iter()
             .any(|c| c.name == "cloud" && c.detail.contains("1 local / 1 remote")));
@@ -631,7 +689,10 @@ target_repo = "{}"
         mock_diverge.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
         mock_diverge.push_response("restic cat config", CommandOutput::ok("{}\n"));
         mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
-        mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_other));
+        mock_diverge.push_response(
+            "restic --no-cache snapshots --json",
+            CommandOutput::ok(snap_other),
+        );
 
         let diverge_checks = run_doctor(&mock_diverge, &valid_cfg_path, TargetOs::Other);
         assert_eq!(diverge_checks.len(), 7);
@@ -645,7 +706,23 @@ target_repo = "{}"
         assert!(cloud_check.detail.contains("1 missing on remote"));
         assert!(cloud_check.detail.contains("1 extra on remote"));
 
-        // 4. DirectCloud with unmounted cloud root must verify mount FIRST and NOT run restic against target_repo.
+        // 3b. Local vs remote `config` SHA-256 mismatch (alien cloud repo) fails Check 6 immediately!
+        fs::create_dir_all(&cloud_repo).unwrap();
+        fs::write(local_repo.join("config"), b"repo-config-local-id").unwrap();
+        fs::write(cloud_repo.join("config"), b"repo-config-ALIEN-id").unwrap();
+        let mock_alien = MockRunner::new();
+        mock_alien.allow_bin("restic");
+        mock_alien.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+        mock_alien.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_alien.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        let alien_checks = run_doctor(&mock_alien, &valid_cfg_path, TargetOs::Other);
+        let alien_cloud = alien_checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(!alien_cloud.ok, "mismatched config SHA-256 must fail cloud check");
+        assert!(alien_cloud.detail.contains("SHA-256 mismatch"));
+        fs::remove_file(local_repo.join("config")).unwrap();
+        fs::remove_file(cloud_repo.join("config")).unwrap();
+
+        // 4. DirectCloud checks meta_dir disk space (not skipped) and verifies mount FIRST without running restic against target_repo.
         let unmounted_root = tmp.path().join("unmounted_cloud");
         let unmounted_repo = unmounted_root.join("repo");
         let direct_cfg_path = tmp.path().join("direct.toml");
@@ -654,6 +731,7 @@ target_repo = "{}"
 [backup]
 mode = "directories"
 include_paths = ["{}"]
+min_free_space_gib = 0
 
 [repository]
 storage_mode = "direct-cloud"
@@ -679,6 +757,13 @@ target_repo = "{}"
 
         let direct_checks = run_doctor(&mock_direct, &direct_cfg_path, TargetOs::Other);
         assert_eq!(direct_checks.len(), 7);
+        let disk_check = direct_checks.iter().find(|c| c.name == "disk_space").unwrap();
+        assert!(disk_check.ok);
+        assert!(
+            disk_check.detail.contains("GiB available") && !disk_check.detail.contains("skipped"),
+            "direct-cloud disk_space check must inspect meta_dir instead of skipping: {}",
+            disk_check.detail
+        );
         let repo_check = direct_checks.iter().find(|c| c.name == "repository").unwrap();
         let direct_cloud_check = direct_checks.iter().find(|c| c.name == "cloud").unwrap();
         assert!(!repo_check.ok);
@@ -760,6 +845,7 @@ target_repo = "{}"
 mode = "directories"
 include_paths = ["{}"]
 min_free_space_gib = 0
+max_backup_age_days = 3
 
 [repository]
 storage_mode = "local-mirror"
@@ -787,18 +873,20 @@ enabled = false
         };
 
         let lr_file = state_dir.join("last-run.json");
-        let make_report = |status: &str, finished_at: String, error: Option<String>| LastRunReport {
+        let make_report = |status: &str, finished_at: String, error: Option<String>, warnings: Vec<String>| LastRunReport {
             started_at: finished_at.clone(),
             finished_at,
             source_os: TargetOs::Other,
             storage_mode: StorageMode::LocalMirror,
             status: status.to_string(),
             snapshot_id: Some("abcd1234".to_string()),
+            cloud_sync_status: Some("skipped".to_string()),
+            synced_at: None,
             uploaded_files: 0,
             uploaded_bytes: 0,
             deleted_files: 0,
             error,
-            warnings: vec![],
+            warnings,
             stages_ms: BTreeMap::new(),
         };
 
@@ -806,13 +894,33 @@ enabled = false
         let fresh_ts = (Utc::now() - Duration::hours(1)).to_rfc3339();
         fs::write(
             &lr_file,
-            serde_json::to_string(&make_report("success", fresh_ts, None)).unwrap(),
+            serde_json::to_string(&make_report("success", fresh_ts, None, vec![])).unwrap(),
         )
         .unwrap();
         let checks_fresh = run_once();
         let lr_fresh = checks_fresh.iter().find(|c| c.name == "last_run").unwrap();
         assert!(lr_fresh.ok, "fresh success should pass: {}", lr_fresh.detail);
         assert!(lr_fresh.detail.contains("abcd1234"));
+
+        // 1b. Fresh partial_success -> ok = true with explicit WARNING detail
+        let partial_ts = (Utc::now() - Duration::hours(2)).to_rfc3339();
+        fs::write(
+            &lr_file,
+            serde_json::to_string(&make_report(
+                "partial_success",
+                partial_ts,
+                None,
+                vec!["skipped /var/run/sock".to_string()],
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let checks_partial = run_once();
+        let lr_partial = checks_partial.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(lr_partial.ok, "fresh partial_success should report warning without failing");
+        assert!(lr_partial.detail.contains("WARNING"));
+        assert!(lr_partial.detail.contains("partial_success"));
+        assert!(lr_partial.detail.contains("skipped /var/run/sock"));
 
         // 2. Failed last run -> ok = false
         let fail_ts = (Utc::now() - Duration::minutes(10)).to_rfc3339();
@@ -822,6 +930,7 @@ enabled = false
                 "failure",
                 fail_ts,
                 Some("cloud mount offline".to_string()),
+                vec![],
             ))
             .unwrap(),
         )
@@ -831,16 +940,20 @@ enabled = false
         assert!(!lr_fail.ok, "failed last run must fail doctor check");
         assert!(lr_fail.detail.contains("cloud mount offline"));
 
-        // 3. Stale successful backup (10 days ago > 8 days) -> ok = false
-        let stale_ts = (Utc::now() - Duration::days(10)).to_rfc3339();
+        // 3. Stale successful backup (5 days ago > configured max_backup_age_days=3) -> ok = false
+        let stale_ts = (Utc::now() - Duration::days(5)).to_rfc3339();
         fs::write(
             &lr_file,
-            serde_json::to_string(&make_report("success", stale_ts, None)).unwrap(),
+            serde_json::to_string(&make_report("success", stale_ts, None, vec![])).unwrap(),
         )
         .unwrap();
         let checks_stale = run_once();
         let lr_stale = checks_stale.iter().find(|c| c.name == "last_run").unwrap();
-        assert!(!lr_stale.ok, "stale last run (> 8 days) must fail doctor check");
+        assert!(
+            !lr_stale.ok,
+            "stale last run (> max_backup_age_days=3) must fail doctor check"
+        );
         assert!(lr_stale.detail.contains("stale"));
+        assert!(lr_stale.detail.contains("3-day threshold"));
     }
 }

@@ -207,6 +207,195 @@ fn is_local_disk_fstype(fstype: &str) -> bool {
     )
 }
 
+/// Parses Linux `/proc/self/status` content and returns `Some(effective_uid == 0)`
+/// from the `Uid:\t<real>\t<effective>\t<saved>\t<fs>` line (zero `unsafe`, zero `libc`).
+pub fn is_linux_effective_root_from_status(proc_self_status: &str) -> Option<bool> {
+    for line in proc_self_status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let eff = rest.split_whitespace().nth(1)?;
+            let uid = eff.parse::<u32>().ok()?;
+            return Some(uid == 0);
+        }
+    }
+    None
+}
+
+/// Returns `Some(true)` if the current Linux process has effective UID 0, `Some(false)` if
+/// non-root on Linux, or `None` on non-Linux platforms (or if `/proc/self/status` is unreadable).
+pub fn is_current_user_root() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/self/status").ok()?;
+        is_linux_effective_root_from_status(&content)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    /// `**/` — matches zero or more path segments (empty or any chars ending in `/`).
+    DoubleStarSlash,
+    /// `**` — matches zero or more characters including `/`.
+    DoubleStar,
+    /// `*` — matches zero or more non-`/` characters.
+    Star,
+    /// `?` — matches any single non-`/` character.
+    Question,
+    Literal(char),
+}
+
+fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                // Collapse consecutive `*` (e.g. `***` -> `**`)
+                while i + 1 < chars.len() && chars[i + 1] == '*' {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i + 1] == '/' {
+                    tokens.push(GlobToken::DoubleStarSlash);
+                    i += 2;
+                } else {
+                    tokens.push(GlobToken::DoubleStar);
+                    i += 1;
+                }
+            } else {
+                tokens.push(GlobToken::Star);
+                i += 1;
+            }
+        } else if chars[i] == '?' {
+            tokens.push(GlobToken::Question);
+            i += 1;
+        } else {
+            tokens.push(GlobToken::Literal(chars[i]));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// Lightweight glob matcher supporting `*` (single segment), `?` (single non-`/` char),
+/// and `**` / `**/` (multi-segment prefix/middle/suffix) in polynomial time.
+pub fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let tokens = tokenize_glob(pattern);
+    let text_chars: Vec<char> = text.chars().collect();
+    let m = tokens.len();
+    let n = text_chars.len();
+
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+
+    for i in 0..m {
+        if matches!(
+            tokens[i],
+            GlobToken::DoubleStarSlash | GlobToken::DoubleStar | GlobToken::Star
+        ) && dp[i][0]
+        {
+            dp[i + 1][0] = true;
+        }
+    }
+
+    for (i, &tok) in tokens.iter().enumerate() {
+        match tok {
+            GlobToken::DoubleStarSlash => {
+                // Can match empty string (0 segments), or consume characters up through a `/`.
+                let mut active = false;
+                for (j, &tc) in text_chars.iter().enumerate() {
+                    if dp[i][j] {
+                        dp[i + 1][j] = true;
+                        active = true;
+                    }
+                    if active && tc == '/' {
+                        dp[i + 1][j + 1] = true;
+                    }
+                }
+                if dp[i][n] {
+                    dp[i + 1][n] = true;
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[i][j] {
+                        seen = true;
+                    }
+                    if seen {
+                        dp[i + 1][j] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                let mut active = false;
+                for (j, &tc) in text_chars.iter().enumerate() {
+                    if dp[i][j] {
+                        active = true;
+                    }
+                    if active {
+                        dp[i + 1][j] = true;
+                    }
+                    if tc == '/' {
+                        active = false;
+                    }
+                }
+                if dp[i][n] || active {
+                    dp[i + 1][n] = true;
+                }
+            }
+            GlobToken::Question => {
+                for (j, &tc) in text_chars.iter().enumerate() {
+                    if dp[i][j] && tc != '/' {
+                        dp[i + 1][j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Literal(ch) => {
+                for (j, &tc) in text_chars.iter().enumerate() {
+                    if dp[i][j] && tc == ch {
+                        dp[i + 1][j + 1] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    dp[m][n]
+}
+
+fn mount_matches_glob(mp: &str, glob_pattern: &str) -> bool {
+    if simple_glob_match(glob_pattern, mp) {
+        return true;
+    }
+    // Also check parent prefixes so excluding `/usb/*` excludes nested mounts like `/usb/disk1/sub`.
+    let mut cur = mp;
+    while let Some(idx) = cur.rfind('/') {
+        if idx == 0 {
+            break;
+        }
+        cur = &cur[..idx];
+        if simple_glob_match(glob_pattern, cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mount_is_excluded(mp: &str, excludes: &[String]) -> bool {
+    excludes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|ex| {
+            path_is_same_or_under(mp, ex)
+                || ((ex.contains('*') || ex.contains('?')) && mount_matches_glob(mp, ex))
+        })
+}
+
 /// Parses Linux `/proc/mounts` content and returns sorted, deduplicated non-root
 /// local disk mountpoints (e.g. `/boot`, `/boot/efi`, `/var`, `/home`, `/srv`)
 /// that are not excluded by any entry in `excludes`.
@@ -241,12 +430,69 @@ pub fn discover_local_linux_mounts(proc_mounts_content: &str, excludes: &[String
             continue;
         }
 
-        let is_excluded = excludes
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .any(|ex| path_is_same_or_under(&mp, ex));
-        if is_excluded {
+        if mount_is_excluded(&mp, excludes) {
+            continue;
+        }
+
+        mounts.insert(mp);
+    }
+
+    mounts.into_iter().collect()
+}
+
+/// Parses Linux `/proc/self/mountinfo` content and returns sorted, deduplicated non-root
+/// local disk mountpoints while filtering out:
+/// - Bind mounts (`root != "/"`), EXCEPT `btrfs` subvolumes (which naturally mount with `root = "/@home"` etc.)
+/// - Internal `/var/lib/docker/*` mounts (while still allowing `/var/lib/docker` itself if dedicated)
+/// - Non-local / network / FUSE / pseudo filesystems
+/// - `"/"` and any mountpoint matched by `excludes` (exact/prefix or glob via `simple_glob_match`).
+pub fn discover_local_linux_mounts_from_mountinfo(
+    mountinfo_content: &str,
+    excludes: &[String],
+) -> Vec<String> {
+    let mut mounts = BTreeSet::new();
+
+    for line in mountinfo_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        // Format: id parent major:minor root mountpoint opts [optional...] - fstype source super_opts
+        let Some(sep_idx) = tokens.iter().position(|&t| t == "-") else {
+            continue;
+        };
+        if sep_idx < 6 || sep_idx + 1 >= tokens.len() {
+            continue;
+        }
+
+        let raw_root = tokens[3];
+        let raw_mp = tokens[4];
+        let fstype = tokens[sep_idx + 1];
+
+        if !is_local_disk_fstype(fstype) {
+            continue;
+        }
+
+        let root = unescape_proc_mount_field(raw_root);
+        let is_btrfs = fstype.eq_ignore_ascii_case("btrfs");
+        if root != "/" && !is_btrfs {
+            // Skip non-btrfs bind mounts (sub-tree mounts from an existing filesystem).
+            continue;
+        }
+
+        let mp = normalize_posix_path(&unescape_proc_mount_field(raw_mp));
+        if mp.is_empty() || mp == "/" || !mp.starts_with('/') {
+            continue;
+        }
+
+        // Skip internal Docker runtime mounts under `/var/lib/docker/...` while keeping
+        // `/var/lib/docker` itself if it is a dedicated partition.
+        if mp.starts_with("/var/lib/docker/") {
+            continue;
+        }
+
+        if mount_is_excluded(&mp, excludes) {
             continue;
         }
 
@@ -403,5 +649,73 @@ cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
         assert!(TargetOs::Linux.is_linux());
         assert!(!TargetOs::MacOs.is_linux());
         assert!(!TargetOs::Other.is_linux());
+    }
+
+    #[test]
+    fn test_is_linux_effective_root_from_status() {
+        let root_status = "Name:\talpine-vault\nState:\tR (running)\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+        assert_eq!(is_linux_effective_root_from_status(root_status), Some(true));
+
+        let setuid_root = "Name:\talpine-vault\nUid:\t1000\t0\t0\t0\n";
+        assert_eq!(is_linux_effective_root_from_status(setuid_root), Some(true));
+
+        let non_root = "Name:\talpine-vault\nUid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(is_linux_effective_root_from_status(non_root), Some(false));
+
+        let missing = "Name:\talpine-vault\nPid:\t1234\n";
+        assert_eq!(is_linux_effective_root_from_status(missing), None);
+
+        let malformed = "Uid:\t1000\tnotanumber\t0\t0\n";
+        assert_eq!(is_linux_effective_root_from_status(malformed), None);
+    }
+
+    #[test]
+    fn test_simple_glob_match() {
+        assert!(simple_glob_match("/usb/*", "/usb/disk1"));
+        assert!(!simple_glob_match("/usb/*", "/usb/disk1/sub"));
+        assert!(simple_glob_match("/usb/**", "/usb/disk1"));
+        assert!(simple_glob_match("/usb/**", "/usb/disk1/sub"));
+        assert!(!simple_glob_match("/usb/**", "/usb2/disk1"));
+        assert!(simple_glob_match("**/.cache/restic", "/root/.cache/restic"));
+        assert!(simple_glob_match("**/.cache/restic", ".cache/restic"));
+        assert!(simple_glob_match("/data/vol?", "/data/vol1"));
+        assert!(!simple_glob_match("/data/vol?", "/data/vol12"));
+        assert!(!simple_glob_match("/data/vol?", "/data/vol/"));
+        assert!(simple_glob_match("a/**/b", "a/b"));
+        assert!(simple_glob_match("a/**/b", "a/x/y/b"));
+        assert!(!simple_glob_match("a/**/b", "a/xb"));
+    }
+
+    #[test]
+    fn test_discover_local_linux_mounts_from_mountinfo_filters_binds_docker_and_globs() {
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+23 22 8:1 / /boot rw,relatime shared:2 - ext4 /dev/sda1 rw
+24 23 8:3 / /boot/efi rw,relatime shared:3 - vfat /dev/sda3 rw
+25 22 0:30 /@home /home rw,relatime shared:4 - btrfs /dev/sdb1 rw,subvol=/@home
+26 22 0:30 /@var /var rw,relatime shared:5 - btrfs /dev/sdb1 rw,subvol=/@var
+27 22 8:2 /srv/data /opt/bind_mirror rw,relatime shared:1 - ext4 /dev/sda2 rw
+28 22 8:16 / /var/lib/docker rw,relatime shared:6 - ext4 /dev/sdc1 rw
+29 28 8:16 /containers/abc/mounts /var/lib/docker/containers/abc/mounts rw,relatime - ext4 /dev/sdc1 rw
+30 28 8:16 / /var/lib/docker/plugins/xyz/rootfs rw,relatime - ext4 /dev/sdc1 rw
+31 22 8:32 / /usb/drive1 rw,relatime shared:7 - ext4 /dev/sdd1 rw
+32 31 8:33 / /usb/drive1/sub rw,relatime shared:8 - xfs /dev/sdd2 rw
+33 22 8:48 / /data/keep rw,relatime shared:9 - xfs /dev/sde1 rw
+34 22 0:40 / /mnt/clouddrive rw,nosuid - fuse.clouddrive clouddrive rw
+35 22 0:41 / /srv/nfs rw - nfs4 nas:/export rw
+";
+        let excludes = vec!["/usb/*".to_string(), "/mnt/**".to_string()];
+        let discovered = discover_local_linux_mounts_from_mountinfo(mountinfo, &excludes);
+        assert_eq!(
+            discovered,
+            vec![
+                "/boot".to_string(),
+                "/boot/efi".to_string(),
+                "/data/keep".to_string(),
+                "/home".to_string(),
+                "/var".to_string(),
+                "/var/lib/docker".to_string(),
+            ]
+        );
     }
 }

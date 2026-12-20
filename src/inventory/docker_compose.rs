@@ -463,6 +463,11 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
     })
 }
 
+/// Returns true if `name` matches Docker's auto-generated 64-hex-character anonymous volume ID.
+pub fn is_anonymous_docker_volume(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn validate_docker_volume_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("Docker volume name must not be empty");
@@ -510,6 +515,7 @@ pub fn export_named_volumes(
     exclude: &[String],
     out_dir: &Path,
     helper_image: &str,
+    timeout_secs: Option<u64>,
 ) -> Result<Vec<PathBuf>> {
     let image = {
         let trimmed = helper_image.trim();
@@ -553,7 +559,7 @@ pub fn export_named_volumes(
             );
         }
 
-        let spec = CommandSpec::new("docker").args([
+        let mut spec = CommandSpec::new("docker").args([
             "run",
             "--rm",
             "-v",
@@ -568,6 +574,9 @@ pub fn export_named_volumes(
             "/src",
             ".",
         ]);
+        if let Some(secs) = timeout_secs.filter(|&s| s > 0) {
+            spec = spec.timeout_secs(secs);
+        }
 
         let out = runner
             .run(&spec)
@@ -938,6 +947,7 @@ mod tests {
             &exclude,
             &out_dir,
             "registry.local/alpine:3.20",
+            Some(300),
         )
         .expect("export volumes");
 
@@ -953,6 +963,7 @@ mod tests {
         let calls = mock.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].program, "docker");
+        assert_eq!(calls[0].timeout_secs, Some(300));
         assert!(calls[0].args.contains(&"pg_data:/src:ro".to_string()));
         assert!(calls[0].args.contains(&expected_dst_mount));
         assert!(calls[0]
@@ -964,11 +975,19 @@ mod tests {
 
         // Blank helper image falls back to "alpine:latest"
         let fallback_mock = MockRunner::new();
-        export_named_volumes(&fallback_mock, &["pg_data".to_string()], &[], &out_dir, "   ")
-            .expect("blank helper image should fall back to alpine:latest");
+        export_named_volumes(
+            &fallback_mock,
+            &["pg_data".to_string()],
+            &[],
+            &out_dir,
+            "   ",
+            None,
+        )
+        .expect("blank helper image should fall back to alpine:latest");
         assert!(fallback_mock.calls()[0]
             .args
             .contains(&"alpine:latest".to_string()));
+        assert_eq!(fallback_mock.calls()[0].timeout_secs, None);
 
         // Non-zero exit from docker returns error.
         let failing = MockRunner::new();
@@ -979,6 +998,7 @@ mod tests {
             &[],
             &out_dir,
             "alpine:latest",
+            None,
         )
         .expect_err("non-zero docker exit should fail");
         assert!(err.to_string().contains("bad_vol"));
@@ -1007,6 +1027,7 @@ mod tests {
                 &[],
                 &out_dir,
                 "alpine:latest",
+                None,
             )
             .expect_err(&format!("expected invalid volume name '{invalid}' to fail"));
             assert!(
@@ -1022,6 +1043,7 @@ mod tests {
             &[],
             &out_dir,
             "alpine:latest",
+            None,
         )
         .expect_err("duplicate archive filename should fail");
         assert!(dup_err.to_string().contains("duplicate"));
@@ -1029,5 +1051,16 @@ mod tests {
         // Sanitize leading dots helper
         assert_eq!(sanitize_archive_stem(".hidden"), "_hidden");
         assert_eq!(sanitize_archive_stem("..double"), "__double");
+
+        // Anonymous 64-hex volume detection
+        let anon = "a".repeat(64);
+        assert!(is_anonymous_docker_volume(&anon));
+        assert!(is_anonymous_docker_volume(
+            "0123456789abcdef0123456789abcdef0123456789ABCDEF0123456789abcdef"
+        ));
+        assert!(!is_anonymous_docker_volume(&"a".repeat(63)));
+        assert!(!is_anonymous_docker_volume(&"a".repeat(65)));
+        assert!(!is_anonymous_docker_volume("pg_data"));
+        assert!(!is_anonymous_docker_volume(&format!("g{}", "a".repeat(63))));
     }
 }

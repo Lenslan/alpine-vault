@@ -68,6 +68,7 @@ impl<'a> ServiceGuard<'a> {
         };
 
         // 1. Docker containers
+        let docker_stop_timeout = cfg.docker_stop_timeout_secs.to_string();
         for container in dedup_preserving_order(&cfg.stop_docker_containers) {
             let inspect = CommandSpec::new("docker")
                 .args(["inspect", "-f", "{{.State.Running}}", &container])
@@ -84,7 +85,7 @@ impl<'a> ServiceGuard<'a> {
             }
             if inspect_out.stdout.trim() == "true" {
                 let stop = CommandSpec::new("docker")
-                    .args(["stop", &container])
+                    .args(["stop", "-t", &docker_stop_timeout, &container])
                     .timeout_secs(timeout);
                 let stop_out = runner.run(&stop).with_context(|| {
                     format!("failed to execute docker stop for container '{container}'")
@@ -124,8 +125,22 @@ impl<'a> ServiceGuard<'a> {
                         );
                     }
                     guard.stopped_openrc.push(svc);
+                } else {
+                    let stderr_lower = status_out.stderr.to_lowercase();
+                    let init_dir = Path::new("/etc/init.d");
+                    let missing_init_script = init_dir.is_dir() && !init_dir.join(&svc).exists();
+                    let is_missing = status_out.status_code == 1
+                        || stderr_lower.contains("does not exist")
+                        || (status_out.status_code != 3 && missing_init_script);
+                    if is_missing {
+                        bail!(
+                            "configured OpenRC service '{svc}' in quiesce.stop_openrc_services does not exist or status check failed (exit {}): {}",
+                            status_out.status_code,
+                            status_out.stderr.trim()
+                        );
+                    }
+                    // OpenRC exit code 3 indicates the service exists and is stopped; skip cleanly.
                 }
-                // Non-zero rc-service status means service is not started; skip without error.
             }
         }
 
@@ -151,22 +166,32 @@ impl<'a> ServiceGuard<'a> {
 
                 let statuses = parse_brew_services_list(&list_out.stdout);
                 for svc in brew_services {
-                    if statuses.get(&svc).map(String::as_str) == Some("started") {
-                        let stop = CommandSpec::new("brew")
-                            .args(["services", "stop", &svc])
-                            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                            .timeout_secs(timeout);
-                        let stop_out = runner.run(&stop).with_context(|| {
-                            format!("failed to execute `brew services stop {svc}`")
-                        })?;
-                        if !stop_out.success() {
+                    match statuses.get(&svc).map(String::as_str) {
+                        Some("started") => {
+                            let stop = CommandSpec::new("brew")
+                                .args(["services", "stop", &svc])
+                                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                                .timeout_secs(timeout);
+                            let stop_out = runner.run(&stop).with_context(|| {
+                                format!("failed to execute `brew services stop {svc}`")
+                            })?;
+                            if !stop_out.success() {
+                                bail!(
+                                    "brew services stop '{svc}' failed (exit {}): {}",
+                                    stop_out.status_code,
+                                    stop_out.stderr.trim()
+                                );
+                            }
+                            guard.stopped_brew.push(svc);
+                        }
+                        Some(_) => {
+                            // Service exists in `brew services list` but is not started (e.g. "none"/"stopped").
+                        }
+                        None => {
                             bail!(
-                                "brew services stop '{svc}' failed (exit {}): {}",
-                                stop_out.status_code,
-                                stop_out.stderr.trim()
+                                "configured Homebrew service '{svc}' in quiesce.stop_brew_services was not found in `brew services list` output (check service name spelling)"
                             );
                         }
-                        guard.stopped_brew.push(svc);
                     }
                 }
             }
@@ -339,6 +364,28 @@ pub fn run_db_dumps(
             );
         }
 
+        let dump_len = match std::fs::metadata(&tmp_target) {
+            Ok(meta) => meta.len(),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_target);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect temporary db dump output for '{}' at '{}'",
+                        dump.name,
+                        tmp_target.display()
+                    )
+                });
+            }
+        };
+        if dump_len == 0 {
+            let _ = std::fs::remove_file(&tmp_target);
+            bail!(
+                "db_dump '{}' produced an empty (0-byte) output file '{}'",
+                dump.name,
+                filename
+            );
+        }
+
         if let Err(err) = std::fs::rename(&tmp_target, &target) {
             let _ = std::fs::remove_file(&tmp_target);
             return Err(err).with_context(|| {
@@ -439,10 +486,10 @@ mod tests {
             calls,
             vec![
                 "docker inspect -f {{.State.Running}} redis",
-                "docker stop redis",
+                "docker stop -t 60 redis",
                 "docker inspect -f {{.State.Running}} stopped_app",
                 "docker inspect -f {{.State.Running}} postgres",
-                "docker stop postgres",
+                "docker stop -t 60 postgres",
                 "rc-service nginx status",
                 "rc-service nginx stop",
                 "rc-service cron status",
@@ -500,7 +547,7 @@ mod tests {
             calls,
             vec![
                 "docker inspect -f {{.State.Running}} redis",
-                "docker stop redis",
+                "docker stop -t 60 redis",
                 "docker inspect -f {{.State.Running}} missing_container",
                 // Automatic rollback via Drop restarts redis and never inspects postgres
                 "docker start redis",
@@ -543,9 +590,9 @@ mod tests {
             calls,
             vec![
                 "docker inspect -f {{.State.Running}} app1",
-                "docker stop app1",
+                "docker stop -t 60 app1",
                 "docker inspect -f {{.State.Running}} app2",
-                "docker stop app2",
+                "docker stop -t 60 app2",
                 "rc-service nginx status",
                 "rc-service nginx stop",
                 "rc-service mariadb status",
@@ -619,7 +666,7 @@ mod tests {
             calls,
             vec![
                 "docker inspect -f {{.State.Running}} web",
-                "docker stop web",
+                "docker stop -t 60 web",
                 "brew services list",
                 "brew services stop postgresql@16",
                 "brew services stop nginx",
@@ -785,9 +832,94 @@ mod tests {
             format_calls(&inner.calls()),
             vec![
                 "docker inspect -f {{.State.Running}} db",
-                "docker stop db",
+                "docker stop -t 60 db",
                 "docker start db",
             ]
         );
+    }
+
+    #[test]
+    fn test_service_guard_errors_on_missing_openrc_and_missing_brew_services_and_rolls_back() {
+        // 1. Missing OpenRC service (exit 1 / "does not exist") bails and rolls back previously stopped service
+        let mock_alpine = MockRunner::new();
+        mock_alpine.push_response("rc-service nginx status", CommandOutput::ok(" * status: started\n"));
+        mock_alpine.push_response(
+            "rc-service typo_db status",
+            CommandOutput::err(1, " * service 'typo_db' does not exist\n"),
+        );
+        let alpine_cfg = QuiesceConfig {
+            stop_openrc_services: vec!["nginx".into(), "typo_db".into()],
+            ..Default::default()
+        };
+        let err = ServiceGuard::quiesce(&mock_alpine, &alpine_cfg, TargetOs::Alpine)
+            .err()
+            .expect("missing OpenRC service must fail")
+            .to_string();
+        assert!(err.contains("typo_db"), "error should name typo_db: {err}");
+        assert!(err.contains("stop_openrc_services"));
+        assert_eq!(
+            format_calls(&mock_alpine.calls()),
+            vec![
+                "rc-service nginx status",
+                "rc-service nginx stop",
+                "rc-service typo_db status",
+                "rc-service nginx start",
+            ]
+        );
+
+        // 2. Missing Brew service (absent from `brew services list`) bails and rolls back previously stopped brew service
+        let mock_mac = MockRunner::new();
+        mock_mac.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n",
+            ),
+        );
+        let mac_cfg = QuiesceConfig {
+            stop_brew_services: vec!["postgresql@16".into(), "typo-redis".into()],
+            ..Default::default()
+        };
+        let mac_err = ServiceGuard::quiesce(&mock_mac, &mac_cfg, TargetOs::MacOs)
+            .err()
+            .expect("missing brew service must fail")
+            .to_string();
+        assert!(
+            mac_err.contains("typo-redis"),
+            "error should name missing brew service: {mac_err}"
+        );
+        assert!(mac_err.contains("stop_brew_services"));
+        assert_eq!(
+            format_calls(&mock_mac.calls()),
+            vec![
+                "brew services list",
+                "brew services stop postgresql@16",
+                "brew services start postgresql@16",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_run_db_dumps_rejects_zero_byte_output() {
+        let mock = MockRunner::new();
+        mock.push_response("sh -c empty_dump", CommandOutput::ok(""));
+
+        let dumps = vec![DbDumpConfig {
+            name: "empty-pg".into(),
+            command: "empty_dump".into(),
+            output_filename: "empty.sql".into(),
+            when: DumpTiming::BeforeStop,
+        }];
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("db_dumps");
+        let err = run_db_dumps(&mock, &dumps, DumpTiming::BeforeStop, &out_dir, 60)
+            .expect_err("0-byte db dump must be rejected")
+            .to_string();
+        assert!(err.contains("empty-pg"), "unexpected error: {err}");
+        assert!(err.contains("0-byte"), "unexpected error: {err}");
+        assert!(err.contains("empty.sql"), "unexpected error: {err}");
+        assert!(!out_dir.join("empty.sql").exists());
+        assert!(!out_dir.join(".empty.sql.tmp").exists());
     }
 }

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{BackupMode, Config};
-use crate::inventory::docker_compose::generate_compose_from_inspect;
+use crate::inventory::docker_compose::{generate_compose_from_inspect, is_anonymous_docker_volume};
 use crate::platform::TargetOs;
 use crate::runner::{CommandRunner, CommandSpec};
 
@@ -477,6 +477,16 @@ pub fn collect_inventory(
                 if let Some(name) = entry.get("Name").and_then(Value::as_str) {
                     let trimmed = name.trim();
                     if !trimmed.is_empty() {
+                        if !cfg.backup.include_anonymous_docker_volumes
+                            && is_anonymous_docker_volume(trimmed)
+                            && !named_volumes_set.contains(trimmed)
+                        {
+                            tracing::debug!(
+                                volume = trimmed,
+                                "skipping unmounted anonymous 64-hex Docker volume"
+                            );
+                            continue;
+                        }
                         named_volumes_set.insert(trimmed.to_string());
                     }
                 }
@@ -915,5 +925,42 @@ enabled = false
         let fallback_crons = collect_linux_crontabs_from(&mock_fallback, &empty_dir);
         assert_eq!(fallback_crons, vec!["0 4 * * * /usr/bin/fallback"]);
         assert_eq!(mock_fallback.calls().len(), 1);
+    }
+
+    #[test]
+    fn test_collect_inventory_skips_unmounted_anonymous_docker_volumes_by_default() {
+        let anon_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let vol_json = format!(
+            "{{\"Driver\":\"local\",\"Name\":\"pg_data\"}}\n{{\"Driver\":\"local\",\"Name\":\"{anon_id}\"}}\n"
+        );
+
+        let make_mock = || {
+            let mock = MockRunner::new();
+            mock.push_response("hostname", CommandOutput::ok("node1\n"));
+            mock.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+            mock.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+            mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+            mock.push_response("docker ps -aq", CommandOutput::ok(""));
+            mock.push_response(
+                "docker volume ls --format {{json .}}",
+                CommandOutput::ok(vol_json.clone()),
+            );
+            mock.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+            mock
+        };
+
+        // Default (include_anonymous_docker_volumes = false) skips the 64-hex anonymous volume
+        let dir1 = tempdir().unwrap();
+        let cfg_default = sample_alpine_config();
+        assert!(!cfg_default.backup.include_anonymous_docker_volumes);
+        let m1 = collect_inventory(&make_mock(), &cfg_default, TargetOs::Alpine, &dir1.path().join("meta")).unwrap();
+        assert_eq!(m1.named_volumes, vec!["pg_data".to_string()]);
+
+        // Opt-in (include_anonymous_docker_volumes = true) includes the 64-hex anonymous volume
+        let dir2 = tempdir().unwrap();
+        let mut cfg_inc = sample_alpine_config();
+        cfg_inc.backup.include_anonymous_docker_volumes = true;
+        let m2 = collect_inventory(&make_mock(), &cfg_inc, TargetOs::Alpine, &dir2.path().join("meta")).unwrap();
+        assert_eq!(m2.named_volumes, vec![anon_id.to_string(), "pg_data".to_string()]);
     }
 }

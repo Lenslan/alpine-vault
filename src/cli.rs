@@ -1291,6 +1291,8 @@ mod tests {
             storage_mode: StorageMode::LocalMirror,
             status: "success".into(),
             snapshot_id: Some("abc12345".into()),
+            cloud_sync_status: Some("success".into()),
+            synced_at: Some("2026-12-20T03:05:00Z".into()),
             uploaded_files: 3,
             uploaded_bytes: 2048,
             deleted_files: 1,

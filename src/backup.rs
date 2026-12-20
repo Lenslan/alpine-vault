@@ -15,9 +15,12 @@ use crate::cloud_sync::{
     verify_cloud_mount_health, verify_remote_mirror, DataSample, SyncStats, VerifyDiff,
 };
 use crate::config::{validate_config, BackupMode, Config, DumpTiming, StorageMode};
-use crate::inventory::{collect_inventory, export_named_volumes, SystemInfo};
+use crate::inventory::{collect_inventory, export_named_volumes};
 use crate::lock::{available_space_gib, FileLock, ShutdownFlag};
-use crate::platform::{discover_local_linux_mounts, normalize_posix_path, TargetOs};
+use crate::platform::{
+    discover_local_linux_mounts, discover_local_linux_mounts_from_mountinfo, is_current_user_root,
+    normalize_posix_path, path_is_same_or_under, TargetOs,
+};
 use crate::quiesce::{run_db_dumps, ServiceGuard};
 use crate::repo::{BackupRequest, ResticRepo, SnapshotInfo};
 use crate::runner::{CommandRunner, CommandSpec};
@@ -30,6 +33,10 @@ pub struct LastRunReport {
     pub storage_mode: StorageMode,
     pub status: String,
     pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub cloud_sync_status: Option<String>,
+    #[serde(default)]
+    pub synced_at: Option<String>,
     pub uploaded_files: usize,
     pub uploaded_bytes: u64,
     pub deleted_files: usize,
@@ -60,6 +67,10 @@ fn optional_cache_dir(cfg: &Config) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn optional_restic_timeout(cfg: &Config) -> Option<u64> {
+    (cfg.repository.restic_timeout_secs > 0).then_some(cfg.repository.restic_timeout_secs)
+}
+
 fn active_restic_repo<'a>(runner: &'a dyn CommandRunner, cfg: &Config) -> ResticRepo<'a> {
     ResticRepo::new(
         runner,
@@ -67,6 +78,36 @@ fn active_restic_repo<'a>(runner: &'a dyn CommandRunner, cfg: &Config) -> Restic
         &cfg.repository.password_file,
         optional_cache_dir(cfg),
     )
+    .with_timeout_secs(optional_restic_timeout(cfg))
+}
+
+/// Resolves a stable Restic `--host` identifier used consistently across `backup` and
+/// `forget --prune` (preventing macOS DHCP hostname drift from splitting snapshot groups).
+pub(crate) fn resolve_host_id(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+) -> Option<String> {
+    let configured = cfg.repository.host_id.trim();
+    if !configured.is_empty() {
+        return Some(configured.to_string());
+    }
+    if os == TargetOs::MacOs {
+        if let Ok(out) = runner.run(&CommandSpec::new("scutil").args(["--get", "LocalHostName"])) {
+            if out.success() {
+                let name = out.stdout.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    runner
+        .run(&CommandSpec::new("hostname"))
+        .ok()
+        .filter(|o| o.success())
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|h| !h.is_empty() && h != "unknown")
 }
 
 /// Derives primary and fallback advisory lock file paths strictly on local storage:
@@ -130,8 +171,12 @@ pub(crate) fn build_backup_paths_for_os(
     let mut raw = Vec::new();
     if cfg.backup.mode == BackupMode::FullSystem {
         raw.push("/".to_string());
-        if os.is_linux() {
-            if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+        if os.is_linux() && cfg.backup.auto_discover_mounts {
+            if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+                raw.extend(discover_local_linux_mounts_from_mountinfo(
+                    &mountinfo, excludes,
+                ));
+            } else if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
                 raw.extend(discover_local_linux_mounts(&proc_mounts, excludes));
             }
         }
@@ -198,10 +243,99 @@ impl Drop for VolumeArchiveCleanup<'_> {
     }
 }
 
+/// RAII guard that removes plaintext database dumps and `containers-inspect.json`
+/// (which may contain container environment secrets) immediately after Restic finishes
+/// snapshotting `meta_dir` (or if an error occurs mid-run).
+struct SensitiveMetaCleanup<'a> {
+    meta_dir: &'a Path,
+    enabled: bool,
+}
+
+impl<'a> SensitiveMetaCleanup<'a> {
+    fn new(meta_dir: &'a Path, enabled: bool) -> Self {
+        Self { meta_dir, enabled }
+    }
+}
+
+impl Drop for SensitiveMetaCleanup<'_> {
+    fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let db_dumps_dir = self.meta_dir.join("db_dumps");
+        if db_dumps_dir.exists() {
+            if let Err(err) = fs::remove_dir_all(&db_dumps_dir) {
+                warn!(
+                    path = %db_dumps_dir.display(),
+                    error = %err,
+                    "failed to remove sensitive db_dumps directory after backup"
+                );
+            }
+        }
+        let inspect_path = self
+            .meta_dir
+            .join("docker")
+            .join("containers-inspect.json");
+        if inspect_path.exists() {
+            if let Err(err) = fs::remove_file(&inspect_path) {
+                warn!(
+                    path = %inspect_path.display(),
+                    error = %err,
+                    "failed to remove sensitive containers-inspect.json after backup"
+                );
+            }
+        }
+    }
+}
+
+/// Tightens Unix permissions on `meta_dir` (`0700`) and sensitive artifacts (`0600`)
+/// so plaintext DB dumps and container environment secrets are never world-readable.
+#[cfg(unix)]
+fn tighten_meta_permissions(meta_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let set_mode = |path: &Path, mode: u32| {
+        if path.exists() {
+            if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+                warn!(
+                    path = %path.display(),
+                    mode = format_args!("{mode:04o}"),
+                    error = %err,
+                    "failed to tighten permissions on metadata path"
+                );
+            }
+        }
+    };
+
+    set_mode(meta_dir, 0o700);
+    let db_dumps_dir = meta_dir.join("db_dumps");
+    set_mode(&db_dumps_dir, 0o700);
+    let docker_dir = meta_dir.join("docker");
+    set_mode(&docker_dir, 0o700);
+
+    set_mode(&docker_dir.join("containers-inspect.json"), 0o600);
+    set_mode(&docker_dir.join("docker-compose.generated.yml"), 0o600);
+
+    if let Ok(entries) = fs::read_dir(&db_dumps_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                set_mode(&p, 0o600);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_meta_permissions(_meta_dir: &Path) {}
+
 #[derive(Default)]
 struct BackupProgress {
     lock_acquired: bool,
     snapshot_id: Option<String>,
+    partial_backup: bool,
+    cloud_sync_status: Option<String>,
+    synced_at: Option<String>,
     uploaded_files: usize,
     uploaded_bytes: u64,
     deleted_files: usize,
@@ -283,7 +417,8 @@ fn run_hook(
         .env(
             "ALPINE_VAULT_ERROR",
             report.error.as_deref().unwrap_or(""),
-        );
+        )
+        .env("ALPINE_VAULT_WARNINGS", report.warnings.join("\n"));
 
     match runner.run(&spec) {
         Ok(out) if out.success() => {
@@ -422,6 +557,37 @@ fn execute_backup_stages(
         bail!("restic binary not found in PATH");
     }
 
+    // P1-1: Privilege & macOS TCC pre-flight checks
+    if os.is_linux()
+        && cfg.backup.mode == BackupMode::FullSystem
+        && is_current_user_root() == Some(false)
+    {
+        bail!(
+            "backup.mode = 'full-system' on Linux requires root privileges (effective UID 0); \
+             run with 'sudo' or from root's crontab"
+        );
+    }
+    if os == TargetOs::MacOs {
+        for inc in &cfg.backup.include_paths {
+            let trimmed = inc.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if p.is_dir() {
+                if let Err(err) = fs::read_dir(p) {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        bail!(
+                            "permission denied reading configured backup.include_paths entry '{}': \
+                             grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access",
+                            trimmed
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let _file_lock = if dry_run {
         None
     } else {
@@ -505,6 +671,11 @@ fn execute_backup_stages(
     let meta_dir = Path::new(&cfg.repository.meta_dir);
     let mut manifest = collect_inventory(runner, cfg, os, meta_dir)
         .context("stage 2 (inventory collection) failed")?;
+    tighten_meta_permissions(meta_dir);
+    // Declared BEFORE `archive_cleanup` and `service_guard` so on any early error LIFO drop order
+    // restarts services first, then removes volume archives, then cleans up sensitive metadata.
+    let sensitive_cleanup =
+        SensitiveMetaCleanup::new(meta_dir, cfg.backup.cleanup_sensitive_meta_after_backup);
     progress
         .stages_ms
         .insert("stage2_inventory".to_string(), t2.elapsed().as_millis());
@@ -521,6 +692,52 @@ fn execute_backup_stages(
         cfg.quiesce.command_timeout_secs,
     )
     .context("before_stop db_dumps failed")?;
+    tighten_meta_permissions(meta_dir);
+
+    let need_volume_export = cfg.should_export_docker_volumes(os)
+        && manifest.docker_available
+        && !manifest.named_volumes.is_empty();
+
+    // P1-5: Pre-pull Docker helper image BEFORE stopping any services so network pull latency
+    // never extends service downtime.
+    if need_volume_export {
+        check_shutdown(shutdown, "stage3_docker_helper_prepull")?;
+        let helper_image = {
+            let trimmed = cfg.backup.docker_helper_image.trim();
+            if trimmed.is_empty() {
+                "alpine:latest"
+            } else {
+                trimmed
+            }
+        };
+        let inspect_img = CommandSpec::new("docker")
+            .args(["image", "inspect", helper_image])
+            .timeout_secs(cfg.quiesce.command_timeout_secs);
+        let image_present = runner
+            .run(&inspect_img)
+            .map(|o| o.success())
+            .unwrap_or(false);
+        if !image_present {
+            info!(
+                image = %helper_image,
+                "pre-pulling Docker helper image before service quiesce"
+            );
+            let pull_cmd = CommandSpec::new("docker")
+                .args(["pull", helper_image])
+                .timeout_secs(cfg.quiesce.command_timeout_secs);
+            let pull_out = runner
+                .run(&pull_cmd)
+                .with_context(|| format!("failed to execute `docker pull {helper_image}`"))?;
+            if !pull_out.success() {
+                bail!(
+                    "failed to pre-pull Docker helper image '{}' before quiesce (exit {}): {}",
+                    helper_image,
+                    pull_out.status_code,
+                    pull_out.stderr.trim()
+                );
+            }
+        }
+    }
 
     let volume_archives_dir = meta_dir.join("docker").join("volume_archives");
     // Declared BEFORE `service_guard` so on any early error, LIFO drop order restarts
@@ -540,6 +757,7 @@ fn execute_backup_stages(
     )
     .context("while_stopped db_dumps failed")?;
     dump_files.extend(while_stopped_dumps);
+    tighten_meta_permissions(meta_dir);
 
     manifest.db_dumps = dump_files;
     let manifest_path = meta_dir.join("manifest.json");
@@ -552,10 +770,7 @@ fn execute_backup_stages(
         )
     })?;
 
-    if cfg.should_export_docker_volumes(os)
-        && manifest.docker_available
-        && !manifest.named_volumes.is_empty()
-    {
+    if need_volume_export {
         check_shutdown(shutdown, "stage3_volume_export")?;
         export_named_volumes(
             runner,
@@ -563,6 +778,7 @@ fn execute_backup_stages(
             &cfg.backup.exclude_docker_volumes,
             &volume_archives_dir,
             &cfg.backup.docker_helper_image,
+            Some(cfg.quiesce.command_timeout_secs),
         )
         .context("Docker named volume export failed")?;
     }
@@ -570,15 +786,51 @@ fn execute_backup_stages(
         .stages_ms
         .insert("stage3_quiesce".to_string(), t3.elapsed().as_millis());
 
-    // Stage 4: Restic Snapshot -> Immediate Service Resume -> Temp Archive Cleanup
+    // Stage 4: Restic Snapshot -> Immediate Service Resume -> Temp Archive & Sensitive Meta Cleanup
     check_shutdown(shutdown, "stage4_restic_backup")?;
     let t4 = Instant::now();
     let excludes = build_backup_excludes(cfg, os);
-    let paths = build_backup_paths_for_os(cfg, os, &excludes);
+    let mut paths = build_backup_paths_for_os(cfg, os, &excludes);
+
+    // P1-8: In directories mode, verify Docker bind-mount sources are covered by include_paths.
+    if cfg.backup.mode == BackupMode::Directories && !manifest.bind_mount_sources.is_empty() {
+        let uncovered_binds: Vec<String> = manifest
+            .bind_mount_sources
+            .iter()
+            .filter(|src| {
+                !cfg.backup
+                    .include_paths
+                    .iter()
+                    .any(|inc| path_is_same_or_under(src, inc))
+            })
+            .cloned()
+            .collect();
+        if !uncovered_binds.is_empty() {
+            if cfg.backup.auto_include_docker_binds {
+                info!(
+                    bind_mounts = ?uncovered_binds,
+                    "auto-including uncovered Docker bind-mount sources in backup paths"
+                );
+                paths.extend(uncovered_binds);
+                paths = dedup_non_empty(paths);
+            } else {
+                let warning = format!(
+                    "Docker bind-mount source(s) are not covered by backup.include_paths: {} \
+                     (add them to backup.include_paths or set backup.auto_include_docker_binds = true)",
+                    uncovered_binds.join(", ")
+                );
+                warn!("{warning}");
+                progress.warnings.push(warning);
+            }
+        }
+    }
+
+    let host_id = resolve_host_id(runner, cfg, os);
     let req = BackupRequest {
         paths,
         excludes,
         tags: build_backup_tags(cfg, os),
+        host_id: host_id.clone(),
         one_file_system: cfg.backup.mode == BackupMode::FullSystem,
         compression: cfg.repository.compression,
         pack_size_mib: cfg.repository.pack_size_mib,
@@ -590,10 +842,27 @@ fn execute_backup_stages(
     drop(service_guard);
     // Reclaim disk space from temporary Docker volume tar archives immediately.
     drop(archive_cleanup);
+    // Clean up plaintext DB dumps & container inspect secrets immediately after backup.
+    drop(sensitive_cleanup);
 
     let outcome = backup_res.context("stage 4 (restic backup) failed")?;
     progress.snapshot_id = Some(outcome.snapshot_id);
     if let Some(warning) = outcome.partial_warning {
+        let failed_top_level = outcome.error_paths.iter().find(|ep| {
+            let norm_ep = normalize_posix_path(ep);
+            cfg.backup
+                .include_paths
+                .iter()
+                .any(|inc| normalize_posix_path(inc) == norm_ep)
+        });
+        if let Some(failed_inc) = failed_top_level {
+            bail!(
+                "stage 4 (restic backup) failed to read configured top-level include_paths entry '{}'; \
+                 refusing partial backup even though allow_partial_backup = true ({warning})",
+                failed_inc
+            );
+        }
+        progress.partial_backup = true;
         progress.warnings.push(warning);
     }
     progress
@@ -610,22 +879,10 @@ fn execute_backup_stages(
             "skipping restic forget --prune in Stage 5"
         );
     } else {
-        let hostname = fs::read_to_string(meta_dir.join("system.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SystemInfo>(&raw).ok())
-            .map(|info| info.hostname)
-            .or_else(|| {
-                runner
-                    .run(&CommandSpec::new("hostname"))
-                    .ok()
-                    .filter(|o| o.success())
-                    .map(|o| o.stdout.trim().to_string())
-            })
-            .filter(|h| !h.is_empty() && h != "unknown");
         repo.forget_and_prune(
             &cfg.repository.retention,
             &cfg.repository.prune_max_unused,
-            hostname.as_deref(),
+            host_id.as_deref(),
         )
         .context("stage 5 (restic forget --prune) failed")?;
     }
@@ -643,33 +900,47 @@ fn execute_backup_stages(
         let t6 = Instant::now();
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        let mount_token = verify_cloud_mount_health(
-            runner,
-            os,
-            mount_root,
-            target_repo,
-            true,
-            cfg.cloud.io_timeout_secs,
-        )
-        .context("stage 6 CloudDrive2 mount health check failed")?;
-        let mount_check = || assert_mount_still_alive(&mount_token, os);
-        let sync_stats = execute_sync_with_options(
-            Path::new(&cfg.repository.local_repo),
-            target_repo,
-            &cfg.cloud,
-            false,
-            false,
-            false,
-            Some(&mount_check),
-            std::thread::sleep,
-        )
-        .context("stage 6 CloudDrive2 incremental sync failed")?;
-        progress.uploaded_files = sync_stats.uploaded_files;
-        progress.uploaded_bytes = sync_stats.uploaded_bytes;
-        progress.deleted_files = sync_stats.deleted_files;
-        progress
-            .stages_ms
-            .insert("stage6_cloud_sync".to_string(), t6.elapsed().as_millis());
+        let stage6_res: Result<SyncStats> = (|| {
+            let mount_token = verify_cloud_mount_health(
+                runner,
+                os,
+                mount_root,
+                target_repo,
+                true,
+                cfg.cloud.io_timeout_secs,
+            )
+            .context("stage 6 CloudDrive2 mount health check failed")?;
+            let mount_check = || assert_mount_still_alive(&mount_token, os);
+            execute_sync_with_options(
+                Path::new(&cfg.repository.local_repo),
+                target_repo,
+                &cfg.cloud,
+                false,
+                false,
+                false,
+                Some(&mount_check),
+                std::thread::sleep,
+            )
+            .context("stage 6 CloudDrive2 incremental sync failed")
+        })();
+        match stage6_res {
+            Ok(sync_stats) => {
+                progress.uploaded_files = sync_stats.uploaded_files;
+                progress.uploaded_bytes = sync_stats.uploaded_bytes;
+                progress.deleted_files = sync_stats.deleted_files;
+                progress.cloud_sync_status = Some("success".to_string());
+                progress.synced_at = Some(Utc::now().to_rfc3339());
+                progress
+                    .stages_ms
+                    .insert("stage6_cloud_sync".to_string(), t6.elapsed().as_millis());
+            }
+            Err(err) => {
+                progress.cloud_sync_status = Some("failure".to_string());
+                return Err(err);
+            }
+        }
+    } else {
+        progress.cloud_sync_status = Some("skipped".to_string());
     }
 
     Ok(())
@@ -722,6 +993,8 @@ pub fn run_backup_with_options(
             storage_mode: cfg.repository.storage_mode,
             status: "dry-run".to_string(),
             snapshot_id: None,
+            cloud_sync_status: None,
+            synced_at: None,
             uploaded_files: 0,
             uploaded_bytes: 0,
             deleted_files: 0,
@@ -733,13 +1006,20 @@ pub fn run_backup_with_options(
 
     match res {
         Ok(()) => {
+            let status = if progress.partial_backup {
+                "partial_success".to_string()
+            } else {
+                "success".to_string()
+            };
             let report = LastRunReport {
                 started_at,
                 finished_at,
                 source_os: os,
                 storage_mode: cfg.repository.storage_mode,
-                status: "success".to_string(),
+                status,
                 snapshot_id: progress.snapshot_id,
+                cloud_sync_status: progress.cloud_sync_status,
+                synced_at: progress.synced_at,
                 uploaded_files: progress.uploaded_files,
                 uploaded_bytes: progress.uploaded_bytes,
                 deleted_files: progress.deleted_files,
@@ -765,6 +1045,8 @@ pub fn run_backup_with_options(
                 storage_mode: cfg.repository.storage_mode,
                 status: "failure".to_string(),
                 snapshot_id: progress.snapshot_id,
+                cloud_sync_status: progress.cloud_sync_status,
+                synced_at: progress.synced_at,
                 uploaded_files: progress.uploaded_files,
                 uploaded_bytes: progress.uploaded_bytes,
                 deleted_files: progress.deleted_files,
@@ -851,7 +1133,7 @@ pub fn run_sync(
         cfg.cloud.io_timeout_secs,
     )?;
     let mount_check = || assert_mount_still_alive(&mount_token, os);
-    execute_sync_with_options(
+    let stats = execute_sync_with_options(
         Path::new(&cfg.repository.local_repo),
         target_repo,
         &cfg.cloud,
@@ -860,7 +1142,28 @@ pub fn run_sync(
         prune_remote,
         Some(&mount_check),
         std::thread::sleep,
-    )
+    )?;
+
+    // P2-7: If a prior backup produced a valid local snapshot but failed during Stage 6 cloud sync,
+    // recover `last-run.json` cleanly once manual `sync` succeeds.
+    if !dry_run {
+        let lr_path = last_run_path(cfg);
+        if let Ok(raw) = fs::read_to_string(&lr_path) {
+            if let Ok(mut existing) = serde_json::from_str::<LastRunReport>(&raw) {
+                let needs_recovery = existing.cloud_sync_status.as_deref() == Some("failure")
+                    || (existing.status == "failure" && existing.snapshot_id.is_some());
+                if needs_recovery {
+                    existing.status = "success".to_string();
+                    existing.cloud_sync_status = Some("success".to_string());
+                    existing.synced_at = Some(Utc::now().to_rfc3339());
+                    existing.error = None;
+                    write_last_run_report(cfg, &existing);
+                }
+            }
+        }
+    }
+
+    Ok(stats)
 }
 
 /// Runs `restic check` on the active repository and (in `local-mirror` mode with cloud enabled)
@@ -953,7 +1256,9 @@ pub fn run_list(
             &cfg.cloud.target_repo,
             &cfg.repository.password_file,
             optional_cache_dir(cfg),
-        );
+        )
+        .with_no_cache(true)
+        .with_timeout_secs(optional_restic_timeout(cfg));
         return cloud_repo.snapshots();
     }
 
@@ -1030,6 +1335,11 @@ mod tests {
                 exclude_docker_volumes: vec![],
                 docker_helper_image: "alpine:latest".to_string(),
                 min_free_space_gib: 0,
+                auto_discover_mounts: true,
+                auto_include_docker_binds: false,
+                include_anonymous_docker_volumes: false,
+                cleanup_sensitive_meta_after_backup: true,
+                max_backup_age_days: 8,
             },
             repository: RepositoryConfig {
                 storage_mode: StorageMode::LocalMirror,
@@ -1043,6 +1353,8 @@ mod tests {
                 check_read_subset: "5%".to_string(),
                 allow_partial_backup: true,
                 auto_prune: true,
+                host_id: String::new(),
+                restic_timeout_secs: 0,
                 retention: RetentionConfig::default(),
             },
             cloud: CloudConfig {
@@ -1062,6 +1374,7 @@ mod tests {
                 stop_brew_services: vec![],
                 stop_docker_containers: vec!["app-db".to_string()],
                 command_timeout_secs: 300,
+                docker_stop_timeout_secs: 60,
                 db_dumps: vec![
                     DbDumpConfig {
                         name: "pg-before".to_string(),
@@ -1154,7 +1467,7 @@ mod tests {
             .expect("before_stop db dump call");
         let idx_stop = calls
             .iter()
-            .position(|c| c.program == "docker" && c.args == ["stop", "app-db"])
+            .position(|c| c.program == "docker" && c.args == ["stop", "-t", "60", "app-db"])
             .expect("docker stop call");
         let idx_while_dump = calls
             .iter()
@@ -1189,7 +1502,7 @@ mod tests {
         assert!(idx_start < idx_forget);
         assert!(idx_forget < idx_check);
 
-        // Verify volume_archives was cleaned up immediately after Stage 4
+        // Verify volume_archives and sensitive db_dumps were cleaned up immediately after Stage 4
         let vol_archives = Path::new(&cfg.repository.meta_dir)
             .join("docker")
             .join("volume_archives");
@@ -1197,6 +1510,13 @@ mod tests {
             !vol_archives.exists(),
             "temporary volume_archives directory must be removed"
         );
+        let db_dumps_dir = Path::new(&cfg.repository.meta_dir).join("db_dumps");
+        assert!(
+            !db_dumps_dir.exists(),
+            "sensitive db_dumps directory must be removed when cleanup_sensitive_meta_after_backup = true"
+        );
+        assert_eq!(report.cloud_sync_status.as_deref(), Some("success"));
+        assert!(report.synced_at.is_some());
 
         // Verify manifest.json recorded db_dumps
         let manifest_raw =
@@ -1338,7 +1658,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c.program == "docker" && c.args == ["stop", "app-db"]),
+                .any(|c| c.program == "docker" && c.args == ["stop", "-t", "60", "app-db"]),
             "container should have been stopped"
         );
         assert!(
@@ -1495,7 +1815,7 @@ mod tests {
         assert_eq!(verify.restic_check_output, "no errors\n");
         assert!(verify.mirror_diff.as_ref().unwrap().is_clean());
 
-        // run_list with cloud=false lists active local repo; cloud=true verifies mount & lists cloud.target_repo
+        // run_list with cloud=false lists active local repo; cloud=true verifies mount & lists cloud.target_repo with --no-cache
         verify_mock.push_response(
             "restic snapshots --json",
             CommandOutput::ok(
@@ -1503,7 +1823,7 @@ mod tests {
             ),
         );
         verify_mock.push_response(
-            "restic snapshots --json",
+            "restic --no-cache snapshots --json",
             CommandOutput::ok(
                 r#"[{"id":"cccc3333","short_id":"cccc","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/etc"],"tags":["alpine-vault"]}]"#,
             ),
@@ -1519,13 +1839,15 @@ mod tests {
         let list_calls = verify_mock.calls();
         let snap_calls: Vec<_> = list_calls
             .iter()
-            .filter(|c| c.program == "restic" && c.args == ["snapshots", "--json"])
+            .filter(|c| c.program == "restic" && c.args.iter().any(|a| a == "snapshots"))
             .collect();
         assert_eq!(snap_calls.len(), 2);
+        assert_eq!(snap_calls[0].args, vec!["snapshots", "--json"]);
         assert!(snap_calls[0].envs.contains(&(
             "RESTIC_REPOSITORY".to_string(),
             cfg.repository.local_repo.clone()
         )));
+        assert_eq!(snap_calls[1].args, vec!["--no-cache", "snapshots", "--json"]);
         assert!(snap_calls[1].envs.contains(&(
             "RESTIC_REPOSITORY".to_string(),
             cfg.cloud.target_repo.clone()
@@ -1582,12 +1904,20 @@ mod tests {
 
         let report = run_backup_with_options(&mock, &cfg, TargetOs::Other, true, true, false)
             .expect("partial backup with skip_prune should succeed");
-        assert_eq!(report.status, "success");
+        assert_eq!(report.status, "partial_success");
+        assert_eq!(report.cloud_sync_status.as_deref(), Some("skipped"));
         assert_eq!(report.snapshot_id.as_deref(), Some("part8888"));
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("code 3"));
 
         let calls = mock.calls();
+        let hook_call = calls
+            .iter()
+            .find(|c| c.program == "sh" && c.args == ["-c", "echo ok"])
+            .expect("on_success_cmd hook should be invoked");
+        assert!(hook_call.envs.iter().any(|(k, v)| {
+            k == "ALPINE_VAULT_WARNINGS" && v.contains("code 3")
+        }));
         assert!(
             !calls
                 .iter()
@@ -1609,5 +1939,208 @@ mod tests {
             run_unlock(&unlock_mock, &cfg, TargetOs::Other).unwrap(),
             "unlocked\n"
         );
+    }
+
+    #[test]
+    fn test_hardening_prepull_top_level_error_host_id_binds_and_sync_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.repository.host_id = "stable-host-01".to_string();
+
+        // 1. Pre-pull helper image happens BEFORE docker stop when image inspect fails,
+        //    and top-level include_paths error in restic exit 3 causes bail even when allow_partial_backup=true
+        let inc_path = cfg.backup.include_paths[0].clone();
+        let mock_top_err = MockRunner::new();
+        mock_top_err.allow_bin("restic");
+        mock_top_err.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_top_err.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock_top_err.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock_top_err.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n"),
+        );
+        mock_top_err.push_response("sh -c pg_dumpall", CommandOutput::ok("-- pg dump\n"));
+        mock_top_err.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::err(1, "No such image"),
+        );
+        mock_top_err.push_response("docker pull alpine:latest", CommandOutput::ok("Pulled\n"));
+        mock_top_err.push_response(
+            "docker inspect -f {{.State.Running}} app-db",
+            CommandOutput::ok("true\n"),
+        );
+        mock_top_err.push_response(
+            "sh -c sqlite3 app.db .dump",
+            CommandOutput::ok("-- sqlite dump\n"),
+        );
+        let err_json = format!(
+            "{{\"message_type\":\"error\",\"item\":\"{}\"}}\n{{\"message_type\":\"summary\",\"snapshot_id\":\"badtop99\"}}\n",
+            inc_path.replace('\\', "\\\\")
+        );
+        mock_top_err.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: err_json,
+                stderr: "permission denied on top-level dir".to_string(),
+            },
+        );
+
+        let err = run_backup(&mock_top_err, &cfg, TargetOs::Other, true, false)
+            .expect_err("top-level include_paths error must fail even with allow_partial_backup=true");
+        assert!(err.to_string().contains("top-level include_paths"));
+
+        let calls = mock_top_err.calls();
+        let idx_pull = calls
+            .iter()
+            .position(|c| c.program == "docker" && c.args == ["pull", "alpine:latest"])
+            .expect("docker pull must run before quiesce");
+        let idx_stop = calls
+            .iter()
+            .position(|c| c.program == "docker" && c.args == ["stop", "-t", "60", "app-db"])
+            .expect("docker stop call");
+        assert!(idx_pull < idx_stop, "docker pull must run BEFORE docker stop");
+
+        // Verify `--host stable-host-01` was passed to `restic backup`
+        let backup_call = calls
+            .iter()
+            .find(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("backup"))
+            .expect("restic backup call");
+        assert!(backup_call.args.windows(2).any(|w| w == ["--host", "stable-host-01"]));
+
+        // 2. resolve_host_id uses scutil LocalHostName on macOS when repository.host_id is empty
+        let mut mac_cfg = cfg.clone();
+        mac_cfg.repository.host_id = String::new();
+        let mac_mock = MockRunner::new();
+        mac_mock.push_response(
+            "scutil --get LocalHostName",
+            CommandOutput::ok("Alices-MacBook-Pro\n"),
+        );
+        assert_eq!(
+            resolve_host_id(&mac_mock, &mac_cfg, TargetOs::MacOs).as_deref(),
+            Some("Alices-MacBook-Pro")
+        );
+
+        // 3. Stage 6 failure marks cloud_sync_status="failure", and subsequent run_sync recovers last-run.json
+        let mut sync_cfg = build_local_mirror_config(&tmp);
+        sync_cfg.quiesce.stop_docker_containers.clear();
+        sync_cfg.quiesce.db_dumps.clear();
+        sync_cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        let saved_mount = sync_cfg.cloud.mount_root.clone();
+        let saved_target = sync_cfg.cloud.target_repo.clone();
+        // Force Stage 6 failure with missing mount root
+        sync_cfg.cloud.mount_root = tmp.path().join("offline_mnt").to_string_lossy().to_string();
+        sync_cfg.cloud.target_repo = tmp
+            .path()
+            .join("offline_mnt")
+            .join("repo")
+            .to_string_lossy()
+            .to_string();
+
+        let fail_s6_mock = MockRunner::new();
+        fail_s6_mock.allow_bin("restic");
+        fail_s6_mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        fail_s6_mock.push_response("docker info", CommandOutput::err(1, "no docker"));
+        fail_s6_mock.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"snap_s6fail\"}\n"),
+        );
+        assert!(run_backup(&fail_s6_mock, &sync_cfg, TargetOs::Other, false, false).is_err());
+
+        let lr_after_fail: LastRunReport =
+            serde_json::from_str(&fs::read_to_string(last_run_path(&sync_cfg)).unwrap()).unwrap();
+        assert_eq!(lr_after_fail.status, "failure");
+        assert_eq!(lr_after_fail.cloud_sync_status.as_deref(), Some("failure"));
+        assert_eq!(lr_after_fail.snapshot_id.as_deref(), Some("snap_s6fail"));
+
+        // Restore online mount and run manual `run_sync` -> recovers last-run.json to success!
+        sync_cfg.cloud.mount_root = saved_mount;
+        sync_cfg.cloud.target_repo = saved_target;
+        run_sync(&fail_s6_mock, &sync_cfg, TargetOs::Other, false, false, false)
+            .expect("manual run_sync should succeed");
+
+        let lr_recovered: LastRunReport =
+            serde_json::from_str(&fs::read_to_string(last_run_path(&sync_cfg)).unwrap()).unwrap();
+        assert_eq!(lr_recovered.status, "success");
+        assert_eq!(lr_recovered.cloud_sync_status.as_deref(), Some("success"));
+        assert!(lr_recovered.synced_at.is_some());
+        assert!(lr_recovered.error.is_none());
+    }
+
+    #[test]
+    fn test_directories_mode_uncovered_docker_binds_warn_or_auto_include_and_sensitive_cleanup() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.cloud.enabled = false;
+
+        let inspect_json = r#"[{
+            "Name": "/web",
+            "Config": { "Image": "nginx:alpine", "Env": ["SECRET=1"] },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+                { "Type": "bind", "Source": "/srv/uncovered_bind", "Destination": "/data", "RW": true }
+            ],
+            "NetworkSettings": { "Networks": {} }
+        }]"#;
+
+        let make_mock = || {
+            let mock = MockRunner::new();
+            mock.allow_bin("restic");
+            mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+            mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+            mock.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
+            mock.push_response("docker inspect cid1", CommandOutput::ok(inspect_json));
+            mock.push_response(
+                "restic",
+                CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"bind1111\"}\n"),
+            );
+            mock
+        };
+
+        // 1. Default auto_include_docker_binds=false warns & does NOT add bind path;
+        //    cleanup_sensitive_meta_after_backup=true removes containers-inspect.json
+        let mock_warn = make_mock();
+        let report_warn = run_backup(&mock_warn, &cfg, TargetOs::Other, true, false).unwrap();
+        assert!(report_warn
+            .warnings
+            .iter()
+            .any(|w| w.contains("/srv/uncovered_bind")));
+        let warn_backup_call = mock_warn
+            .calls()
+            .into_iter()
+            .find(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("backup"))
+            .unwrap();
+        assert!(!warn_backup_call
+            .args
+            .iter()
+            .any(|a| a == "/srv/uncovered_bind"));
+        assert!(!Path::new(&cfg.repository.meta_dir)
+            .join("docker")
+            .join("containers-inspect.json")
+            .exists());
+
+        // 2. auto_include_docker_binds=true appends bind path without warning;
+        //    cleanup_sensitive_meta_after_backup=false retains containers-inspect.json
+        cfg.backup.auto_include_docker_binds = true;
+        cfg.backup.cleanup_sensitive_meta_after_backup = false;
+        let mock_auto = make_mock();
+        let report_auto = run_backup(&mock_auto, &cfg, TargetOs::Other, true, false).unwrap();
+        assert!(report_auto.warnings.is_empty());
+        let auto_backup_call = mock_auto
+            .calls()
+            .into_iter()
+            .find(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("backup"))
+            .unwrap();
+        assert!(auto_backup_call
+            .args
+            .iter()
+            .any(|a| a == "/srv/uncovered_bind"));
+        assert!(Path::new(&cfg.repository.meta_dir)
+            .join("docker")
+            .join("containers-inspect.json")
+            .exists());
     }
 }

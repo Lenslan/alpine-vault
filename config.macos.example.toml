@@ -13,6 +13,11 @@ export_docker_volumes = "auto"            # "auto" exports Docker named volumes 
 exclude_docker_volumes = []
 docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
 min_free_space_gib = 20
+auto_discover_mounts = true
+auto_include_docker_binds = false         # Set true to auto-include Docker bind-mount sources not in include_paths
+include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
+cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
+max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -26,6 +31,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
+restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
 keep_last = 4
@@ -49,6 +56,7 @@ stop_openrc_services = []
 stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]
