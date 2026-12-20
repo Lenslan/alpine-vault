@@ -957,6 +957,49 @@ pub fn run_backup(
     run_backup_with_options(runner, cfg, os, skip_sync, false, dry_run)
 }
 
+/// Best-effort macOS sleep-prevention guard spawning `/usr/bin/caffeinate -i -w <pid>`
+/// internally so `launchd` can invoke `alpine-vault` directly (preserving TCC Full Disk Access
+/// attribution on the `alpine-vault` binary itself rather than `/usr/bin/caffeinate`).
+struct MacOsCaffeinateGuard {
+    #[cfg(target_os = "macos")]
+    child: Option<std::process::Child>,
+}
+
+impl MacOsCaffeinateGuard {
+    fn acquire(dry_run: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            if dry_run {
+                return Self { child: None };
+            }
+            let pid = std::process::id().to_string();
+            let child = std::process::Command::new("/usr/bin/caffeinate")
+                .args(["-i", "-w", &pid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+            Self { child }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dry_run;
+            Self {}
+        }
+    }
+}
+
+impl Drop for MacOsCaffeinateGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Runs the full 6-stage backup pipeline, writes `last-run.json` on both success and failure
 /// (when `!dry_run` and the exclusive lock was acquired), and triggers `on_success_cmd` /
 /// `on_failure_cmd` hooks.
@@ -969,6 +1012,7 @@ pub fn run_backup_with_options(
     dry_run: bool,
 ) -> Result<LastRunReport> {
     let started_at = Utc::now().to_rfc3339();
+    let _caffeinate_guard = MacOsCaffeinateGuard::acquire(dry_run);
     let shutdown = ShutdownFlag::install_signal_handler().unwrap_or_else(|_| ShutdownFlag::new());
     let mut progress = BackupProgress::default();
 

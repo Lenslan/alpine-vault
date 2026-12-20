@@ -192,7 +192,7 @@ pub enum Commands {
         cloud: bool,
     },
 
-    /// Run 6-point environment, repository, and CloudDrive2 health diagnostics
+    /// Run 7-point environment, repository, CloudDrive2, and last-run health diagnostics
     Doctor {
         /// Path to configuration TOML file
         #[arg(short, long)]
