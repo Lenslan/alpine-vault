@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +51,11 @@ impl TargetOs {
                 "/media".to_string(),
                 "/lost+found".to_string(),
                 "/var/cache/apk".to_string(),
+                "**/.cache/restic".to_string(),
             ],
             Self::MacOs => vec![
                 "**/Library/Caches".to_string(),
+                "**/Library/Caches/restic".to_string(),
                 "**/.Trash".to_string(),
                 "**/.DS_Store".to_string(),
                 "**/Library/Application Support/MobileSync".to_string(),
@@ -142,6 +145,117 @@ pub fn is_absolute_unix_or_native(p: &str) -> bool {
     trimmed.starts_with('/') || Path::new(trimmed).is_absolute()
 }
 
+/// Unescapes standard octal escape sequences used in Linux `/proc/mounts`
+/// (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
+fn unescape_proc_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_local_disk_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype.to_ascii_lowercase().as_str(),
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "xfs"
+            | "btrfs"
+            | "vfat"
+            | "fat"
+            | "msdos"
+            | "f2fs"
+            | "zfs"
+            | "reiserfs"
+            | "jfs"
+            | "ntfs"
+            | "ntfs3"
+            | "exfat"
+    )
+}
+
+/// Parses Linux `/proc/mounts` content and returns sorted, deduplicated non-root
+/// local disk mountpoints (e.g. `/boot`, `/boot/efi`, `/var`, `/home`, `/srv`)
+/// that are not excluded by any entry in `excludes`.
+///
+/// Network, FUSE, pseudo, and overlay filesystems (`fuse.*`, `nfs*`, `cifs`,
+/// `smb*`, `tmpfs`, `devtmpfs`, `proc`, `sysfs`, `overlay`, `squashfs`, etc.)
+/// are strictly rejected.
+pub fn discover_local_linux_mounts(proc_mounts_content: &str, excludes: &[String]) -> Vec<String> {
+    let mut mounts = BTreeSet::new();
+
+    for line in proc_mounts_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let _device = fields.next();
+        let Some(raw_mp) = fields.next() else {
+            continue;
+        };
+        let Some(fstype) = fields.next() else {
+            continue;
+        };
+
+        if !is_local_disk_fstype(fstype) {
+            continue;
+        }
+
+        let unescaped = unescape_proc_mount_field(raw_mp);
+        let mp = normalize_posix_path(&unescaped);
+        if mp.is_empty() || mp == "/" || !mp.starts_with('/') {
+            continue;
+        }
+
+        let is_excluded = excludes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .any(|ex| path_is_same_or_under(&mp, ex));
+        if is_excluded {
+            continue;
+        }
+
+        mounts.insert(mp);
+    }
+
+    mounts.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,20 +307,89 @@ mod tests {
         let alpine = TargetOs::Alpine.default_excludes(true);
         assert!(alpine.contains(&"/proc".to_string()));
         assert!(alpine.contains(&"/var/cache/apk".to_string()));
+        assert!(alpine.contains(&"**/.cache/restic".to_string()));
         assert!(alpine.contains(&"/var/lib/docker/overlay2".to_string()));
         assert!(alpine.contains(&"/var/lib/docker/buildkit".to_string()));
 
         let linux_no_docker = TargetOs::Linux.default_excludes(false);
         assert!(linux_no_docker.contains(&"/proc".to_string()));
+        assert!(linux_no_docker.contains(&"**/.cache/restic".to_string()));
         assert!(!linux_no_docker.contains(&"/var/lib/docker/overlay2".to_string()));
         assert!(!linux_no_docker.contains(&"/var/lib/docker/buildkit".to_string()));
 
         let macos = TargetOs::MacOs.default_excludes(true);
         assert!(macos.contains(&"**/Library/Caches".to_string()));
+        assert!(macos.contains(&"**/Library/Caches/restic".to_string()));
         assert!(macos.contains(&"/Volumes".to_string()));
         assert!(!macos.contains(&"/var/lib/docker/overlay2".to_string()));
 
         assert!(TargetOs::Other.default_excludes(true).is_empty());
+    }
+
+    #[test]
+    fn test_discover_local_linux_mounts_filters_and_unescapes() {
+        let proc_mounts = "\
+/dev/sda2 / ext4 rw,relatime 0 0
+/dev/sda1 /boot ext4 rw,relatime 0 0
+/dev/sda3 /boot/efi VFAT rw,fmask=0022 0 0
+/dev/sdb1 /var xfs rw,relatime 0 0
+/dev/sdb2 /srv btrfs rw,relatime 0 0
+/dev/sdb2 /srv btrfs rw,relatime 0 0
+/dev/sdc1 /home/user\\040data ext4 rw,relatime 0 0
+/dev/sdd1 /var/lib/docker ext4 rw,relatime 0 0
+/dev/sde1 /mnt/usb ext4 rw,relatime 0 0
+/dev/sdf1 /media/card vfat rw,relatime 0 0
+/dev/sdg1 /var/backups/alpine-vault/repo ext4 rw,relatime 0 0
+clouddrive /mnt/clouddrive fuse.clouddrive rw,nosuid 0 0
+nas:/export /srv/nfs nfs4 rw 0 0
+//smb/share /srv/smb cifs rw 0 0
+tmpfs /tmp tmpfs rw,nosuid 0 0
+devtmpfs /dev devtmpfs rw 0 0
+proc /proc proc rw 0 0
+sysfs /sys sysfs rw 0 0
+overlay /var/lib/docker/overlay2/abc/merged overlay rw 0 0
+/dev/loop0 /snap/core squashfs ro 0 0
+cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
+";
+        let mut excludes = TargetOs::Alpine.default_excludes(true);
+        excludes.push("/var/backups/alpine-vault/repo".to_string());
+        excludes.push("/mnt/clouddrive".to_string());
+
+        let discovered = discover_local_linux_mounts(proc_mounts, &excludes);
+        assert_eq!(
+            discovered,
+            vec![
+                "/boot".to_string(),
+                "/boot/efi".to_string(),
+                "/home/user data".to_string(),
+                "/srv".to_string(),
+                "/var".to_string(),
+                "/var/lib/docker".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_discover_local_linux_mounts_respects_extra_excludes_and_escapes() {
+        let proc_mounts = "\
+/dev/nvme0n1p1 / ext4 rw 0 0
+/dev/nvme0n1p2 /data/a\\011b\\134c zfs rw 0 0
+/dev/nvme0n1p3 /opt/excluded ext4 rw 0 0
+/dev/nvme0n1p4 /opt/excluded/sub xfs rw 0 0
+/dev/nvme0n1p5 /opt/kept ntfs3 rw 0 0
+/dev/nvme0n1p6 /opt/exfat exfat rw 0 0
+/dev/nvme0n1p7 /opt/fuse fuse.ntfs rw 0 0
+";
+        let excludes = vec!["/opt/excluded".to_string()];
+        let discovered = discover_local_linux_mounts(proc_mounts, &excludes);
+        assert_eq!(
+            discovered,
+            vec![
+                "/data/a\tb/c".to_string(),
+                "/opt/exfat".to_string(),
+                "/opt/kept".to_string(),
+            ]
+        );
     }
 
     #[test]

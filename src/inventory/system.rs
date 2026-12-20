@@ -381,14 +381,20 @@ pub fn collect_inventory(
             let file_arg = format!("--file={}", brewfile_path.display());
             let brew_dump_ok = run_stdout_opt(
                 runner,
-                &CommandSpec::new("brew").args(["bundle", "dump", "--force", &file_arg]),
+                &CommandSpec::new("brew")
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                    .args(["bundle", "dump", "--force", &file_arg]),
             )
             .is_some();
             has_brewfile = brew_dump_ok && brewfile_path.exists();
 
-            let brew_services_raw =
-                run_stdout_opt(runner, &CommandSpec::new("brew").args(["services", "list"]))
-                    .unwrap_or_default();
+            let brew_services_raw = run_stdout_opt(
+                runner,
+                &CommandSpec::new("brew")
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                    .args(["services", "list"]),
+            )
+            .unwrap_or_default();
             host_services.brew_services = parse_brew_services(&brew_services_raw);
             write_json_pretty(
                 &meta_dir.join("brew-services.json"),
@@ -793,6 +799,23 @@ enabled = false
         .unwrap();
         assert_eq!(services.brew_services, vec!["postgresql@16", "redis"]);
         assert_eq!(services.crontabs, vec!["15 2 * * * echo backup"]);
+
+        // Verify HOMEBREW_NO_AUTO_UPDATE=1 is passed to both brew calls
+        let brew_calls: Vec<_> = runner
+            .inner
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "brew")
+            .collect();
+        assert_eq!(brew_calls.len(), 2);
+        for call in &brew_calls {
+            assert!(
+                call.envs
+                    .contains(&("HOMEBREW_NO_AUTO_UPDATE".to_string(), "1".to_string())),
+                "expected HOMEBREW_NO_AUTO_UPDATE=1 on brew call {:?}",
+                call.args
+            );
+        }
     }
 
     #[test]

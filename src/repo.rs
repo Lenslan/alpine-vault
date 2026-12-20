@@ -29,6 +29,12 @@ pub struct SnapshotInfo {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupOutcome {
+    pub snapshot_id: String,
+    pub partial_warning: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackupRequest {
     pub paths: Vec<String>,
@@ -37,6 +43,48 @@ pub struct BackupRequest {
     pub one_file_system: bool,
     pub compression: CompressionMode,
     pub pack_size_mib: u32,
+    pub allow_partial_backup: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct FindResultEntry {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    matches: Vec<FindMatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FindMatch {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    path: String,
+}
+
+fn stale_lock_hint(stderr: &str) -> &'static str {
+    if stderr.to_lowercase().contains("already locked") {
+        " (hint: if a stale lock remains from a crashed run, run 'alpine-vault unlock')"
+    } else {
+        ""
+    }
+}
+
+fn parse_backup_snapshot_id(stdout: &str) -> String {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if val.get("message_type").and_then(|v| v.as_str()) == Some("summary") {
+                if let Some(id) = val
+                    .get("snapshot_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return id.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 /// Wrapper around the official `restic` CLI binary.
@@ -127,13 +175,14 @@ impl<'a> ResticRepo<'a> {
         Ok(())
     }
 
-    pub fn backup(&self, req: &BackupRequest) -> Result<String> {
+    pub fn backup(&self, req: &BackupRequest) -> Result<BackupOutcome> {
         if req.paths.is_empty() {
             bail!("restic backup requires at least one path");
         }
 
         let mut cmd = self
             .base_cmd()
+            .stream_stderr(true)
             .args([
                 "backup",
                 "--json",
@@ -163,45 +212,73 @@ impl<'a> ResticRepo<'a> {
             .runner
             .run(&cmd)
             .context("failed to execute `restic backup`")?;
+
+        let snapshot_id = parse_backup_snapshot_id(&out.stdout);
+
+        if out.status_code == 0 {
+            return Ok(BackupOutcome {
+                snapshot_id,
+                partial_warning: None,
+            });
+        }
+
+        if out.status_code == 3 && req.allow_partial_backup && snapshot_id != "unknown" {
+            let warning = format!(
+                "restic backup exited with code 3 (partial backup; snapshot created with skipped/unreadable files): {}",
+                out.stderr.trim()
+            );
+            tracing::warn!(snapshot_id = %snapshot_id, "{warning}");
+            return Ok(BackupOutcome {
+                snapshot_id,
+                partial_warning: Some(warning),
+            });
+        }
+
+        let stderr = out.stderr.trim();
+        let hint = stale_lock_hint(stderr);
+        bail!(
+            "restic backup failed (exit {}): {stderr}{hint}",
+            out.status_code
+        );
+    }
+
+    pub fn unlock(&self) -> Result<String> {
+        let cmd = self.base_cmd().arg("unlock").stream_stderr(true);
+        let out = self
+            .runner
+            .run(&cmd)
+            .context("failed to execute `restic unlock`")?;
         if !out.success() {
             bail!(
-                "restic backup failed (exit {}): {}",
+                "restic unlock failed (exit {}): {}",
                 out.status_code,
                 out.stderr.trim()
             );
         }
-
-        for line in out.stdout.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if val.get("message_type").and_then(|v| v.as_str()) == Some("summary") {
-                    if let Some(id) = val
-                        .get("snapshot_id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Ok(id.to_string());
-                    }
-                }
-            }
-        }
-
-        Ok("unknown".to_string())
+        Ok(out.stdout)
     }
 
     pub fn forget_and_prune(
         &self,
         retention: &RetentionConfig,
         max_unused: &str,
+        hostname: Option<&str>,
     ) -> Result<String> {
         if retention.keep_last == 0 && retention.keep_weekly == 0 && retention.keep_monthly == 0 {
             bail!("restic forget --prune refused: retention policy must keep at least 1 snapshot");
         }
 
-        let mut cmd = self.base_cmd().args(["forget", "--prune"]);
+        let mut cmd = self.base_cmd().stream_stderr(true).args([
+            "forget",
+            "--prune",
+            "--group-by",
+            "host,tags",
+            "--tag",
+            "alpine-vault",
+        ]);
+        if let Some(host) = hostname.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd = cmd.args(["--host", host]);
+        }
         let max_unused = max_unused.trim();
         if !max_unused.is_empty() {
             cmd = cmd.args(["--max-unused", max_unused]);
@@ -221,17 +298,18 @@ impl<'a> ResticRepo<'a> {
             .run(&cmd)
             .context("failed to execute `restic forget --prune`")?;
         if !out.success() {
+            let stderr = out.stderr.trim();
+            let hint = stale_lock_hint(stderr);
             bail!(
-                "restic forget --prune failed (exit {}): {}",
-                out.status_code,
-                out.stderr.trim()
+                "restic forget --prune failed (exit {}): {stderr}{hint}",
+                out.status_code
             );
         }
         Ok(out.stdout)
     }
 
     pub fn check(&self, subset: &str) -> Result<String> {
-        let mut cmd = self.base_cmd().arg("check");
+        let mut cmd = self.base_cmd().stream_stderr(true).arg("check");
         let subset = subset.trim();
         if !subset.is_empty() {
             cmd = cmd.arg(format!("--read-data-subset={subset}"));
@@ -242,10 +320,11 @@ impl<'a> ResticRepo<'a> {
             .run(&cmd)
             .context("failed to execute `restic check`")?;
         if !out.success() {
+            let stderr = out.stderr.trim();
+            let hint = stale_lock_hint(stderr);
             bail!(
-                "restic check failed (exit {}): {}",
-                out.status_code,
-                out.stderr.trim()
+                "restic check failed (exit {}): {stderr}{hint}",
+                out.status_code
             );
         }
         Ok(out.stdout)
@@ -273,6 +352,54 @@ impl<'a> ResticRepo<'a> {
         let parsed: Option<Vec<SnapshotInfo>> = serde_json::from_str(trimmed)
             .context("failed to parse `restic snapshots --json` output")?;
         Ok(parsed.unwrap_or_default())
+    }
+
+    pub fn find_paths(&self, snapshot: &str, pattern: &str) -> Result<Vec<String>> {
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            bail!("restic find requires a non-empty snapshot ID");
+        }
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            bail!("restic find requires a non-empty pattern");
+        }
+
+        let cmd = self.base_cmd().args([
+            "find",
+            "--json",
+            "--snapshot",
+            snapshot,
+            "--",
+            pattern,
+        ]);
+        let out = self
+            .runner
+            .run(&cmd)
+            .with_context(|| format!("failed to execute `restic find` for snapshot '{snapshot}'"))?;
+        if !out.success() {
+            bail!(
+                "restic find '{snapshot}' failed (exit {}): {}",
+                out.status_code,
+                out.stderr.trim()
+            );
+        }
+
+        let trimmed = out.stdout.trim();
+        if trimmed.is_empty() || trimmed == "null" {
+            return Ok(Vec::new());
+        }
+
+        let entries: Option<Vec<FindResultEntry>> = serde_json::from_str(trimmed)
+            .context("failed to parse `restic find --json` output")?;
+        let mut paths = Vec::new();
+        for entry in entries.unwrap_or_default() {
+            for m in entry.matches {
+                if !m.path.is_empty() {
+                    paths.push(m.path);
+                }
+            }
+        }
+        Ok(paths)
     }
 
     pub fn ls_paths(&self, snapshot: &str) -> Result<Vec<String>> {
@@ -313,6 +440,7 @@ impl<'a> ResticRepo<'a> {
         let target_str = target.to_string_lossy().into_owned();
         let mut cmd = self
             .base_cmd()
+            .stream_stderr(true)
             .args(["restore", "--target", &target_str]);
         for inc in includes {
             cmd = cmd.args(["--include", inc]);
@@ -324,10 +452,11 @@ impl<'a> ResticRepo<'a> {
             .run(&cmd)
             .with_context(|| format!("failed to execute `restic restore {snapshot}`"))?;
         if !out.success() {
+            let stderr = out.stderr.trim();
+            let hint = stale_lock_hint(stderr);
             bail!(
-                "restic restore '{snapshot}' failed (exit {}): {}",
-                out.status_code,
-                out.stderr.trim()
+                "restic restore '{snapshot}' failed (exit {}): {stderr}{hint}",
+                out.status_code
             );
         }
         Ok(())
@@ -410,13 +539,16 @@ mod tests {
             one_file_system: true,
             compression: CompressionMode::Max,
             pack_size_mib: 64,
+            allow_partial_backup: true,
         };
 
-        let snap_id = repo.backup(&req).unwrap();
-        assert_eq!(snap_id, "deadbeef12345678");
+        let outcome = repo.backup(&req).unwrap();
+        assert_eq!(outcome.snapshot_id, "deadbeef12345678");
+        assert!(outcome.partial_warning.is_none());
 
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);
+        assert!(calls[0].stream_stderr);
         assert_eq!(
             calls[0].args,
             vec![
@@ -443,7 +575,7 @@ mod tests {
 
         // Summary without snapshot_id falls back to "unknown"
         mock.push_response("restic", CommandOutput::ok(r#"{"message_type":"summary"}"#));
-        assert_eq!(repo.backup(&req).unwrap(), "unknown");
+        assert_eq!(repo.backup(&req).unwrap().snapshot_id, "unknown");
 
         // Empty paths must fail without invoking runner
         let empty_req = BackupRequest {
@@ -451,6 +583,113 @@ mod tests {
             ..req
         };
         assert!(repo.backup(&empty_req).is_err());
+    }
+
+    #[test]
+    fn test_restic_backup_exit_code_3_partial_and_stale_lock_hint() {
+        let mock = MockRunner::new();
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        let req = BackupRequest {
+            paths: vec!["/etc".into()],
+            excludes: vec![],
+            tags: vec!["alpine-vault".into()],
+            one_file_system: true,
+            compression: CompressionMode::Auto,
+            pack_size_mib: 64,
+            allow_partial_backup: true,
+        };
+
+        // Exit code 3 with valid snapshot_id & allow_partial_backup=true -> Ok with partial_warning
+        mock.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: r#"{"message_type":"summary","snapshot_id":"partial12345678"}"#.to_string(),
+                stderr: "open /var/run/sock: permission denied\n".to_string(),
+            },
+        );
+        let outcome = repo.backup(&req).expect("partial backup should succeed");
+        assert_eq!(outcome.snapshot_id, "partial12345678");
+        assert!(outcome
+            .partial_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("code 3") && w.contains("permission denied")));
+
+        // Exit code 3 with allow_partial_backup=false -> Err
+        let strict_req = BackupRequest {
+            allow_partial_backup: false,
+            ..req.clone()
+        };
+        mock.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: r#"{"message_type":"summary","snapshot_id":"partial12345678"}"#.to_string(),
+                stderr: "unreadable file".to_string(),
+            },
+        );
+        assert!(repo.backup(&strict_req).is_err());
+
+        // Exit code 3 with snapshot_id == "unknown" -> Err even when allow_partial_backup=true
+        mock.push_response("restic", CommandOutput::err(3, "no snapshot created"));
+        assert!(repo.backup(&req).is_err());
+
+        // Stale lock error includes actionable unlock hint
+        mock.push_response(
+            "restic",
+            CommandOutput::err(1, "unable to create lock in backend: repository is already locked exclusively"),
+        );
+        let lock_err = repo.backup(&req).unwrap_err();
+        assert!(lock_err.to_string().contains("alpine-vault unlock"));
+    }
+
+    #[test]
+    fn test_restic_unlock_and_find_paths() {
+        let mock = MockRunner::new();
+        mock.push_response("restic unlock", CommandOutput::ok("successfully removed locks\n"));
+        mock.push_response(
+            "restic find --json --snapshot abc123 -- manifest.json",
+            CommandOutput::ok(
+                r#"[
+                    {
+                        "hits": 2,
+                        "snapshot": "abc123",
+                        "matches": [
+                            {"path": "/var/backups/alpine-vault/meta/manifest.json"},
+                            {"path": "/srv/other/manifest.json"}
+                        ]
+                    },
+                    {
+                        "hits": 0,
+                        "snapshot": "abc123",
+                        "matches": null
+                    }
+                ]"#,
+            ),
+        );
+        mock.push_response(
+            "restic find --json --snapshot abc123 -- missing.json",
+            CommandOutput::ok("null\n"),
+        );
+
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        assert_eq!(repo.unlock().unwrap(), "successfully removed locks\n");
+
+        let paths = repo.find_paths("abc123", "manifest.json").unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "/var/backups/alpine-vault/meta/manifest.json".to_string(),
+                "/srv/other/manifest.json".to_string(),
+            ]
+        );
+        assert!(repo.find_paths("abc123", "missing.json").unwrap().is_empty());
+        assert!(repo.find_paths("   ", "manifest.json").is_err());
+        assert!(repo.find_paths("abc123", "   ").is_err());
+
+        let calls = mock.calls();
+        assert_eq!(calls[0].args, vec!["unlock"]);
+        assert!(calls[0].stream_stderr);
     }
 
     #[test]
@@ -464,15 +703,24 @@ mod tests {
             keep_weekly: 4,
             keep_monthly: 1,
         };
-        let out = repo.forget_and_prune(&retention, "10%").unwrap();
+        let out = repo
+            .forget_and_prune(&retention, "10%", Some("alpine-node-01"))
+            .unwrap();
         assert_eq!(out, "pruned\n");
 
         let calls = mock.calls();
+        assert!(calls[0].stream_stderr);
         assert_eq!(
             calls[0].args,
             vec![
                 "forget",
                 "--prune",
+                "--group-by",
+                "host,tags",
+                "--tag",
+                "alpine-vault",
+                "--host",
+                "alpine-node-01",
                 "--max-unused",
                 "10%",
                 "--keep-last",
@@ -484,19 +732,23 @@ mod tests {
             ]
         );
 
-        // Zero retention values are omitted
+        // Zero retention values and None hostname are omitted
         let partial_retention = RetentionConfig {
             keep_last: 2,
             keep_weekly: 0,
             keep_monthly: 0,
         };
-        repo.forget_and_prune(&partial_retention, "unlimited")
+        repo.forget_and_prune(&partial_retention, "unlimited", None)
             .unwrap();
         assert_eq!(
             mock.calls()[1].args,
             vec![
                 "forget",
                 "--prune",
+                "--group-by",
+                "host,tags",
+                "--tag",
+                "alpine-vault",
                 "--max-unused",
                 "unlimited",
                 "--keep-last",
@@ -510,8 +762,18 @@ mod tests {
             keep_weekly: 0,
             keep_monthly: 0,
         };
-        assert!(repo.forget_and_prune(&zero_retention, "10%").is_err());
+        assert!(repo.forget_and_prune(&zero_retention, "10%", None).is_err());
         assert_eq!(mock.calls().len(), 2);
+
+        // Stale lock hint on forget_and_prune failure
+        mock.push_response(
+            "restic",
+            CommandOutput::err(1, "repository is already locked by PID 42"),
+        );
+        let err = repo
+            .forget_and_prune(&partial_retention, "10%", Some("alpine-node-01"))
+            .unwrap_err();
+        assert!(err.to_string().contains("alpine-vault unlock"));
     }
 
     #[test]

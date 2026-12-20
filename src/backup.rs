@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -6,15 +7,17 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::cloud_sync::{
-    execute_sync, verify_cloud_mount_health, verify_remote_mirror, SyncStats, VerifyDiff,
+    execute_sync, execute_sync_with_options, verify_cloud_mount_health, verify_remote_mirror,
+    SyncStats, VerifyDiff,
 };
 use crate::config::{validate_config, BackupMode, Config, DumpTiming, StorageMode};
-use crate::inventory::{collect_inventory, export_named_volumes};
+use crate::inventory::{collect_inventory, export_named_volumes, SystemInfo};
 use crate::lock::{available_space_gib, FileLock, ShutdownFlag};
-use crate::platform::TargetOs;
+use crate::platform::{discover_local_linux_mounts, normalize_posix_path, TargetOs};
 use crate::quiesce::{run_db_dumps, ServiceGuard};
 use crate::repo::{BackupRequest, ResticRepo, SnapshotInfo};
 use crate::runner::{CommandRunner, CommandSpec};
@@ -31,6 +34,8 @@ pub struct LastRunReport {
     pub uploaded_bytes: u64,
     pub deleted_files: usize,
     pub error: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub stages_ms: BTreeMap<String, u128>,
 }
 
@@ -65,6 +70,8 @@ fn active_restic_repo<'a>(runner: &'a dyn CommandRunner, cfg: &Config) -> Restic
 }
 
 /// Derives primary and fallback advisory lock file paths strictly on local storage:
+/// - Linux primary: `/run/alpine-vault-<sha256_prefix12>.lock` keyed by normalized `local_base`
+///   so independent configs on the same host never collide on a single global lock.
 /// - `StorageMode::LocalMirror` fallback: `<local_repo>.lock`
 /// - `StorageMode::DirectCloud` fallback: `<meta_dir>.lock` (never inside `cloud.target_repo`)
 fn lock_paths(cfg: &Config, os: TargetOs) -> (PathBuf, PathBuf) {
@@ -75,7 +82,16 @@ fn lock_paths(cfg: &Config, os: TargetOs) -> (PathBuf, PathBuf) {
     let trimmed = local_base.trim().trim_end_matches(['/', '\\']);
     let fallback = PathBuf::from(format!("{trimmed}.lock"));
     if os.is_linux() {
-        (PathBuf::from("/run/alpine-vault.lock"), fallback)
+        let normalized = normalize_posix_path(local_base);
+        let digest = Sha256::digest(normalized.as_bytes());
+        let mut hash12 = String::with_capacity(12);
+        for b in &digest[..6] {
+            let _ = write!(&mut hash12, "{b:02x}");
+        }
+        (
+            PathBuf::from(format!("/run/alpine-vault-{hash12}.lock")),
+            fallback,
+        )
     } else {
         (fallback.clone(), fallback)
     }
@@ -106,10 +122,19 @@ where
     out
 }
 
-pub(crate) fn build_backup_paths(cfg: &Config) -> Vec<String> {
+pub(crate) fn build_backup_paths_for_os(
+    cfg: &Config,
+    os: TargetOs,
+    excludes: &[String],
+) -> Vec<String> {
     let mut raw = Vec::new();
     if cfg.backup.mode == BackupMode::FullSystem {
         raw.push("/".to_string());
+        if os.is_linux() {
+            if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+                raw.extend(discover_local_linux_mounts(&proc_mounts, excludes));
+            }
+        }
     }
     raw.extend(cfg.backup.include_paths.iter().cloned());
     raw.push(cfg.repository.meta_dir.clone());
@@ -137,11 +162,16 @@ pub(crate) fn build_backup_tags(cfg: &Config, os: TargetOs) -> Vec<String> {
         BackupMode::FullSystem => "full-system",
         BackupMode::Directories => "directories",
     };
-    vec![
+    let mut tags = vec![
         "alpine-vault".to_string(),
         os.as_str().to_string(),
         mode_str.to_string(),
-    ]
+    ];
+    let norm_meta = normalize_posix_path(&cfg.repository.meta_dir);
+    if !norm_meta.is_empty() {
+        tags.push(format!("meta_dir:{norm_meta}"));
+    }
+    tags
 }
 
 struct VolumeArchiveCleanup<'a> {
@@ -175,6 +205,7 @@ struct BackupProgress {
     uploaded_files: usize,
     uploaded_bytes: u64,
     deleted_files: usize,
+    warnings: Vec<String>,
     stages_ms: BTreeMap<String, u128>,
 }
 
@@ -227,7 +258,7 @@ fn write_last_run_report(cfg: &Config, report: &LastRunReport) {
     }
 }
 
-fn run_hook(runner: &dyn CommandRunner, cmd: &str, report: &LastRunReport) {
+fn run_hook(runner: &dyn CommandRunner, cmd: &str, timeout_secs: u64, report: &LastRunReport) {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return;
@@ -236,6 +267,7 @@ fn run_hook(runner: &dyn CommandRunner, cmd: &str, report: &LastRunReport) {
     let spec = CommandSpec::new("sh")
         .arg("-c")
         .arg(trimmed)
+        .timeout_secs(timeout_secs)
         .env("ALPINE_VAULT_STATUS", &report.status)
         .env(
             "ALPINE_VAULT_SNAPSHOT_ID",
@@ -351,11 +383,13 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
     Ok(lines.join("\n"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_backup_stages(
     runner: &dyn CommandRunner,
     cfg: &Config,
     os: TargetOs,
     skip_sync: bool,
+    skip_prune: bool,
     dry_run: bool,
     shutdown: &ShutdownFlag,
     progress: &mut BackupProgress,
@@ -384,6 +418,18 @@ fn execute_backup_stages(
         progress.lock_acquired = true;
         Some(lock)
     };
+
+    if cfg.backup.min_free_space_gib > 0 {
+        let meta_avail_gib = available_space_gib(Path::new(&cfg.repository.meta_dir))?;
+        if meta_avail_gib < cfg.backup.min_free_space_gib {
+            bail!(
+                "insufficient free space for meta_dir '{}': {} GiB available, {} GiB required",
+                cfg.repository.meta_dir,
+                meta_avail_gib,
+                cfg.backup.min_free_space_gib
+            );
+        }
+    }
 
     match cfg.repository.storage_mode {
         StorageMode::DirectCloud => {
@@ -425,8 +471,8 @@ fn execute_backup_stages(
         .insert("stage1_preflight".to_string(), t1.elapsed().as_millis());
 
     if dry_run {
-        let paths = build_backup_paths(cfg);
         let excludes = build_backup_excludes(cfg, os);
+        let paths = build_backup_paths_for_os(cfg, os, &excludes);
         let tags = build_backup_tags(cfg, os);
         info!(
             target_repo = %cfg.active_repo_path(),
@@ -434,6 +480,7 @@ fn execute_backup_stages(
             excludes = ?excludes,
             tags = ?tags,
             storage_mode = ?cfg.repository.storage_mode,
+            auto_prune = (!skip_prune && cfg.repository.auto_prune),
             cloud_sync = (cfg.repository.storage_mode == StorageMode::LocalMirror && cfg.cloud.enabled && !skip_sync),
             "dry-run backup plan prepared"
         );
@@ -503,6 +550,7 @@ fn execute_backup_stages(
             &manifest.named_volumes,
             &cfg.backup.exclude_docker_volumes,
             &volume_archives_dir,
+            &cfg.backup.docker_helper_image,
         )
         .context("Docker named volume export failed")?;
     }
@@ -513,13 +561,16 @@ fn execute_backup_stages(
     // Stage 4: Restic Snapshot -> Immediate Service Resume -> Temp Archive Cleanup
     check_shutdown(shutdown, "stage4_restic_backup")?;
     let t4 = Instant::now();
+    let excludes = build_backup_excludes(cfg, os);
+    let paths = build_backup_paths_for_os(cfg, os, &excludes);
     let req = BackupRequest {
-        paths: build_backup_paths(cfg),
-        excludes: build_backup_excludes(cfg, os),
+        paths,
+        excludes,
         tags: build_backup_tags(cfg, os),
         one_file_system: cfg.backup.mode == BackupMode::FullSystem,
         compression: cfg.repository.compression,
         pack_size_mib: cfg.repository.pack_size_mib,
+        allow_partial_backup: cfg.repository.allow_partial_backup,
     };
 
     let backup_res = repo.backup(&req);
@@ -528,8 +579,11 @@ fn execute_backup_stages(
     // Reclaim disk space from temporary Docker volume tar archives immediately.
     drop(archive_cleanup);
 
-    let snapshot_id = backup_res.context("stage 4 (restic backup) failed")?;
-    progress.snapshot_id = Some(snapshot_id);
+    let outcome = backup_res.context("stage 4 (restic backup) failed")?;
+    progress.snapshot_id = Some(outcome.snapshot_id);
+    if let Some(warning) = outcome.partial_warning {
+        progress.warnings.push(warning);
+    }
     progress
         .stages_ms
         .insert("stage4_restic_backup".to_string(), t4.elapsed().as_millis());
@@ -537,11 +591,32 @@ fn execute_backup_stages(
     // Stage 5: Retention Forget/Prune & Subset Check
     check_shutdown(shutdown, "stage5_forget_prune_check")?;
     let t5 = Instant::now();
-    repo.forget_and_prune(
-        &cfg.repository.retention,
-        &cfg.repository.prune_max_unused,
-    )
-    .context("stage 5 (restic forget --prune) failed")?;
+    if skip_prune || !cfg.repository.auto_prune {
+        info!(
+            skip_prune,
+            auto_prune = cfg.repository.auto_prune,
+            "skipping restic forget --prune in Stage 5"
+        );
+    } else {
+        let hostname = fs::read_to_string(meta_dir.join("system.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SystemInfo>(&raw).ok())
+            .map(|info| info.hostname)
+            .or_else(|| {
+                runner
+                    .run(&CommandSpec::new("hostname"))
+                    .ok()
+                    .filter(|o| o.success())
+                    .map(|o| o.stdout.trim().to_string())
+            })
+            .filter(|h| !h.is_empty() && h != "unknown");
+        repo.forget_and_prune(
+            &cfg.repository.retention,
+            &cfg.repository.prune_max_unused,
+            hostname.as_deref(),
+        )
+        .context("stage 5 (restic forget --prune) failed")?;
+    }
     check_shutdown(shutdown, "stage5_restic_check")?;
     repo.check(&cfg.repository.check_read_subset)
         .context("stage 5 (restic check) failed")?;
@@ -583,14 +658,26 @@ fn execute_backup_stages(
     Ok(())
 }
 
-/// Runs the full 6-stage backup pipeline, writes `last-run.json` on both success and failure
-/// (when `!dry_run` and the exclusive lock was acquired), and triggers `on_success_cmd` /
-/// `on_failure_cmd` hooks.
+/// Runs the full 6-stage backup pipeline with default `skip_prune = false`.
 pub fn run_backup(
     runner: &dyn CommandRunner,
     cfg: &Config,
     os: TargetOs,
     skip_sync: bool,
+    dry_run: bool,
+) -> Result<LastRunReport> {
+    run_backup_with_options(runner, cfg, os, skip_sync, false, dry_run)
+}
+
+/// Runs the full 6-stage backup pipeline, writes `last-run.json` on both success and failure
+/// (when `!dry_run` and the exclusive lock was acquired), and triggers `on_success_cmd` /
+/// `on_failure_cmd` hooks.
+pub fn run_backup_with_options(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+    skip_sync: bool,
+    skip_prune: bool,
     dry_run: bool,
 ) -> Result<LastRunReport> {
     let started_at = Utc::now().to_rfc3339();
@@ -602,6 +689,7 @@ pub fn run_backup(
         cfg,
         os,
         skip_sync,
+        skip_prune,
         dry_run,
         &shutdown,
         &mut progress,
@@ -621,6 +709,7 @@ pub fn run_backup(
             uploaded_bytes: 0,
             deleted_files: 0,
             error: None,
+            warnings: progress.warnings,
             stages_ms: progress.stages_ms,
         });
     }
@@ -638,10 +727,16 @@ pub fn run_backup(
                 uploaded_bytes: progress.uploaded_bytes,
                 deleted_files: progress.deleted_files,
                 error: None,
+                warnings: progress.warnings,
                 stages_ms: progress.stages_ms,
             };
             write_last_run_report(cfg, &report);
-            run_hook(runner, &cfg.hooks.on_success_cmd, &report);
+            run_hook(
+                runner,
+                &cfg.hooks.on_success_cmd,
+                cfg.hooks.timeout_secs,
+                &report,
+            );
             Ok(report)
         }
         Err(err) => {
@@ -656,17 +751,45 @@ pub fn run_backup(
                 uploaded_bytes: progress.uploaded_bytes,
                 deleted_files: progress.deleted_files,
                 error: Some(format!("{err:#}")),
+                warnings: progress.warnings,
                 stages_ms: progress.stages_ms,
             };
             if !dry_run {
                 if progress.lock_acquired {
                     write_last_run_report(cfg, &report);
                 }
-                run_hook(runner, &cfg.hooks.on_failure_cmd, &report);
+                run_hook(
+                    runner,
+                    &cfg.hooks.on_failure_cmd,
+                    cfg.hooks.timeout_secs,
+                    &report,
+                );
             }
             Err(err)
         }
     }
+}
+
+/// Removes stale locks from the active Restic repository (`restic unlock`),
+/// verifying CloudDrive2 mount health first in `direct-cloud` mode.
+pub fn run_unlock(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Result<String> {
+    if !runner.which("restic") {
+        bail!("restic binary not found in PATH");
+    }
+
+    if cfg.repository.storage_mode == StorageMode::DirectCloud {
+        verify_cloud_mount_health(
+            runner,
+            os,
+            Path::new(&cfg.cloud.mount_root),
+            Path::new(&cfg.cloud.target_repo),
+            true,
+            cfg.cloud.io_timeout_secs,
+        )
+        .context("direct-cloud unlock requires a healthy CloudDrive2 mount")?;
+    }
+
+    active_restic_repo(runner, cfg).unlock()
 }
 
 /// Runs standalone CloudDrive2 incremental sync (`local-mirror` mode only).
@@ -677,6 +800,7 @@ pub fn run_sync(
     cfg: &Config,
     os: TargetOs,
     dry_run: bool,
+    verify_existing: bool,
 ) -> Result<SyncStats> {
     if !cfg.cloud.enabled {
         bail!("cloud sync is disabled (cloud.enabled = false)");
@@ -706,11 +830,13 @@ pub fn run_sync(
         !dry_run,
         cfg.cloud.io_timeout_secs,
     )?;
-    execute_sync(
+    execute_sync_with_options(
         Path::new(&cfg.repository.local_repo),
         target_repo,
         &cfg.cloud,
         dry_run,
+        verify_existing,
+        std::thread::sleep,
     )
 }
 
@@ -744,6 +870,7 @@ pub fn run_verify(
     cfg: &Config,
     os: TargetOs,
     subset: Option<&str>,
+    full_hash: bool,
 ) -> Result<VerifyReport> {
     if !runner.which("restic") {
         bail!("restic binary not found in PATH");
@@ -776,11 +903,16 @@ pub fn run_verify(
             false,
             cfg.cloud.io_timeout_secs,
         )?;
+        let sample_percent = if full_hash {
+            None
+        } else {
+            parse_subset_percent(effective_subset).or(Some(5))
+        };
         Some(verify_remote_mirror(
             Path::new(&cfg.repository.local_repo),
             target_repo,
             cfg.cloud.verify_mode,
-            parse_subset_percent(effective_subset),
+            sample_percent,
         )?)
     } else {
         None
@@ -896,6 +1028,7 @@ mod tests {
                 exclude_docker_overlay2: false,
                 export_docker_volumes: ExportVolumesMode::Always,
                 exclude_docker_volumes: vec![],
+                docker_helper_image: "alpine:latest".to_string(),
                 min_free_space_gib: 0,
             },
             repository: RepositoryConfig {
@@ -908,6 +1041,8 @@ mod tests {
                 compression: CompressionMode::Auto,
                 prune_max_unused: "10%".to_string(),
                 check_read_subset: "5%".to_string(),
+                allow_partial_backup: true,
+                auto_prune: true,
                 retention: RetentionConfig::default(),
             },
             cloud: CloudConfig {
@@ -943,6 +1078,7 @@ mod tests {
             hooks: HooksConfig {
                 on_success_cmd: "echo ok".to_string(),
                 on_failure_cmd: "echo fail".to_string(),
+                timeout_secs: 60,
             },
         }
     }
@@ -1075,11 +1211,12 @@ mod tests {
         assert_eq!(saved.snapshot_id.as_deref(), Some("snap1234567890ab"));
         assert_eq!(saved.uploaded_files, 4);
 
-        // Verify on_success_cmd hook was called with expected env vars
+        // Verify on_success_cmd hook was called with expected env vars and timeout
         let hook_call = calls
             .iter()
             .find(|c| c.program == "sh" && c.args == ["-c", "echo ok"])
             .expect("on_success_cmd hook should be invoked");
+        assert_eq!(hook_call.timeout_secs, Some(60));
         assert!(hook_call
             .envs
             .contains(&("ALPINE_VAULT_STATUS".to_string(), "success".to_string())));
@@ -1287,7 +1424,7 @@ mod tests {
             "blocked invocation must not overwrite active backup's last-run.json"
         );
         // run_sync (!dry_run) must also respect FileLock
-        let sync_lock_err = run_sync(&mock, &cfg, TargetOs::Other, false)
+        let sync_lock_err = run_sync(&mock, &cfg, TargetOs::Other, false, false)
             .expect_err("run_sync should fail on lock contention");
         assert!(sync_lock_err.to_string().contains("already running"));
         drop(held_lock);
@@ -1322,16 +1459,16 @@ mod tests {
         assert!(offline_summary.contains(&offline_cfg.repository.password_file));
 
         // run_sync dry_run and error in direct-cloud / cloud-disabled modes
-        let sync_stats = run_sync(&init_mock, &cfg, TargetOs::Other, true).expect("run_sync");
+        let sync_stats = run_sync(&init_mock, &cfg, TargetOs::Other, true, false).expect("run_sync");
         assert_eq!(sync_stats.skipped_files, 4);
 
         let mut direct_cfg = cfg.clone();
         direct_cfg.repository.storage_mode = StorageMode::DirectCloud;
-        assert!(run_sync(&init_mock, &direct_cfg, TargetOs::Other, false).is_err());
+        assert!(run_sync(&init_mock, &direct_cfg, TargetOs::Other, false, false).is_err());
 
         let mut disabled_cfg = cfg.clone();
         disabled_cfg.cloud.enabled = false;
-        assert!(run_sync(&init_mock, &disabled_cfg, TargetOs::Other, false).is_err());
+        assert!(run_sync(&init_mock, &disabled_cfg, TargetOs::Other, false, false).is_err());
 
         // last_run_path falls back to <meta_dir>/last-run.json when meta_dir has no parent
         let mut root_meta_cfg = cfg.clone();
@@ -1348,7 +1485,8 @@ mod tests {
             "restic check --read-data-subset=5%",
             CommandOutput::ok("no errors\n"),
         );
-        let verify = run_verify(&verify_mock, &cfg, TargetOs::Other, None).expect("run_verify");
+        let verify =
+            run_verify(&verify_mock, &cfg, TargetOs::Other, None, false).expect("run_verify");
         assert_eq!(verify.restic_check_output, "no errors\n");
         assert!(verify.mirror_diff.as_ref().unwrap().is_clean());
 
@@ -1390,5 +1528,81 @@ mod tests {
 
         // run_list with cloud=true fails cleanly when cloud is disabled
         assert!(run_list(&verify_mock, &disabled_cfg, TargetOs::Other, true).is_err());
+    }
+
+    #[test]
+    fn test_lock_paths_tags_partial_backup_skip_prune_and_unlock() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.cloud.enabled = false;
+
+        // 1. Linux lock_paths hashes normalized local_base into /run/alpine-vault-<12hex>.lock
+        let mut cfg_a = cfg.clone();
+        cfg_a.repository.local_repo = "/var/backups/site-a/repo".to_string();
+        let mut cfg_a_slash = cfg.clone();
+        cfg_a_slash.repository.local_repo = "/var/backups/site-a/repo/".to_string();
+        let mut cfg_b = cfg.clone();
+        cfg_b.repository.local_repo = "/var/backups/site-b/repo".to_string();
+
+        let (lock_a, _) = lock_paths(&cfg_a, TargetOs::Alpine);
+        let (lock_a_slash, _) = lock_paths(&cfg_a_slash, TargetOs::Alpine);
+        let (lock_b, _) = lock_paths(&cfg_b, TargetOs::Alpine);
+        assert_eq!(lock_a, lock_a_slash);
+        assert_ne!(lock_a, lock_b);
+        let name_a = lock_a.file_name().unwrap().to_string_lossy();
+        assert!(name_a.starts_with("alpine-vault-") && name_a.ends_with(".lock"));
+        assert_eq!(name_a.len(), "alpine-vault-".len() + 12 + ".lock".len());
+
+        // 2. build_backup_tags includes normalized meta_dir tag
+        let tags = build_backup_tags(&cfg, TargetOs::Alpine);
+        assert!(tags.iter().any(|t| t.starts_with("meta_dir:")));
+
+        // 3. Partial backup (exit 3) records warning in LastRunReport & skip_prune skips forget --prune
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("hostname", CommandOutput::ok("alpine-host\n"));
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::err(1, "no docker"));
+        mock.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: r#"{"message_type":"summary","snapshot_id":"part8888"}"#.to_string(),
+                stderr: "unreadable socket".to_string(),
+            },
+        );
+
+        let report = run_backup_with_options(&mock, &cfg, TargetOs::Other, true, true, false)
+            .expect("partial backup with skip_prune should succeed");
+        assert_eq!(report.status, "success");
+        assert_eq!(report.snapshot_id.as_deref(), Some("part8888"));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("code 3"));
+
+        let calls = mock.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("forget")),
+            "skip_prune=true must skip restic forget --prune"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("check")),
+            "restic check should still run when skip_prune=true"
+        );
+
+        // 4. run_unlock executes `restic unlock`
+        let unlock_mock = MockRunner::new();
+        unlock_mock.allow_bin("restic");
+        unlock_mock.push_response("restic unlock", CommandOutput::ok("unlocked\n"));
+        assert_eq!(
+            run_unlock(&unlock_mock, &cfg, TargetOs::Other).unwrap(),
+            "unlocked\n"
+        );
     }
 }

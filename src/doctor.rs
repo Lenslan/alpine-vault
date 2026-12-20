@@ -1,14 +1,20 @@
 use std::collections::BTreeSet;
+use std::fs;
+use std::io;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use crate::backup::{last_run_path, LastRunReport};
 use crate::cloud_sync::verify_cloud_mount_health;
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
 use crate::platform::{path_is_same_or_under, TargetOs};
 use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
+
+const LAST_RUN_STALE_MAX_SECS: i64 = 8 * 86_400;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -32,14 +38,15 @@ fn extract_docker_version_summary(stdout: &str) -> String {
     "Docker daemon reachable".to_string()
 }
 
-/// Runs a 6-point diagnostic check covering configuration validity, `restic`, `docker`,
-/// local disk space, active Restic repository health, and CloudDrive2 mount/snapshot alignment.
+/// Runs a 7-point diagnostic check covering configuration validity, `restic`, `docker`,
+/// local disk space, active Restic repository health, CloudDrive2 mount/snapshot alignment,
+/// and recent `last-run.json` backup status/freshness.
 pub fn run_doctor(
     runner: &dyn CommandRunner,
     config_path: &Path,
     os: TargetOs,
 ) -> Vec<DoctorCheck> {
-    let mut checks = Vec::with_capacity(6);
+    let mut checks = Vec::with_capacity(7);
 
     // 1. Configuration validation
     let (maybe_cfg, report) = load_and_validate(config_path, os);
@@ -419,6 +426,94 @@ pub fn run_doctor(
         }
     }
 
+    // 7. Last backup run status & freshness (`last-run.json`)
+    let lr_path = last_run_path(&cfg);
+    match fs::read_to_string(&lr_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            checks.push(DoctorCheck {
+                name: "last_run".to_string(),
+                ok: true,
+                detail: "no backup recorded yet (last-run.json not found)".to_string(),
+            });
+        }
+        Err(err) => {
+            checks.push(DoctorCheck {
+                name: "last_run".to_string(),
+                ok: false,
+                detail: format!("failed to read '{}': {err}", lr_path.display()),
+            });
+        }
+        Ok(raw) => match serde_json::from_str::<LastRunReport>(&raw) {
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "last_run".to_string(),
+                    ok: false,
+                    detail: format!("failed to parse '{}': {err}", lr_path.display()),
+                });
+            }
+            Ok(lr) => {
+                if lr.status != "success" {
+                    let err_detail = lr
+                        .error
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    checks.push(DoctorCheck {
+                        name: "last_run".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "last backup did not succeed: status='{}', finished_at='{}'{err_detail}",
+                            lr.status, lr.finished_at
+                        ),
+                    });
+                } else {
+                    match DateTime::parse_from_rfc3339(&lr.finished_at) {
+                        Err(err) => {
+                            checks.push(DoctorCheck {
+                                name: "last_run".to_string(),
+                                ok: false,
+                                detail: format!(
+                                    "last backup has invalid finished_at timestamp '{}': {err}",
+                                    lr.finished_at
+                                ),
+                            });
+                        }
+                        Ok(finished_dt) => {
+                            let age_secs = (Utc::now() - finished_dt.with_timezone(&Utc)).num_seconds();
+                            if age_secs > LAST_RUN_STALE_MAX_SECS {
+                                let age_days = age_secs / 86_400;
+                                checks.push(DoctorCheck {
+                                    name: "last_run".to_string(),
+                                    ok: false,
+                                    detail: format!(
+                                        "last successful backup is stale ({age_days} day(s) old, finished_at='{}'); exceeds 8-day threshold",
+                                        lr.finished_at
+                                    ),
+                                });
+                            } else {
+                                let snap = lr.snapshot_id.as_deref().unwrap_or("unknown");
+                                let warn_suffix = if lr.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" with {} warning(s)", lr.warnings.len())
+                                };
+                                checks.push(DoctorCheck {
+                                    name: "last_run".to_string(),
+                                    ok: true,
+                                    detail: format!(
+                                        "last backup succeeded at '{}' (snapshot {snap}){warn_suffix}",
+                                        lr.finished_at
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+
     checks
 }
 
@@ -516,13 +611,16 @@ target_repo = "{}"
         mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
 
         let ok_checks = run_doctor(&mock_ok, &valid_cfg_path, TargetOs::Other);
-        assert_eq!(ok_checks.len(), 6);
+        assert_eq!(ok_checks.len(), 7);
         for c in &ok_checks {
             assert!(c.ok, "expected check '{}' to pass, got: {}", c.name, c.detail);
         }
         assert!(ok_checks
             .iter()
             .any(|c| c.name == "cloud" && c.detail.contains("1 local / 1 remote")));
+        assert!(ok_checks
+            .iter()
+            .any(|c| c.name == "last_run" && c.detail.contains("no backup recorded yet")));
 
         // 3. Same-count divergent snapshot IDs ({"1111"} vs {"9999"}) -> cloud check fails with missing/extra counts,
         //    and missing docker binary when unused remains non-fatal (ok = true).
@@ -535,7 +633,7 @@ target_repo = "{}"
         mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_other));
 
         let diverge_checks = run_doctor(&mock_diverge, &valid_cfg_path, TargetOs::Other);
-        assert_eq!(diverge_checks.len(), 6);
+        assert_eq!(diverge_checks.len(), 7);
         let docker_check = diverge_checks.iter().find(|c| c.name == "docker").unwrap();
         assert!(docker_check.ok, "unused docker should be non-fatal");
         let cloud_check = diverge_checks.iter().find(|c| c.name == "cloud").unwrap();
@@ -579,7 +677,7 @@ target_repo = "{}"
         mock_direct.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
 
         let direct_checks = run_doctor(&mock_direct, &direct_cfg_path, TargetOs::Other);
-        assert_eq!(direct_checks.len(), 6);
+        assert_eq!(direct_checks.len(), 7);
         let repo_check = direct_checks.iter().find(|c| c.name == "repository").unwrap();
         let direct_cloud_check = direct_checks.iter().find(|c| c.name == "cloud").unwrap();
         assert!(!repo_check.ok);
@@ -635,5 +733,113 @@ target_repo = "{}"
             !outside_target.exists(),
             "mount probe must not create directories when config has errors"
         );
+    }
+
+    #[test]
+    fn test_doctor_last_run_check_fresh_failed_and_stale() {
+        use chrono::Duration;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new().unwrap();
+        let local_repo = tmp.path().join("local_repo");
+        let state_dir = tmp.path().join("state");
+        let meta_dir = state_dir.join("meta");
+        let data_dir = tmp.path().join("data");
+        let pw_file = tmp.path().join("restic.key");
+
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        write_password_file(&pw_file);
+
+        let cfg_path = tmp.path().join("cfg.toml");
+        let toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+        );
+        fs::write(&cfg_path, &toml).unwrap();
+
+        let run_once = || {
+            let mock = MockRunner::new();
+            mock.allow_bin("restic");
+            mock.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+            mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+            mock.push_response("restic snapshots --json", CommandOutput::ok("[]"));
+            run_doctor(&mock, &cfg_path, TargetOs::Other)
+        };
+
+        let lr_file = state_dir.join("last-run.json");
+        let make_report = |status: &str, finished_at: String, error: Option<String>| LastRunReport {
+            started_at: finished_at.clone(),
+            finished_at,
+            source_os: TargetOs::Other,
+            storage_mode: StorageMode::LocalMirror,
+            status: status.to_string(),
+            snapshot_id: Some("abcd1234".to_string()),
+            uploaded_files: 0,
+            uploaded_bytes: 0,
+            deleted_files: 0,
+            error,
+            warnings: vec![],
+            stages_ms: BTreeMap::new(),
+        };
+
+        // 1. Fresh successful backup (1 hour ago) -> ok = true
+        let fresh_ts = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        fs::write(
+            &lr_file,
+            serde_json::to_string(&make_report("success", fresh_ts, None)).unwrap(),
+        )
+        .unwrap();
+        let checks_fresh = run_once();
+        let lr_fresh = checks_fresh.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(lr_fresh.ok, "fresh success should pass: {}", lr_fresh.detail);
+        assert!(lr_fresh.detail.contains("abcd1234"));
+
+        // 2. Failed last run -> ok = false
+        let fail_ts = (Utc::now() - Duration::minutes(10)).to_rfc3339();
+        fs::write(
+            &lr_file,
+            serde_json::to_string(&make_report(
+                "failure",
+                fail_ts,
+                Some("cloud mount offline".to_string()),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let checks_fail = run_once();
+        let lr_fail = checks_fail.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(!lr_fail.ok, "failed last run must fail doctor check");
+        assert!(lr_fail.detail.contains("cloud mount offline"));
+
+        // 3. Stale successful backup (10 days ago > 8 days) -> ok = false
+        let stale_ts = (Utc::now() - Duration::days(10)).to_rfc3339();
+        fs::write(
+            &lr_file,
+            serde_json::to_string(&make_report("success", stale_ts, None)).unwrap(),
+        )
+        .unwrap();
+        let checks_stale = run_once();
+        let lr_stale = checks_stale.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(!lr_stale.ok, "stale last run (> 8 days) must fail doctor check");
+        assert!(lr_stale.detail.contains("stale"));
     }
 }

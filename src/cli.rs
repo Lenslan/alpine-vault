@@ -352,7 +352,7 @@ pub(crate) fn execute_with_io(
         Commands::Sync { config, dry_run } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let stats = backup::run_sync(runner, &cfg, os, dry_run)?;
+            let stats = backup::run_sync(runner, &cfg, os, dry_run, false)?;
             println!("{}", format_sync_summary(&stats, dry_run));
             Ok(())
         }
@@ -370,7 +370,7 @@ pub(crate) fn execute_with_io(
                     });
                 }
             }
-            let report = backup::run_verify(runner, &cfg, os, subset.as_deref())?;
+            let report = backup::run_verify(runner, &cfg, os, subset.as_deref(), false)?;
             println!("{}", format_verify_report(&report));
             if report.mirror_diff.as_ref().is_some_and(|d| !d.is_clean()) {
                 return Err(CliError::CheckFailed {

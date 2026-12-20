@@ -72,6 +72,8 @@ pub struct BackupConfig {
     pub export_docker_volumes: ExportVolumesMode,
     #[serde(default)]
     pub exclude_docker_volumes: Vec<String>,
+    #[serde(default = "default_docker_helper_image")]
+    pub docker_helper_image: String,
     #[serde(default = "default_min_free_space_gib")]
     pub min_free_space_gib: u64,
 }
@@ -85,6 +87,7 @@ impl Default for BackupConfig {
             exclude_docker_overlay2: false,
             export_docker_volumes: ExportVolumesMode::default(),
             exclude_docker_volumes: Vec::new(),
+            docker_helper_image: default_docker_helper_image(),
             min_free_space_gib: default_min_free_space_gib(),
         }
     }
@@ -157,6 +160,10 @@ pub struct RepositoryConfig {
     pub prune_max_unused: String,
     #[serde(default = "default_check_read_subset")]
     pub check_read_subset: String,
+    #[serde(default = "default_true")]
+    pub allow_partial_backup: bool,
+    #[serde(default = "default_true")]
+    pub auto_prune: bool,
     #[serde(default)]
     pub retention: RetentionConfig,
 }
@@ -250,15 +257,30 @@ impl Default for QuiesceConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HooksConfig {
     #[serde(default)]
     pub on_success_cmd: String,
     #[serde(default)]
     pub on_failure_cmd: String,
+    #[serde(default = "default_hook_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            on_success_cmd: String::new(),
+            on_failure_cmd: String::new(),
+            timeout_secs: default_hook_timeout_secs(),
+        }
+    }
+}
+
+fn default_docker_helper_image() -> String {
+    "alpine:latest".to_string()
+}
 fn default_min_free_space_gib() -> u64 {
     20
 }
@@ -294,6 +316,9 @@ fn default_io_timeout_secs() -> u64 {
 }
 fn default_command_timeout_secs() -> u64 {
     300
+}
+fn default_hook_timeout_secs() -> u64 {
+    60
 }
 
 // ---------------------------------------------------------------------------
@@ -723,6 +748,35 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
             );
         }
     }
+
+    if cfg.backup.docker_helper_image.is_empty()
+        || cfg
+            .backup
+            .docker_helper_image
+            .chars()
+            .any(char::is_whitespace)
+    {
+        report.push_error(
+            "backup.docker_helper_image",
+            format!(
+                "must be a non-empty Docker image reference with no whitespace (got '{}')",
+                cfg.backup.docker_helper_image
+            ),
+            Some("Set 'backup.docker_helper_image' to a valid image such as 'alpine:latest' or a local mirror image.".to_string()),
+        );
+    }
+
+    // Item 8e: DirectCloud + auto_prune warning
+    if cfg.repository.storage_mode == StorageMode::DirectCloud && cfg.repository.auto_prune {
+        report.push_warn(
+            "repository.auto_prune",
+            "auto_prune = true in storage_mode = 'direct-cloud' triggers `restic prune` pack repacking over CloudDrive2 FUSE, which can be slow or fragile",
+            Some(
+                "Set 'repository.auto_prune = false' (and run manual prune periodically) or use a high 'repository.prune_max_unused' such as '25%' or 'unlimited'."
+                    .to_string(),
+            ),
+        );
+    }
 }
 
 fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
@@ -775,6 +829,14 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
                 cfg.quiesce.command_timeout_secs
             ),
             Some("Set 'quiesce.command_timeout_secs' to at least 10 (default: 300).".to_string()),
+        );
+    }
+
+    if cfg.hooks.timeout_secs < 5 {
+        report.push_error(
+            "hooks.timeout_secs",
+            format!("must be >= 5 seconds (got {})", cfg.hooks.timeout_secs),
+            Some("Set 'hooks.timeout_secs' to at least 5 (default: 60).".to_string()),
         );
     }
 
@@ -853,6 +915,22 @@ fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut Validatio
             "Homebrew services are configured on Linux and will be ignored",
             Some(
                 "Move Linux services to 'quiesce.stop_openrc_services' or clear 'stop_brew_services'."
+                    .to_string(),
+            ),
+        );
+    }
+
+    // Item 4a: Stopping services during direct-cloud uploads can cause multi-hour downtime
+    if cfg.repository.storage_mode == StorageMode::DirectCloud
+        && (!cfg.quiesce.stop_openrc_services.is_empty()
+            || !cfg.quiesce.stop_brew_services.is_empty()
+            || !cfg.quiesce.stop_docker_containers.is_empty())
+    {
+        report.push_warn(
+            "quiesce",
+            "stopping services or containers in storage_mode = 'direct-cloud' keeps them stopped during the entire cloud upload, which may cause multi-hour downtime",
+            Some(
+                "Prefer 'before_stop' logical [[quiesce.db_dumps]] without stopping services, or switch to 'storage_mode = \"local-mirror\"'."
                     .to_string(),
             ),
         );
@@ -1134,7 +1212,8 @@ extra_excludes = []                       # Additional exclude globs or paths
 exclude_docker_overlay2 = false           # Set true to skip re-pullable Docker image layers
 export_docker_volumes = "auto"            # "auto" | "always" | "never"
 exclude_docker_volumes = []               # Named Docker volumes to skip during tar export
-min_free_space_gib = 20                   # Minimum free space threshold for local repo partition
+docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
+min_free_space_gib = 20                   # Minimum free space threshold for local repo & meta_dir
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -1146,6 +1225,8 @@ pack_size_mib = 64                        # 4..=128 (recommended: 64 or 128)
 compression = "auto"                      # "auto" | "off" | "max"
 prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
+auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
 
 [repository.retention]
 keep_last = 4
@@ -1156,7 +1237,7 @@ keep_monthly = 1
 enabled = true
 mount_root = "/mnt/clouddrive"
 target_repo = "/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
-verify_mode = "sha256"                    # "size" | "sha256"
+verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
@@ -1178,6 +1259,7 @@ command_timeout_secs = 300
 [hooks]
 on_success_cmd = ""
 on_failure_cmd = ""
+timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
 "#;
 
 const EXAMPLE_MACOS_TOML: &str = r#"# alpine-vault configuration template for macOS
@@ -1193,6 +1275,7 @@ extra_excludes = []                       # Additional exclude globs or paths
 exclude_docker_overlay2 = false
 export_docker_volumes = "auto"            # "auto" exports Docker named volumes as tar on macOS
 exclude_docker_volumes = []
+docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
 min_free_space_gib = 20
 
 [repository]
@@ -1205,6 +1288,8 @@ pack_size_mib = 64                        # 4..=128
 compression = "auto"                      # "auto" | "off" | "max"
 prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
+auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
 
 [repository.retention]
 keep_last = 4
@@ -1215,7 +1300,7 @@ keep_monthly = 1
 enabled = true
 mount_root = "/Volumes/CloudDrive"
 target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
-verify_mode = "sha256"                    # "size" | "sha256"
+verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
@@ -1237,6 +1322,7 @@ command_timeout_secs = 300
 [hooks]
 on_success_cmd = ""
 on_failure_cmd = ""
+timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
 "#;
 
 #[cfg(test)]
@@ -1273,10 +1359,13 @@ stop_docker_containers = ["redis"]
         assert!(report.is_ok(true), "unexpected diagnostics: {}", report.format_human());
         let cfg = cfg.expect("config should parse");
         assert_eq!(cfg.backup.mode, BackupMode::FullSystem);
+        assert_eq!(cfg.backup.docker_helper_image, "alpine:latest");
         assert_eq!(cfg.backup.min_free_space_gib, 20);
         assert_eq!(cfg.repository.pack_size_mib, 64);
         assert_eq!(cfg.repository.compression, CompressionMode::Auto);
         assert_eq!(cfg.repository.compression.as_str(), "auto");
+        assert!(cfg.repository.allow_partial_backup);
+        assert!(cfg.repository.auto_prune);
         assert_eq!(cfg.repository.retention.keep_last, 4);
         assert_eq!(cfg.repository.retention.keep_weekly, 4);
         assert_eq!(cfg.repository.retention.keep_monthly, 1);
@@ -1284,6 +1373,7 @@ stop_docker_containers = ["redis"]
         assert_eq!(cfg.cloud.max_retries, 3);
         assert_eq!(cfg.cloud.io_timeout_secs, 60);
         assert_eq!(cfg.quiesce.command_timeout_secs, 300);
+        assert_eq!(cfg.hooks.timeout_secs, 60);
         assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");
         assert!(!cfg.should_export_docker_volumes(TargetOs::Alpine));
         assert!(cfg.should_export_docker_volumes(TargetOs::MacOs));
@@ -1395,6 +1485,7 @@ storage_mode = "direct-cloud"
 meta_dir = "/var/backups/alpine-vault/meta"
 cache_dir = "/var/cache/alpine-vault"
 password_file = "/etc/alpine-vault/restic.key"
+auto_prune = false
 
 [cloud]
 enabled = true
@@ -1405,6 +1496,63 @@ target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
         assert!(report2.is_ok(true), "{}", report2.format_human());
         let cfg = cfg.unwrap();
         assert_eq!(cfg.active_repo_path(), "/mnt/clouddrive/BaiduNetdisk/repo");
+    }
+
+    #[test]
+    fn test_direct_cloud_warns_on_auto_prune_and_quiesce_stops_and_validates_new_fields() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+docker_helper_image = "alpine:latest"
+
+[repository]
+storage_mode = "direct-cloud"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+
+[quiesce]
+stop_docker_containers = ["postgres"]
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(!report.has_errors(), "{}", report.format_human());
+        assert!(report.is_ok(false));
+        assert!(!report.is_ok(true));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warn && d.field == "repository.auto_prune"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warn && d.field == "quiesce"
+        }));
+
+        // Invalid docker_helper_image (whitespace) and hooks.timeout_secs < 5 -> ERROR
+        let bad_toml = r#"
+[backup]
+mode = "full-system"
+docker_helper_image = "alpine latest"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[hooks]
+timeout_secs = 2
+"#;
+        let (_, bad_report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        assert!(bad_report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error && d.field == "backup.docker_helper_image"
+        }));
+        assert!(bad_report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error && d.field == "hooks.timeout_secs"
+        }));
     }
 
     #[test]

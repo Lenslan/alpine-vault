@@ -417,6 +417,16 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             }
         }
 
+        // Strip internal `com.docker.compose.*` labels so `docker compose up` does not
+        // inherit stale project/config/hash metadata from the original host.
+        let filtered_labels: BTreeMap<String, String> = c
+            .config
+            .labels
+            .iter()
+            .filter(|(k, _)| !k.starts_with("com.docker.compose."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
         let service = ComposeService {
             image: c.config.image.clone(),
             container_name: (!raw_name.is_empty()).then(|| raw_name.to_string()),
@@ -435,7 +445,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             cap_add: c.host_config.cap_add.clone(),
             devices: format_devices(&c.host_config.devices),
             extra_hosts: c.host_config.extra_hosts.clone(),
-            labels: c.config.labels.clone(),
+            labels: filtered_labels,
         };
 
         compose.services.insert(service_name, service);
@@ -492,13 +502,24 @@ pub(crate) fn sanitize_archive_stem(name: &str) -> String {
 }
 
 /// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
-/// `.tar` archive into `out_dir` using an ephemeral `alpine` container.
+/// `.tar` archive into `out_dir` using an ephemeral helper container image (`helper_image`,
+/// falling back to `"alpine:latest"` when blank).
 pub fn export_named_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
     exclude: &[String],
     out_dir: &Path,
+    helper_image: &str,
 ) -> Result<Vec<PathBuf>> {
+    let image = {
+        let trimmed = helper_image.trim();
+        if trimmed.is_empty() {
+            "alpine:latest"
+        } else {
+            trimmed
+        }
+    };
+
     fs::create_dir_all(out_dir).with_context(|| {
         format!(
             "failed to create volume export directory '{}'",
@@ -539,7 +560,7 @@ pub fn export_named_volumes(
             &format!("{vol_trimmed}:/src:ro"),
             "-v",
             &format!("{out_dir_str}:/dst"),
-            "alpine",
+            image,
             "tar",
             "-cf",
             &format!("/dst/{tar_filename}"),
@@ -644,7 +665,9 @@ mod tests {
               "WorkingDir": "",
               "User": "",
               "Labels": {
+                "app": "web",
                 "com.docker.compose.project": "myapp",
+                "com.docker.compose.service": "db",
                 "com.docker.compose.project.config_files": "/srv/myapp/docker-compose.yml, /srv/myapp/docker-compose.override.yml"
               }
             },
@@ -759,6 +782,13 @@ mod tests {
             ]
         );
         assert_eq!(pg.networks, vec!["myapp_default"]);
+        // com.docker.compose.* labels must be stripped while non-compose labels remain.
+        assert_eq!(pg.labels.get("app").map(String::as_str), Some("web"));
+        assert!(!pg
+            .labels
+            .keys()
+            .any(|k| k.starts_with("com.docker.compose.")));
+        assert!(!generated.compose_yaml.contains("com.docker.compose."));
 
         let exporter = parsed
             .services
@@ -902,8 +932,14 @@ mod tests {
         ];
         let exclude = vec!["cache_scratch".to_string()];
 
-        let exported =
-            export_named_volumes(&mock, &volumes, &exclude, &out_dir).expect("export volumes");
+        let exported = export_named_volumes(
+            &mock,
+            &volumes,
+            &exclude,
+            &out_dir,
+            "registry.local/alpine:3.20",
+        )
+        .expect("export volumes");
 
         assert!(out_dir.exists());
         assert_eq!(
@@ -919,15 +955,32 @@ mod tests {
         assert_eq!(calls[0].program, "docker");
         assert!(calls[0].args.contains(&"pg_data:/src:ro".to_string()));
         assert!(calls[0].args.contains(&expected_dst_mount));
+        assert!(calls[0]
+            .args
+            .contains(&"registry.local/alpine:3.20".to_string()));
         assert!(calls[0].args.contains(&"/dst/pg_data.tar".to_string()));
         assert!(calls[1].args.contains(&"redis_data:/src:ro".to_string()));
         assert!(calls[1].args.contains(&"/dst/redis_data.tar".to_string()));
 
+        // Blank helper image falls back to "alpine:latest"
+        let fallback_mock = MockRunner::new();
+        export_named_volumes(&fallback_mock, &["pg_data".to_string()], &[], &out_dir, "   ")
+            .expect("blank helper image should fall back to alpine:latest");
+        assert!(fallback_mock.calls()[0]
+            .args
+            .contains(&"alpine:latest".to_string()));
+
         // Non-zero exit from docker returns error.
         let failing = MockRunner::new();
         failing.push_response("docker", CommandOutput::err(1, "volume not found"));
-        let err = export_named_volumes(&failing, &["bad_vol".to_string()], &[], &out_dir)
-            .expect_err("non-zero docker exit should fail");
+        let err = export_named_volumes(
+            &failing,
+            &["bad_vol".to_string()],
+            &[],
+            &out_dir,
+            "alpine:latest",
+        )
+        .expect_err("non-zero docker exit should fail");
         assert!(err.to_string().contains("bad_vol"));
         assert!(err.to_string().contains("volume not found"));
     }
@@ -948,8 +1001,14 @@ mod tests {
             "a..b",
             "has space",
         ] {
-            let err = export_named_volumes(&mock, &[invalid.to_string()], &[], &out_dir)
-                .expect_err(&format!("expected invalid volume name '{invalid}' to fail"));
+            let err = export_named_volumes(
+                &mock,
+                &[invalid.to_string()],
+                &[],
+                &out_dir,
+                "alpine:latest",
+            )
+            .expect_err(&format!("expected invalid volume name '{invalid}' to fail"));
             assert!(
                 err.to_string().contains("invalid Docker volume name"),
                 "unexpected error for '{invalid}': {err}"
@@ -962,6 +1021,7 @@ mod tests {
             &["pg_data".to_string(), "pg_data".to_string()],
             &[],
             &out_dir,
+            "alpine:latest",
         )
         .expect_err("duplicate archive filename should fail");
         assert!(dup_err.to_string().contains("duplicate"));

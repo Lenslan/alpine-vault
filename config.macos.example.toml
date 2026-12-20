@@ -11,6 +11,7 @@ extra_excludes = []                       # Additional exclude globs or paths
 exclude_docker_overlay2 = false
 export_docker_volumes = "auto"            # "auto" exports Docker named volumes as tar on macOS
 exclude_docker_volumes = []
+docker_helper_image = "alpine:latest"     # Helper container image for Docker volume tar exports
 min_free_space_gib = 20
 
 [repository]
@@ -23,6 +24,8 @@ pack_size_mib = 64                        # 4..=128
 compression = "auto"                      # "auto" | "off" | "max"
 prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B|K|M|G|T>"
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
+allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
+auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
 
 [repository.retention]
 keep_last = 4
@@ -33,7 +36,7 @@ keep_monthly = 1
 enabled = true
 mount_root = "/Volumes/CloudDrive"
 target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
-verify_mode = "sha256"                    # "size" | "sha256"
+verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
@@ -55,3 +58,4 @@ command_timeout_secs = 300
 [hooks]
 on_success_cmd = ""
 on_failure_cmd = ""
+timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
