@@ -8,6 +8,7 @@ use serde_yaml::Value;
 use tracing::{info, warn};
 use walkdir::WalkDir;
 
+use crate::config::BackupMode;
 use crate::inventory::docker_compose::{sanitize_archive_stem, validate_docker_volume_name};
 use crate::inventory::{HostServicesInventory, Manifest};
 use crate::platform::{normalize_posix_path, TargetOs};
@@ -15,6 +16,7 @@ use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
 
 const DEFAULT_META_DIR: &str = "/var/backups/alpine-vault/meta";
+const DEFAULT_HELPER_IMAGE: &str = "alpine:latest";
 
 #[derive(Debug, Clone)]
 pub struct MacOsRestoreOptions {
@@ -26,6 +28,9 @@ pub struct MacOsRestoreOptions {
     pub force_amd64: bool,
     pub no_start: bool,
     pub dry_run: bool,
+    pub helper_image: String,
+    pub overwrite_volumes: bool,
+    pub extra_includes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,8 +280,119 @@ pub fn map_apk_to_brew(apk_world: &str) -> Vec<String> {
     formulae.into_iter().collect()
 }
 
+fn normalize_arch(arch: &str) -> &str {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64",
+        "x86_64" | "amd64" => "x86_64",
+        _ => arch.trim(),
+    }
+}
+
+fn is_cross_arch(snapshot_arch: &str, host_arch: &str) -> bool {
+    let snap = snapshot_arch.trim();
+    let host = host_arch.trim();
+    if snap.is_empty() || host.is_empty() || snap.eq_ignore_ascii_case("unknown") {
+        return false;
+    }
+    !normalize_arch(snap).eq_ignore_ascii_case(normalize_arch(host))
+}
+
+fn is_bare_hex_image_id(s: &str) -> bool {
+    (s.len() == 12 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn looks_like_local_build_image(service_name: &str, image: &str) -> bool {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("sha256:")
+        || lower.starts_with("localhost/")
+        || lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1/")
+        || lower.starts_with("127.0.0.1:")
+    {
+        return true;
+    }
+
+    // Strip @digest and :tag from the repository reference
+    let without_digest = lower.split('@').next().unwrap_or(&lower);
+    let has_slash = without_digest.contains('/');
+    if has_slash {
+        return false;
+    }
+
+    let repo_name = without_digest.split(':').next().unwrap_or(without_digest);
+    if is_bare_hex_image_id(repo_name) {
+        return true;
+    }
+
+    if repo_name == "local"
+        || repo_name.starts_with("local-")
+        || repo_name.starts_with("local_")
+        || repo_name.contains("-local")
+        || repo_name.contains("_local")
+        || repo_name.contains("_app")
+        || repo_name.ends_with("-app")
+        || repo_name.contains('_')
+    {
+        return true;
+    }
+
+    let svc_lower = service_name.trim().to_ascii_lowercase();
+    if !svc_lower.is_empty() {
+        let dash_suffix = format!("-{svc_lower}");
+        let under_suffix = format!("_{svc_lower}");
+        if (repo_name.ends_with(&dash_suffix) && repo_name.len() > dash_suffix.len())
+            || (repo_name.ends_with(&under_suffix) && repo_name.len() > under_suffix.len())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Inspects `services.<name>.image` entries in a Docker Compose YAML file and returns
+/// `(service_name, image)` pairs that appear to be locally built or unpullable from a
+/// public registry (e.g., `sha256:...`, `localhost/...`, `<project>-<service>`, `*_local`, `*_app`).
+pub fn detect_local_build_images(compose_yaml: &str) -> Vec<(String, String)> {
+    let Ok(doc) = serde_yaml::from_str::<Value>(compose_yaml) else {
+        return Vec::new();
+    };
+    let services_key = Value::String("services".to_string());
+    let image_key = Value::String("image".to_string());
+
+    let mut flagged = Vec::new();
+    if let Some(services_map) = doc
+        .as_mapping()
+        .and_then(|m| m.get(&services_key))
+        .and_then(Value::as_mapping)
+    {
+        for (svc_key, svc_val) in services_map {
+            let Some(svc_name) = svc_key.as_str() else {
+                continue;
+            };
+            let Some(image) = svc_val
+                .as_mapping()
+                .and_then(|m| m.get(&image_key))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if looks_like_local_build_image(svc_name, image) {
+                flagged.push((svc_name.to_string(), image.to_string()));
+            }
+        }
+    }
+
+    flagged
+}
+
 /// Generates `MIGRATION_REPORT.md` adapted automatically to `manifest.source_os`
 /// (Alpine/Linux migration checklist vs macOS Homebrew one-click restore).
+#[allow(clippy::too_many_arguments)]
 pub fn generate_migration_report(
     manifest: &Manifest,
     dest: &Path,
@@ -284,6 +400,8 @@ pub fn generate_migration_report(
     imported_volumes: &[String],
     apk_world: Option<&str>,
     host_services_json: Option<&str>,
+    host_arch: Option<&str>,
+    local_build_images: &[(String, String)],
 ) -> String {
     let dest_str = path_to_posix_clean(dest);
     let fs_root = format!("{dest_str}/fs");
@@ -301,14 +419,51 @@ pub fn generate_migration_report(
     let _ = writeln!(md, "## Source OS & Architecture\n");
     let _ = writeln!(md, "- **Source OS**: `{}`", manifest.source_os.as_str());
     let _ = writeln!(md, "- **Source Architecture**: `{}`", manifest.arch);
+    if let Some(h_arch) = host_arch.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(md, "- **Target Host Architecture**: `{h_arch}`");
+    }
     let _ = writeln!(md, "- **Backup Mode**: `{:?}`", manifest.backup_mode);
     let _ = writeln!(md, "- **Snapshot Created At**: `{}`", manifest.created_at);
     let _ = writeln!(md, "- **Schema Version**: `{}`\n", manifest.schema_version);
+
+    // Prominent cross-architecture database warning when snapshot arch differs from target host arch
+    if let Some(h_arch) = host_arch.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_cross_arch(&manifest.arch, h_arch) {
+            let _ = writeln!(md, "## Cross-Architecture Database Warning\n");
+            let _ = writeln!(
+                md,
+                "> **WARNING**: This snapshot was captured on `{}` and is being restored onto `{h_arch}`.",
+                manifest.arch
+            );
+            let _ = writeln!(
+                md,
+                "> **DO NOT** mount `{}` PostgreSQL or MariaDB/MySQL physical binary volumes directly on native `{h_arch}` database images: glibc collation and binary alignment differences can corrupt indexes or prevent startup.",
+                manifest.arch
+            );
+            let _ = writeln!(md, ">");
+            let _ = writeln!(
+                md,
+                "> **Recommended recovery**: Initialize fresh `{h_arch}` database containers with empty volumes and import logical SQL dumps from `{db_dumps_dir}/*.sql`.\n"
+            );
+        }
+    }
 
     // 2. Restored Files Root
     let _ = writeln!(md, "## Restored Files Root\n");
     let _ = writeln!(md, "- **Restored Filesystem Root**: `{fs_root}`");
     let _ = writeln!(md, "- **Restored Metadata Directory**: `{meta_root}`\n");
+
+    if manifest.source_os.is_linux() {
+        let _ = writeln!(md, "### macOS APFS Case-Insensitivity & Linux Extraction Note\n");
+        let _ = writeln!(
+            md,
+            "- **APFS Case-Insensitivity**: macOS APFS is case-insensitive by default. Linux directories (such as `/etc`, `/srv`, `/opt`, `/var/www`, or `/home`) containing files that differ only in letter case can overwrite each other on a case-insensitive APFS volume. If your workload depends on case-sensitive Linux filenames, restore into a case-sensitive APFS volume."
+        );
+        let _ = writeln!(
+            md,
+            "- **Non-Root `/etc` Safety**: Root-only shadow files (`/etc/shadow`, `/etc/gshadow`, `/etc/shadow-`, `/etc/gshadow-`) were excluded during selective extraction so non-root restores on macOS complete without permission errors.\n"
+        );
+    }
 
     // 3. Extracted Paths & Bind-Mount Mapping
     let _ = writeln!(md, "## Extracted Paths & Bind-Mount Mapping\n");
@@ -370,6 +525,25 @@ pub fn generate_migration_report(
         );
         for vol in &manifest.named_volumes {
             let _ = writeln!(md, "- `{vol}`");
+        }
+        let _ = writeln!(md);
+    }
+
+    if !local_build_images.is_empty() {
+        let _ = writeln!(md, "### Locally Built / Unpullable Container Images\n");
+        let _ = writeln!(
+            md,
+            "The following service image(s) look locally built and may fail with `pull access denied` during `docker compose up -d`. Rebuild them with `docker compose build` from the original project directory before starting:\n"
+        );
+        for (svc, img) in local_build_images {
+            let _ = writeln!(md, "- Service `{svc}`: `{img}`");
+        }
+        if !manifest.compose_file_paths.is_empty() {
+            let _ = writeln!(md, "\nOriginal compose file(s) to rebuild from:");
+            for p in &manifest.compose_file_paths {
+                let mapped = join_fs_root_and_bind(&fs_root, p);
+                let _ = writeln!(md, "- `{p}` (restored under `{mapped}`)");
+            }
         }
         let _ = writeln!(md);
     }
@@ -556,43 +730,104 @@ fn locate_staged_meta_root(stage: &Path, meta_dir_posix: &str) -> Option<PathBuf
     }
 }
 
-/// Fast-path stages ONLY the small metadata files from `opts.meta_dir` (or `DEFAULT_META_DIR`)
-/// without running `restic ls` or extracting multi-GB `volume_archives`. Falls back to
-/// `restic ls` + `find_meta_dir_from_paths` only when the candidate path does not contain
-/// `manifest.json`.
+fn try_stage_small_metadata_candidate(
+    repo: &ResticRepo<'_>,
+    snapshot: &str,
+    candidate: &str,
+    stage: &Path,
+    tried: &mut HashSet<String>,
+) -> Option<(String, PathBuf)> {
+    let norm = normalize_posix_path(candidate);
+    if norm.is_empty() || !tried.insert(norm.clone()) {
+        return None;
+    }
+    let includes = small_metadata_includes(&norm);
+    if repo.restore(snapshot, stage, &includes).is_ok() {
+        if let Some(root) = locate_staged_meta_root(stage, &norm) {
+            return Some((norm, root));
+        }
+    }
+    None
+}
+
+/// Fast-path stages ONLY the small metadata files without extracting multi-GB `volume_archives`,
+/// checking in priority order:
+/// 1. Explicit `opts.meta_dir`
+/// 2. Snapshot tag `meta_dir:<path>` (O(1) via `restic snapshots --json`)
+/// 3. Default `DEFAULT_META_DIR`
+/// 4. `restic find` for `manifest.json` + `system.json`
+/// 5. Final fallback: `restic ls` + `find_meta_dir_from_paths`
 fn stage_small_metadata(
     repo: &ResticRepo<'_>,
     opts: &MacOsRestoreOptions,
     stage: &Path,
 ) -> Result<(String, PathBuf)> {
-    let initial_candidate = opts
+    let mut tried = HashSet::new();
+
+    // 1. Explicit --meta-dir
+    if let Some(explicit) = opts
         .meta_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(normalize_posix_path)
-        .unwrap_or_else(|| DEFAULT_META_DIR.to_string());
-
-    let fast_includes = small_metadata_includes(&initial_candidate);
-    if repo
-        .restore(&opts.snapshot, stage, &fast_includes)
-        .is_ok()
     {
-        if let Some(root) = locate_staged_meta_root(stage, &initial_candidate) {
-            return Ok((initial_candidate, root));
+        if let Some(found) =
+            try_stage_small_metadata_candidate(repo, &opts.snapshot, explicit, stage, &mut tried)
+        {
+            return Ok(found);
         }
     }
 
-    // Fallback: inspect snapshot paths and require BOTH manifest.json and system.json.
+    // 2. O(1) snapshot tag `meta_dir:<path>`
+    if let Some(tagged) = repo.snapshot_meta_dir_tag(&opts.snapshot) {
+        if let Some(found) =
+            try_stage_small_metadata_candidate(repo, &opts.snapshot, &tagged, stage, &mut tried)
+        {
+            return Ok(found);
+        }
+    }
+
+    // 3. Default metadata directory
+    if let Some(found) = try_stage_small_metadata_candidate(
+        repo,
+        &opts.snapshot,
+        DEFAULT_META_DIR,
+        stage,
+        &mut tried,
+    ) {
+        return Ok(found);
+    }
+
+    // 4. Fast `restic find` for manifest.json + system.json
+    let mut found_paths = Vec::new();
+    if let Ok(manifest_matches) = repo.find_paths(&opts.snapshot, "manifest.json") {
+        found_paths.extend(manifest_matches);
+    }
+    if let Ok(system_matches) = repo.find_paths(&opts.snapshot, "system.json") {
+        found_paths.extend(system_matches);
+    }
+    if let Some(discovered_via_find) = find_meta_dir_from_paths(&found_paths) {
+        if let Some(found) = try_stage_small_metadata_candidate(
+            repo,
+            &opts.snapshot,
+            &discovered_via_find,
+            stage,
+            &mut tried,
+        ) {
+            return Ok(found);
+        }
+    }
+
+    // 5. Final fallback: inspect full snapshot paths requiring BOTH manifest.json and system.json.
     let paths = repo
         .ls_paths(&opts.snapshot)
         .context("failed to list snapshot paths while locating alpine-vault metadata")?;
     let Some(discovered) = find_meta_dir_from_paths(&paths) else {
         bail!(
             "could not find a metadata directory containing both `manifest.json` and `system.json` \
-             in snapshot '{}' (checked '{}' and `restic ls`)",
+             in snapshot '{}' (checked explicit meta_dir, snapshot tags, default '{}', `restic find`, and `restic ls`)",
             opts.snapshot,
-            initial_candidate
+            DEFAULT_META_DIR
         );
     };
 
@@ -663,7 +898,7 @@ fn move_dir_into_place(src: &Path, dst: &Path) -> Result<()> {
     copy_dir_recursive(src, dst)
 }
 
-fn build_selective_includes(manifest: &Manifest) -> Vec<String> {
+pub fn build_selective_includes(manifest: &Manifest, extra_includes: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut push_unique = |raw: &str| {
@@ -679,7 +914,16 @@ fn build_selective_includes(manifest: &Manifest) -> Vec<String> {
     for p in &manifest.include_paths {
         push_unique(p);
     }
+    for p in extra_includes {
+        push_unique(p);
+    }
     if manifest.source_os.is_linux() {
+        if manifest.backup_mode == BackupMode::FullSystem {
+            push_unique("/srv");
+            push_unique("/opt");
+            push_unique("/var/www");
+            push_unique("/home");
+        }
         push_unique("/var/lib/docker/volumes");
         push_unique("/etc");
     }
@@ -692,6 +936,8 @@ fn import_named_volumes(
     volumes: &[String],
     meta_dest: &Path,
     fs_root: &Path,
+    helper_image: &str,
+    overwrite_volumes: bool,
 ) -> Result<Vec<String>> {
     if volumes.is_empty() {
         return Ok(Vec::new());
@@ -706,6 +952,15 @@ fn import_named_volumes(
         return Ok(Vec::new());
     }
 
+    let helper = {
+        let trimmed = helper_image.trim();
+        if trimmed.is_empty() {
+            DEFAULT_HELPER_IMAGE
+        } else {
+            trimmed
+        }
+    };
+
     let archive_dir = meta_dest.join("docker").join("volume_archives");
     let mut imported = Vec::new();
 
@@ -716,15 +971,29 @@ fn import_named_volumes(
         }
         validate_docker_volume_name(vol)?;
 
-        let create_out = runner
-            .run(&CommandSpec::new("docker").args(["volume", "create", vol]))
-            .with_context(|| format!("failed to execute `docker volume create {vol}`"))?;
-        if !create_out.success() {
+        let volume_exists = runner
+            .run(&CommandSpec::new("docker").args(["volume", "inspect", vol]))
+            .map(|o| o.success())
+            .unwrap_or(false);
+
+        if volume_exists && !overwrite_volumes {
             bail!(
-                "docker volume create '{vol}' failed (exit {}): {}",
-                create_out.status_code,
-                create_out.stderr.trim()
+                "Docker volume '{vol}' already exists; refusing to mix restored data into an existing \
+                 volume (re-run with --overwrite-volumes to wipe and replace it)"
             );
+        }
+
+        if !volume_exists {
+            let create_out = runner
+                .run(&CommandSpec::new("docker").args(["volume", "create", vol]))
+                .with_context(|| format!("failed to execute `docker volume create {vol}`"))?;
+            if !create_out.success() {
+                bail!(
+                    "docker volume create '{vol}' failed (exit {}): {}",
+                    create_out.status_code,
+                    create_out.stderr.trim()
+                );
+            }
         }
 
         let safe_vol = sanitize_archive_stem(vol);
@@ -741,20 +1010,41 @@ fn import_named_volumes(
         if tar_path.is_file() {
             let src_dir = fs::canonicalize(&archive_dir).unwrap_or_else(|_| archive_dir.clone());
             let src_dir_str = src_dir.to_string_lossy().into_owned();
-            let spec = CommandSpec::new("docker").args([
-                "run",
-                "--rm",
-                "-v",
-                &format!("{vol}:/dst"),
-                "-v",
-                &format!("{src_dir_str}:/src:ro"),
-                "alpine",
-                "tar",
-                "-xf",
-                &format!("/src/{tar_name}"),
-                "-C",
-                "/dst",
-            ]);
+            let dst_mount = format!("{vol}:/dst");
+            let src_mount = format!("{src_dir_str}:/src:ro");
+            let spec = if volume_exists && overwrite_volumes {
+                let cmd_str = format!(
+                    "rm -rf /dst/* /dst/.[!.]* /dst/..?* && tar -xf /src/{tar_name} -C /dst"
+                );
+                CommandSpec::new("docker").args([
+                    "run",
+                    "--rm",
+                    "-v",
+                    &dst_mount,
+                    "-v",
+                    &src_mount,
+                    helper,
+                    "sh",
+                    "-c",
+                    &cmd_str,
+                ])
+            } else {
+                let tar_in_container = format!("/src/{tar_name}");
+                CommandSpec::new("docker").args([
+                    "run",
+                    "--rm",
+                    "-v",
+                    &dst_mount,
+                    "-v",
+                    &src_mount,
+                    helper,
+                    "tar",
+                    "-xf",
+                    &tar_in_container,
+                    "-C",
+                    "/dst",
+                ])
+            };
             let out = runner.run(&spec).with_context(|| {
                 format!("failed to import volume archive '{tar_name}' into '{vol}'")
             })?;
@@ -770,6 +1060,11 @@ fn import_named_volumes(
             let src_data =
                 fs::canonicalize(&host_vol_data).unwrap_or_else(|_| host_vol_data.clone());
             let src_data_str = src_data.to_string_lossy().into_owned();
+            let copy_cmd = if volume_exists && overwrite_volumes {
+                "rm -rf /dst/* /dst/.[!.]* /dst/..?* && cp -a /src/. /dst/"
+            } else {
+                "cp -a /src/. /dst/"
+            };
             let spec = CommandSpec::new("docker").args([
                 "run",
                 "--rm",
@@ -777,10 +1072,10 @@ fn import_named_volumes(
                 &format!("{vol}:/dst"),
                 "-v",
                 &format!("{src_data_str}:/src:ro"),
-                "alpine",
+                helper,
                 "sh",
                 "-c",
-                "cp -a /src/. /dst/",
+                copy_cmd,
             ]);
             let out = runner
                 .run(&spec)
@@ -853,7 +1148,7 @@ pub fn run_restore_macos(
         fs::read_to_string(staged_meta_root.join("docker").join("docker-compose.generated.yml"))
             .ok();
 
-    let includes = build_selective_includes(&manifest);
+    let includes = build_selective_includes(&manifest, &opts.extra_includes);
 
     // Detect cross-architecture migration (e.g. Alpine x86_64 -> Apple Silicon arm64).
     let host_arch = runner
@@ -864,21 +1159,32 @@ pub fn run_restore_macos(
         .unwrap_or_default();
 
     let mut compose_warnings = Vec::new();
-    if manifest.arch == "x86_64" && matches!(host_arch.as_str(), "arm64" | "aarch64") {
+    if is_cross_arch(&manifest.arch, &host_arch) {
         if opts.force_amd64 {
             if compose_src.is_some() {
-                compose_warnings.push(
-                    "cross-architecture migration (x86_64 -> arm64): injected `platform: linux/amd64` into compose services"
-                        .to_string(),
-                );
+                compose_warnings.push(format!(
+                    "cross-architecture migration ({} -> {}): injected `platform: linux/amd64` into compose services",
+                    manifest.arch, host_arch
+                ));
             }
         } else {
-            compose_warnings.push(
-                "cross-architecture migration detected (snapshot is x86_64, host is arm64): \
-                 re-run with `--force-amd64` if any container image lacks native arm64 support"
-                    .to_string(),
-            );
+            compose_warnings.push(format!(
+                "cross-architecture migration detected (snapshot is {}, host is {}): \
+                 re-run with `--force-amd64` if any container image lacks native {} support, \
+                 and prefer SQL dumps over mounting physical database volumes directly",
+                manifest.arch, host_arch, host_arch
+            ));
         }
+    }
+
+    let local_build_images = compose_src
+        .as_deref()
+        .map(detect_local_build_images)
+        .unwrap_or_default();
+    for (svc, img) in &local_build_images {
+        compose_warnings.push(format!(
+            "service '{svc}' uses locally built image '{img}' which may require `docker compose build`"
+        ));
     }
 
     let fs_root = dest.join("fs");
@@ -954,7 +1260,17 @@ pub fn run_restore_macos(
     drop(full_meta_stage);
 
     if !includes.is_empty() {
-        repo.restore(&opts.snapshot, &fs_root, &includes)
+        let excludes: Vec<String> = if manifest.source_os.is_linux() {
+            vec![
+                "/etc/shadow".to_string(),
+                "/etc/gshadow".to_string(),
+                "/etc/shadow-".to_string(),
+                "/etc/gshadow-".to_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+        repo.restore_with_excludes(&opts.snapshot, &fs_root, &includes, &excludes)
             .with_context(|| {
                 format!(
                     "failed to selectively restore {} path(s) into '{}'",
@@ -964,8 +1280,14 @@ pub fn run_restore_macos(
             })?;
     }
 
-    let imported_volumes =
-        import_named_volumes(runner, &manifest.named_volumes, &meta_dest, &fs_root)?;
+    let imported_volumes = import_named_volumes(
+        runner,
+        &manifest.named_volumes,
+        &meta_dest,
+        &fs_root,
+        &opts.helper_image,
+        opts.overwrite_volumes,
+    )?;
 
     if let (Some(ref compose_path), Some(ref yaml)) = (&planned_compose_path, &remapped_compose) {
         fs::write(compose_path, yaml).with_context(|| {
@@ -985,6 +1307,8 @@ pub fn run_restore_macos(
         &imported_volumes,
         apk_world.as_deref(),
         host_services_json.as_deref(),
+        (!host_arch.is_empty()).then_some(host_arch.as_str()),
+        &local_build_images,
     );
     fs::write(&report_path, report_md)
         .with_context(|| format!("failed to write '{}'", report_path.display()))?;
@@ -1025,7 +1349,6 @@ pub fn run_restore_macos(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BackupMode;
     use crate::runner::{CommandOutput, MockRunner};
 
     #[test]
@@ -1227,10 +1550,14 @@ git@community
             &["pg_data".into()],
             Some("nginx>=1.26\nnodejs\npostgresql16\n"),
             Some(&alpine_services),
+            Some("arm64"),
+            &[],
         );
 
         assert!(alpine_report.contains("Alpine Native Services & Packages Migration"));
         assert!(!alpine_report.contains("Homebrew One-Click Restore"));
+        assert!(alpine_report.contains("APFS"));
+        assert!(alpine_report.contains("Cross-Architecture Database Warning"));
         assert!(alpine_report.contains("/Users/alice/restore/fs/etc"));
         assert!(alpine_report.contains("/srv/app` -> `/Users/alice/restore/fs/srv/app"));
         assert!(alpine_report.contains("brew install nginx node postgresql"));
@@ -1272,10 +1599,13 @@ git@community
             &["redis_data".into()],
             None,
             Some(&macos_services),
+            Some("arm64"),
+            &[],
         );
 
         assert!(macos_report.contains("Homebrew One-Click Restore"));
         assert!(!macos_report.contains("Alpine Native Services & Packages Migration"));
+        assert!(!macos_report.contains("Cross-Architecture Database Warning"));
         assert!(macos_report.contains("brew bundle --file=\"/Users/alice/restore/meta/Brewfile\""));
         assert!(macos_report.contains("brew services start postgresql@16"));
         assert!(macos_report.contains("brew services start redis"));
@@ -1419,6 +1749,9 @@ services:
                 force_amd64: true,
                 no_start: false,
                 dry_run: true,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                extra_includes: vec![],
             },
         )
         .unwrap();
@@ -1441,6 +1774,14 @@ services:
         let fail_up_inner = MockRunner::new();
         fail_up_inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
         fail_up_inner.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        fail_up_inner.push_response(
+            "docker volume inspect tar_vol",
+            CommandOutput::err(1, "Error: No such volume: tar_vol"),
+        );
+        fail_up_inner.push_response(
+            "docker volume inspect fs_vol",
+            CommandOutput::err(1, "Error: No such volume: fs_vol"),
+        );
         fail_up_inner.push_response(
             format!(
                 "docker compose -f {} up -d",
@@ -1467,6 +1808,9 @@ services:
                 force_amd64: true,
                 no_start: false,
                 dry_run: false,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                extra_includes: vec![],
             },
         )
         .unwrap_err();
@@ -1481,11 +1825,20 @@ services:
             .iter()
             .all(|c| !(c.program == "restic" && c.args.first().map(String::as_str) == Some("ls"))));
 
-        // 3. Successful real run verifies tar import, _data fallback import, and compose startup
+        // 3. Successful real run verifies custom helper_image, tar import, _data fallback import,
+        //    shadow file excludes for Linux source, and compose startup
         let real_dest = dir.path().join("real_dest");
         let real_inner = MockRunner::new();
         real_inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
         real_inner.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        real_inner.push_response(
+            "docker volume inspect tar_vol",
+            CommandOutput::err(1, "Error: No such volume: tar_vol"),
+        );
+        real_inner.push_response(
+            "docker volume inspect fs_vol",
+            CommandOutput::err(1, "Error: No such volume: fs_vol"),
+        );
         let real_runner = MacOsRestoreMockRunner {
             inner: real_inner.clone(),
             manifest,
@@ -1505,6 +1858,9 @@ services:
                 force_amd64: true,
                 no_start: false,
                 dry_run: false,
+                helper_image: "registry.local/alpine:3.20".into(),
+                overwrite_volumes: false,
+                extra_includes: vec!["/data/extra".into()],
             },
         )
         .unwrap();
@@ -1521,14 +1877,221 @@ services:
         assert!(real_dest.join("meta/manifest.json").is_file());
 
         let calls = real_inner.calls();
-        assert!(calls
-            .iter()
-            .any(|c| c.program == "docker" && c.args.contains(&"tar".to_string())));
-        assert!(calls
-            .iter()
-            .any(|c| c.program == "docker" && c.args.contains(&"cp -a /src/. /dst/".to_string())));
+        assert!(calls.iter().any(|c| {
+            c.program == "docker"
+                && c.args.contains(&"registry.local/alpine:3.20".to_string())
+                && c.args.contains(&"tar".to_string())
+        }));
+        assert!(calls.iter().any(|c| {
+            c.program == "docker"
+                && c.args.contains(&"registry.local/alpine:3.20".to_string())
+                && c.args.contains(&"cp -a /src/. /dst/".to_string())
+        }));
+        assert!(calls.iter().any(|c| {
+            c.program == "restic"
+                && c.args.contains(&"--exclude".to_string())
+                && c.args.contains(&"/etc/shadow".to_string())
+        }));
         assert!(calls
             .iter()
             .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("compose")));
+    }
+
+    #[test]
+    fn test_import_named_volumes_refuses_existing_without_overwrite_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("pg_data.tar"), b"fake-tar").unwrap();
+
+        // 1. Existing volume without --overwrite-volumes MUST fail cleanly before touching data
+        let mock_refuse = MockRunner::new();
+        mock_refuse.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock_refuse.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+
+        let err = import_named_volumes(
+            &mock_refuse,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "alpine:latest",
+            false,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("already exists") && msg.contains("--overwrite-volumes"),
+            "unexpected error: {msg}"
+        );
+        // Must not run `docker run` when refusing
+        assert!(mock_refuse
+            .calls()
+            .iter()
+            .all(|c| !(c.program == "docker" && c.args.first().map(String::as_str) == Some("run"))));
+
+        // 2. Existing volume WITH --overwrite-volumes wipes /dst before extracting tar
+        let mock_overwrite = MockRunner::new();
+        mock_overwrite.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock_overwrite.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+
+        let imported = import_named_volumes(
+            &mock_overwrite,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "my-mirror/alpine:3.20",
+            true,
+        )
+        .unwrap();
+        assert_eq!(imported, vec!["pg_data".to_string()]);
+        let calls = mock_overwrite.calls();
+        assert!(calls.iter().any(|c| {
+            c.program == "docker"
+                && c.args.contains(&"my-mirror/alpine:3.20".to_string())
+                && c.args
+                    .iter()
+                    .any(|a| a.contains("rm -rf /dst/*") && a.contains("tar -xf /src/pg_data.tar -C /dst"))
+        }));
+    }
+
+    #[test]
+    fn test_build_selective_includes_adds_app_dirs_for_alpine_full_system_and_extra_includes() {
+        let alpine_full = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-19T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec![],
+            bind_mount_sources: vec!["/srv/app".into()],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+        };
+
+        let includes = build_selective_includes(
+            &alpine_full,
+            &["/var/custom".to_string(), "/srv/app/".to_string()],
+        );
+        for expected in [
+            "/srv/app",
+            "/var/custom",
+            "/srv",
+            "/opt",
+            "/var/www",
+            "/home",
+            "/var/lib/docker/volumes",
+            "/etc",
+        ] {
+            assert!(
+                includes.iter().any(|p| p == expected),
+                "expected '{expected}' in {includes:?}"
+            );
+        }
+        // Duplicates normalized and removed
+        assert_eq!(includes.iter().filter(|p| p.as_str() == "/srv/app").count(), 1);
+
+        // macOS snapshot must NOT auto-add Linux full-system dirs
+        let macos_manifest = Manifest {
+            source_os: TargetOs::MacOs,
+            backup_mode: BackupMode::Directories,
+            include_paths: vec!["/Users/alice/Projects".into()],
+            bind_mount_sources: vec![],
+            ..alpine_full
+        };
+        let mac_includes =
+            build_selective_includes(&macos_manifest, &["/Users/alice/Docs".to_string()]);
+        assert_eq!(
+            mac_includes,
+            vec![
+                "/Users/alice/Projects".to_string(),
+                "/Users/alice/Docs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_detect_local_build_images_and_cross_arch_db_warning_in_report() {
+        let compose_yaml = r#"
+services:
+  web:
+    image: nginx:1.27-alpine
+  db:
+    image: postgres:16-alpine
+  api:
+    image: myproj-api:latest
+  worker:
+    image: localhost/custom-worker:v2
+  legacy:
+    image: sha256:0123456789abcdef0123456789abcdef
+  frontend:
+    image: myapp_local:dev
+  registry_ok:
+    image: ghcr.io/org/service-api:1.2.3
+"#;
+
+        let local_imgs = detect_local_build_images(compose_yaml);
+        assert_eq!(
+            local_imgs,
+            vec![
+                ("api".to_string(), "myproj-api:latest".to_string()),
+                (
+                    "worker".to_string(),
+                    "localhost/custom-worker:v2".to_string()
+                ),
+                (
+                    "legacy".to_string(),
+                    "sha256:0123456789abcdef0123456789abcdef".to_string()
+                ),
+                ("frontend".to_string(), "myapp_local:dev".to_string()),
+            ]
+        );
+
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-19T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 4,
+            named_volumes: vec!["pg_data".into()],
+            bind_mount_sources: vec!["/srv/myproj".into()],
+            compose_file_paths: vec!["/srv/myproj/docker-compose.yml".into()],
+            has_brewfile: false,
+            db_dumps: vec!["pg_all.sql".into()],
+        };
+
+        let report = generate_migration_report(
+            &manifest,
+            Path::new("/Users/alice/restore"),
+            &[],
+            &["pg_data".into()],
+            None,
+            None,
+            Some("arm64"),
+            &local_imgs,
+        );
+
+        assert!(report.contains("Cross-Architecture Database Warning"));
+        assert!(report.contains("glibc collation"));
+        assert!(report.contains("meta/db_dumps/*.sql"));
+        assert!(report.contains("Locally Built / Unpullable Container Images"));
+        assert!(report.contains("docker compose build"));
+        assert!(report.contains("myproj-api:latest"));
+        assert!(report.contains("/srv/myproj/docker-compose.yml"));
+        assert!(report.contains("APFS"));
     }
 }

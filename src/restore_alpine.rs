@@ -149,11 +149,18 @@ pub fn rewrite_fstab_uuids(
     (output, notes)
 }
 
+fn is_root_device_token(val: &str) -> bool {
+    val.starts_with("UUID=")
+        || val.starts_with("PARTUUID=")
+        || val.starts_with("LABEL=")
+        || val.starts_with("/dev/")
+}
+
 fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
-    let mut rewritten = String::with_capacity(line.len() + new_root_uuid.len());
+    let mut rewritten = String::with_capacity(line.len() + new_root_uuid.len() + 16);
     let mut cursor = 0usize;
     let bytes = line.as_bytes();
-    let needle = "root=UUID=";
+    let needle = "root=";
 
     while let Some(rel_idx) = line[cursor..].find(needle) {
         let abs_idx = cursor + rel_idx;
@@ -161,13 +168,41 @@ fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
             || bytes[abs_idx - 1].is_ascii_whitespace()
             || matches!(bytes[abs_idx - 1], b'"' | b'\'' | b'=');
         let val_start = abs_idx + needle.len();
-        let val_end = line[val_start..]
+
+        if !valid_boundary {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let rest = &line[val_start..];
+        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner_start = val_start + 1;
+            if let Some(close_rel) = line[inner_start..].find(quote) {
+                let inner_end = inner_start + close_rel;
+                let inner = &line[inner_start..inner_end];
+                if !inner.contains(char::is_whitespace) && is_root_device_token(inner) {
+                    rewritten.push_str(&line[cursor..inner_start]);
+                    rewritten.push_str("UUID=");
+                    rewritten.push_str(new_root_uuid);
+                    cursor = inner_end;
+                    continue;
+                }
+            }
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let val_end = rest
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .map(|off| val_start + off)
             .unwrap_or(line.len());
+        let val = &line[val_start..val_end];
 
-        if valid_boundary {
-            rewritten.push_str(&line[cursor..val_start]);
+        if is_root_device_token(val) {
+            rewritten.push_str(&line[cursor..abs_idx]);
+            rewritten.push_str("root=UUID=");
             rewritten.push_str(new_root_uuid);
             cursor = val_end;
         } else {
@@ -179,8 +214,9 @@ fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
     rewritten
 }
 
-/// Replaces any `root=UUID=<token>` argument in `APPEND` lines of `extlinux.conf`
-/// with `root=UUID=<new_root_uuid>`, preserving all other lines and boot flags verbatim.
+/// Replaces any `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
+/// argument in `APPEND` lines of `extlinux.conf` with `root=UUID=<new_root_uuid>`, preserving
+/// all other lines and boot flags verbatim.
 pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
     let mut output = String::with_capacity(conf.len() + 64);
 
@@ -192,7 +228,7 @@ pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
             .next()
             .is_some_and(|kw| kw.eq_ignore_ascii_case("APPEND"));
 
-        if !is_append || !line.contains("root=UUID=") {
+        if !is_append || !line.contains("root=") {
             output.push_str(raw_line);
             continue;
         }
@@ -204,14 +240,15 @@ pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
     output
 }
 
-/// Rewrites `root=UUID=<token>` references in `/etc/update-extlinux.conf` (ignoring comments).
+/// Rewrites `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
+/// references in `/etc/update-extlinux.conf` (ignoring comments).
 pub fn rewrite_update_extlinux_conf_root_uuid(conf: &str, new_root_uuid: &str) -> String {
     let mut output = String::with_capacity(conf.len() + 64);
 
     for raw_line in conf.split_inclusive('\n') {
         let (line, ending) = split_line_and_ending(raw_line);
         let trimmed = line.trim_start();
-        if trimmed.starts_with('#') || !line.contains("root=UUID=") {
+        if trimmed.starts_with('#') || !line.contains("root=") {
             output.push_str(raw_line);
             continue;
         }
@@ -220,6 +257,37 @@ pub fn rewrite_update_extlinux_conf_root_uuid(conf: &str, new_root_uuid: &str) -
     }
 
     output
+}
+
+/// Parses `UUID="..."` or `UUID='...'` from BusyBox `blkid <dev>` output
+/// (e.g. `/dev/sda2: UUID="abcd-1234" TYPE="ext4"`), ignoring `PARTUUID=`.
+pub fn parse_busybox_blkid_uuid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let bytes = line.as_bytes();
+        let mut search_from = 0usize;
+        while let Some(rel) = line[search_from..].find("UUID=") {
+            let abs = search_from + rel;
+            let valid_boundary = abs == 0
+                || bytes[abs - 1].is_ascii_whitespace()
+                || bytes[abs - 1] == b':';
+            let after_eq = abs + "UUID=".len();
+            if valid_boundary {
+                let rest = &line[after_eq..];
+                let val = if let Some(quoted) = rest.strip_prefix('"') {
+                    quoted.split_once('"').map(|(v, _)| v)
+                } else if let Some(quoted) = rest.strip_prefix('\'') {
+                    quoted.split_once('\'').map(|(v, _)| v)
+                } else {
+                    rest.split_whitespace().next()
+                };
+                if let Some(uuid) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(uuid.to_string());
+                }
+            }
+            search_from = after_eq;
+        }
+    }
+    None
 }
 
 /// Parses `findmnt -rno TARGET,UUID` (or `TARGET,SOURCE`) output lines under `target_root`,
@@ -326,8 +394,9 @@ pub fn parse_proc_mounts_under(proc_mounts: &str, target_root: &str) -> HashMap<
     map
 }
 
-/// RAII guard that bind-mounts `/dev`, `/proc`, `/sys` (and UEFI `efivars` when applicable)
-/// into a chroot target and unmounts them in reverse order on drop.
+/// RAII guard that bind-mounts `/dev`, `/dev/pts` (when present), `/proc`, `/sys`,
+/// `/run` (when present), and UEFI `efivars` (when applicable) into a chroot target and
+/// unmounts them in reverse order on drop.
 pub struct ChrootMountGuard<'a> {
     runner: &'a dyn CommandRunner,
     mounted: Vec<PathBuf>,
@@ -340,9 +409,17 @@ impl<'a> ChrootMountGuard<'a> {
             mounted: Vec::new(),
         };
 
-        let mut mounts: Vec<(&str, &str)> = vec![("/dev", "dev"), ("/proc", "proc"), ("/sys", "sys")];
+        let mut mounts: Vec<(&str, &str)> = vec![("/dev", "dev")];
+        if Path::new("/dev/pts").exists() {
+            mounts.push(("/dev/pts", "dev/pts"));
+        }
+        mounts.push(("/proc", "proc"));
+        mounts.push(("/sys", "sys"));
         if is_uefi && Path::new("/sys/firmware/efi/efivars").exists() {
             mounts.push(("/sys/firmware/efi/efivars", "sys/firmware/efi/efivars"));
+        }
+        if Path::new("/run").exists() {
+            mounts.push(("/run", "run"));
         }
 
         for (src, rel_dst) in mounts {
@@ -354,13 +431,13 @@ impl<'a> ChrootMountGuard<'a> {
                 )
             })?;
             let dst_str = dst.to_string_lossy().into_owned();
-            let spec = CommandSpec::new("mount").args(["--bind", src, &dst_str]);
+            let spec = CommandSpec::new("mount").args(["-o", "bind", src, &dst_str]);
             let out = runner
                 .run(&spec)
-                .with_context(|| format!("failed to execute `mount --bind {src} {dst_str}`"))?;
+                .with_context(|| format!("failed to execute `mount -o bind {src} {dst_str}`"))?;
             if !out.success() {
                 bail!(
-                    "mount --bind {src} {dst_str} failed (exit {}): {}",
+                    "mount -o bind {src} {dst_str} failed (exit {}): {}",
                     out.status_code,
                     out.stderr.trim()
                 );
@@ -441,51 +518,99 @@ fn find_meta_dir_with_markers(paths: &[String]) -> Option<String> {
         .cloned()
 }
 
+fn try_restore_and_load_system_info(
+    repo: &ResticRepo<'_>,
+    snapshot: &str,
+    candidate_meta_dir: &str,
+    staging: &Path,
+) -> Result<Option<(SystemInfo, PathBuf)>> {
+    let norm_meta = normalize_posix_path(candidate_meta_dir);
+    if norm_meta.is_empty() {
+        return Ok(None);
+    }
+    if let Err(err) = repo.restore(snapshot, staging, std::slice::from_ref(&norm_meta)) {
+        warn!(
+            meta_dir = %norm_meta,
+            error = %err,
+            "metadata restore attempt failed; continuing discovery"
+        );
+        return Ok(None);
+    }
+
+    let candidate_dir = join_snapshot_rel_path(staging, &norm_meta);
+    let candidate_file = candidate_dir.join("system.json");
+    if candidate_file.is_file() {
+        let raw = fs::read_to_string(&candidate_file)
+            .with_context(|| format!("failed to read '{}'", candidate_file.display()))?;
+        let info: SystemInfo = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse '{}'", candidate_file.display()))?;
+        return Ok(Some((info, candidate_dir)));
+    }
+    let direct_file = staging.join("system.json");
+    if direct_file.is_file() {
+        let raw = fs::read_to_string(&direct_file)
+            .with_context(|| format!("failed to read '{}'", direct_file.display()))?;
+        let info: SystemInfo = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse '{}'", direct_file.display()))?;
+        return Ok(Some((info, staging.to_path_buf())));
+    }
+    Ok(None)
+}
+
 fn resolve_and_load_system_info(
     repo: &ResticRepo<'_>,
     snapshot: &str,
     meta_dir: &str,
     staging: &Path,
 ) -> Result<(SystemInfo, PathBuf)> {
+    let mut tried = BTreeSet::new();
+
+    // 1. Explicit meta_dir
     let trimmed_meta = meta_dir.trim();
     if !trimmed_meta.is_empty() {
-        let norm_meta = normalize_posix_path(trimmed_meta);
-        if let Err(err) = repo.restore(snapshot, staging, std::slice::from_ref(&norm_meta)) {
-            warn!(
-                meta_dir = %norm_meta,
-                error = %err,
-                "initial metadata restore failed; falling back to `restic ls` discovery"
-            );
-        } else {
-            let candidate_dir = join_snapshot_rel_path(staging, &norm_meta);
-            let candidate_file = candidate_dir.join("system.json");
-            if candidate_file.is_file() {
-                let raw = fs::read_to_string(&candidate_file).with_context(|| {
-                    format!("failed to read '{}'", candidate_file.display())
-                })?;
-                let info: SystemInfo = serde_json::from_str(&raw).with_context(|| {
-                    format!("failed to parse '{}'", candidate_file.display())
-                })?;
-                return Ok((info, candidate_dir));
-            }
-            let direct_file = staging.join("system.json");
-            if direct_file.is_file() {
-                let raw = fs::read_to_string(&direct_file)
-                    .with_context(|| format!("failed to read '{}'", direct_file.display()))?;
-                let info: SystemInfo = serde_json::from_str(&raw)
-                    .with_context(|| format!("failed to parse '{}'", direct_file.display()))?;
-                return Ok((info, staging.to_path_buf()));
+        let norm = normalize_posix_path(trimmed_meta);
+        if tried.insert(norm.clone()) {
+            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
+                return Ok(found);
             }
         }
     }
 
+    // 2. O(1) snapshot tag `meta_dir:<path>`
+    if let Some(tagged_meta) = repo.snapshot_meta_dir_tag(snapshot) {
+        let norm = normalize_posix_path(&tagged_meta);
+        if tried.insert(norm.clone()) {
+            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
+                return Ok(found);
+            }
+        }
+    }
+
+    // 3. Fast `restic find` for manifest.json + system.json
+    let mut found_paths = Vec::new();
+    if let Ok(manifest_matches) = repo.find_paths(snapshot, "manifest.json") {
+        found_paths.extend(manifest_matches);
+    }
+    if let Ok(system_matches) = repo.find_paths(snapshot, "system.json") {
+        found_paths.extend(system_matches);
+    }
+    if let Some(discovered_via_find) = find_meta_dir_with_markers(&found_paths) {
+        let norm = normalize_posix_path(&discovered_via_find);
+        if tried.insert(norm.clone()) {
+            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
+                return Ok(found);
+            }
+        }
+    }
+
+    // 4. Final fallback: `restic ls`
     let paths = repo
         .ls_paths(snapshot)
         .context("failed to list snapshot paths while searching for alpine-vault metadata")?;
     let Some(discovered_meta_dir) = find_meta_dir_with_markers(&paths) else {
         bail!(
             "could not find a metadata directory containing both `system.json` and `manifest.json` \
-             in snapshot '{snapshot}' (checked meta_dir '{meta_dir}' and `restic ls`)"
+             in snapshot '{snapshot}' (checked meta_dir '{meta_dir}', snapshot tags, `restic find`, and `restic ls`)"
         );
     };
 
@@ -522,13 +647,31 @@ fn resolve_missing_uuids_via_blkid(
         if uuids.contains_key(mountpoint) || !dev.starts_with("/dev/") {
             continue;
         }
-        if let Ok(blk) =
-            runner.run(&CommandSpec::new("blkid").args(["-s", "UUID", "-o", "value", dev]))
-        {
-            let uuid = blk.stdout.trim();
-            if blk.success() && !uuid.is_empty() {
-                uuids.insert(mountpoint.clone(), uuid.to_string());
-            }
+        let from_util_linux = runner
+            .run(&CommandSpec::new("blkid").args(["-s", "UUID", "-o", "value", dev]))
+            .ok()
+            .filter(|blk| blk.success())
+            .and_then(|blk| {
+                let trimmed = blk.stdout.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if !trimmed.contains('=') && !trimmed.contains(char::is_whitespace) {
+                    Some(trimmed.to_string())
+                } else {
+                    parse_busybox_blkid_uuid(trimmed)
+                }
+            });
+
+        let resolved = from_util_linux.or_else(|| {
+            runner
+                .run(&CommandSpec::new("blkid").arg(dev))
+                .ok()
+                .filter(|blk| blk.success())
+                .and_then(|blk| parse_busybox_blkid_uuid(&blk.stdout))
+        });
+
+        if let Some(uuid) = resolved {
+            uuids.insert(mountpoint.clone(), uuid);
         }
     }
 }
@@ -728,6 +871,23 @@ fn resolve_efi_chroot_path(opts: &AlpineRestoreOptions, canonical_target: &Path)
     }
 }
 
+/// RAII guard that removes a temporary disk-backed Restic cache directory on drop.
+struct TempDirCleanupGuard(PathBuf);
+
+impl Drop for TempDirCleanupGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            if let Err(err) = fs::remove_dir_all(&self.0) {
+                warn!(
+                    path = %self.0.display(),
+                    error = %err,
+                    "failed to remove temporary disk-backed Restic cache directory"
+                );
+            }
+        }
+    }
+}
+
 /// Performs a 1:1 full-disk Alpine Linux restore into a mounted target root filesystem,
 /// rewriting `/etc/fstab` UUIDs and repairing `mkinitfs` + GRUB/extlinux inside chroot.
 pub fn run_restore_alpine(
@@ -765,12 +925,22 @@ pub fn run_restore_alpine(
         )
     })?;
 
-    let repo = ResticRepo::new(runner, &opts.repo, &opts.password_file, None);
     let meta_staging =
         tempfile::tempdir().context("failed to create temporary metadata staging directory")?;
+    let meta_cache_dir = meta_staging.path().join("restic-cache");
+    let meta_repo = ResticRepo::new(
+        runner,
+        &opts.repo,
+        &opts.password_file,
+        Some(meta_cache_dir.to_string_lossy().into_owned()),
+    );
 
-    let (system_info, extracted_meta_dir) =
-        resolve_and_load_system_info(&repo, &opts.snapshot, &opts.meta_dir, meta_staging.path())?;
+    let (system_info, extracted_meta_dir) = resolve_and_load_system_info(
+        &meta_repo,
+        &opts.snapshot,
+        &opts.meta_dir,
+        meta_staging.path(),
+    )?;
 
     if system_info.source_os != TargetOs::Alpine {
         bail!(
@@ -809,6 +979,15 @@ pub fn run_restore_alpine(
         bail!(
             "restore target '{}' is not an active mountpoint; mount your target root partition first \
              to avoid extracting into Live ISO RAM tmpfs",
+            canonical_target.display()
+        );
+    }
+
+    if !mount_uuids.contains_key("/") {
+        bail!(
+            "could not determine root filesystem UUID for mounted target '{}'; refusing to proceed \
+             because skipping /etc/fstab and bootloader UUID rewriting would produce an unbootable \
+             system (install util-linux and blkid via `apk add util-linux blkid` and re-run)",
             canonical_target.display()
         );
     }
@@ -858,8 +1037,26 @@ pub fn run_restore_alpine(
         target = %canonical_target.display(),
         "restoring complete Alpine root filesystem"
     );
-    repo.restore(&opts.snapshot, &canonical_target, &[])
+    // Use a disk-backed cache directory on the mounted target filesystem to avoid exhausting
+    // Live ISO RAM tmpfs (/root/.cache/restic) during large restores.
+    let disk_cache_dir = canonical_target.join(".alpine-vault-restic-cache");
+    fs::create_dir_all(&disk_cache_dir).with_context(|| {
+        format!(
+            "failed to create disk-backed Restic cache directory '{}'",
+            disk_cache_dir.display()
+        )
+    })?;
+    let cache_guard = TempDirCleanupGuard(disk_cache_dir.clone());
+    let restore_repo = ResticRepo::new(
+        runner,
+        &opts.repo,
+        &opts.password_file,
+        Some(disk_cache_dir.to_string_lossy().into_owned()),
+    );
+    restore_repo
+        .restore(&opts.snapshot, &canonical_target, &[])
         .context("failed to restore root filesystem from Restic snapshot")?;
+    drop(cache_guard);
 
     // Recreate excluded virtual/runtime mountpoint directories.
     for rel in ["proc", "sys", "dev", "run", "tmp", "mnt", "media"] {
@@ -956,6 +1153,13 @@ pub fn run_restore_alpine(
                         "--bootloader-id=alpine",
                     ],
                 )?;
+                // Also install the fallback removable EFI binary (\EFI\BOOT\BOOTX64.EFI / BOOTAA64.EFI)
+                // so new motherboards, VMs, or UEFI firmware without NVRAM entries still boot cleanly.
+                run_checked_chroot(
+                    runner,
+                    &canonical_target,
+                    &["grub-install", &target_flag, &efi_flag, "--removable"],
+                )?;
                 run_checked_chroot(
                     runner,
                     &canonical_target,
@@ -1002,6 +1206,21 @@ pub fn run_restore_alpine(
                 if update_extlinux_conf.is_file() {
                     run_checked_chroot(runner, &canonical_target, &["update-extlinux"])?;
                 }
+
+                // Defense-in-depth: `update-extlinux` inside chroot may inspect the Live ISO's
+                // `/proc/mounts` and emit an incorrect root device. Re-apply `root=UUID=<new>`.
+                if let Some(root_uuid) = mount_uuids.get("/") {
+                    if extlinux_conf.is_file() {
+                        let regenerated = fs::read_to_string(&extlinux_conf).with_context(|| {
+                            format!("failed to read '{}'", extlinux_conf.display())
+                        })?;
+                        let updated = rewrite_extlinux_root_uuid(&regenerated, root_uuid);
+                        fs::write(&extlinux_conf, updated).with_context(|| {
+                            format!("failed to write '{}'", extlinux_conf.display())
+                        })?;
+                    }
+                }
+
                 run_checked_chroot(runner, &canonical_target, &["extlinux", "--install", "/boot"])?;
 
                 let mbr_bin = canonical_target
@@ -1232,28 +1451,130 @@ proc /mnt/target/proc proc rw 0 0
     }
 
     #[test]
+    fn test_parse_busybox_blkid_uuid() {
+        assert_eq!(
+            parse_busybox_blkid_uuid(r#"/dev/sda2: UUID="abcd-1234-ef56" TYPE="ext4""#).as_deref(),
+            Some("abcd-1234-ef56")
+        );
+        assert_eq!(
+            parse_busybox_blkid_uuid("/dev/nvme0n1p2: LABEL='root' UUID='9999-aaaa' TYPE='btrfs'")
+                .as_deref(),
+            Some("9999-aaaa")
+        );
+        // Must ignore PARTUUID= and extract real UUID=
+        assert_eq!(
+            parse_busybox_blkid_uuid(
+                r#"/dev/sda2: PARTUUID="1111-part" UUID="2222-real" TYPE="ext4""#
+            )
+            .as_deref(),
+            Some("2222-real")
+        );
+        // PARTUUID alone must not match UUID
+        assert_eq!(
+            parse_busybox_blkid_uuid(r#"/dev/sda2: PARTUUID="1111-part" TYPE="ext4""#),
+            None
+        );
+        assert_eq!(parse_busybox_blkid_uuid(""), None);
+
+        // Also verify BusyBox fallback in resolve_missing_uuids_via_blkid
+        let mock = MockRunner::new();
+        mock.push_response(
+            "blkid -s UUID -o value /dev/sda2",
+            CommandOutput::err(1, "blkid: unrecognized option: s"),
+        );
+        mock.push_response(
+            "blkid /dev/sda2",
+            CommandOutput::ok(r#"/dev/sda2: LABEL="root" UUID="busybox-uuid-42" TYPE="ext4""#),
+        );
+        let mut sources = HashMap::new();
+        sources.insert("/".to_string(), "/dev/sda2".to_string());
+        let mut uuids = HashMap::new();
+        resolve_missing_uuids_via_blkid(&mock, &sources, &mut uuids);
+        assert_eq!(uuids.get("/").map(String::as_str), Some("busybox-uuid-42"));
+    }
+
+    #[test]
+    fn test_rewrite_extlinux_replaces_dev_partuuid_label_and_uuid() {
+        let conf = "\
+LABEL devroot
+  APPEND root=/dev/sda2 modules=sd-mod,ext4 quiet rootfstype=ext4
+LABEL partuuidroot
+  APPEND root=PARTUUID=1111-2222-02 quiet
+LABEL labelroot
+  APPEND quiet root=LABEL=alpine_root modules=ext4
+LABEL uuidroot
+  APPEND root=UUID=old-uuid-0000 quiet
+";
+        let updated = rewrite_extlinux_root_uuid(conf, "fresh-uuid-7777");
+        assert!(updated.contains(
+            "  APPEND root=UUID=fresh-uuid-7777 modules=sd-mod,ext4 quiet rootfstype=ext4\n"
+        ));
+        assert!(updated.contains("  APPEND root=UUID=fresh-uuid-7777 quiet\n"));
+        assert!(updated.contains("  APPEND quiet root=UUID=fresh-uuid-7777 modules=ext4\n"));
+        assert!(!updated.contains("/dev/sda2"));
+        assert!(!updated.contains("PARTUUID=1111-2222-02"));
+        assert!(!updated.contains("LABEL=alpine_root"));
+        assert!(!updated.contains("old-uuid-0000"));
+
+        let update_conf = "\
+# root=/dev/sda2 commented out
+root=/dev/nvme0n1p2
+default_kernel_opts=\"quiet root=PARTUUID=abcd-01 rootfstype=ext4\"
+alt_opts=\"root=LABEL=sysroot\"
+quoted_root=\"/dev/sda2\"
+root=\"/dev/sda3\"
+";
+        let updated_ue = rewrite_update_extlinux_conf_root_uuid(update_conf, "fresh-uuid-7777");
+        assert!(updated_ue.contains("# root=/dev/sda2 commented out\n"));
+        assert!(updated_ue.contains("root=UUID=fresh-uuid-7777\n"));
+        assert!(updated_ue
+            .contains("default_kernel_opts=\"quiet root=UUID=fresh-uuid-7777 rootfstype=ext4\"\n"));
+        assert!(updated_ue.contains("alt_opts=\"root=UUID=fresh-uuid-7777\"\n"));
+        assert!(updated_ue.contains("quoted_root=\"/dev/sda2\"\n"));
+        assert!(updated_ue.contains("root=\"UUID=fresh-uuid-7777\"\n"));
+    }
+
+    #[test]
     fn test_chroot_mount_guard_unmounts_in_reverse_order() {
         let dir = tempfile::tempdir().unwrap();
         let mock = MockRunner::new();
 
+        let mut expected_srcs = vec!["/dev"];
+        if Path::new("/dev/pts").exists() {
+            expected_srcs.push("/dev/pts");
+        }
+        expected_srcs.push("/proc");
+        expected_srcs.push("/sys");
+        if Path::new("/run").exists() {
+            expected_srcs.push("/run");
+        }
+
         {
             let guard = ChrootMountGuard::mount(&mock, dir.path(), false).unwrap();
-            assert_eq!(guard.mounted_paths().len(), 3);
+            assert_eq!(guard.mounted_paths().len(), expected_srcs.len());
         }
 
         let calls = mock.calls();
-        assert_eq!(calls.len(), 6);
-        assert_eq!(calls[0].program, "mount");
-        assert_eq!(calls[0].args[0], "--bind");
-        assert_eq!(calls[0].args[1], "/dev");
-        assert_eq!(calls[1].args[1], "/proc");
-        assert_eq!(calls[2].args[1], "/sys");
-        assert_eq!(calls[3].program, "umount");
-        assert!(calls[3].args[0].ends_with("sys"));
-        assert_eq!(calls[4].program, "umount");
-        assert!(calls[4].args[0].ends_with("proc"));
-        assert_eq!(calls[5].program, "umount");
-        assert!(calls[5].args[0].ends_with("dev"));
+        let n = expected_srcs.len();
+        assert_eq!(calls.len(), n * 2);
+        for (i, src) in expected_srcs.iter().enumerate() {
+            assert_eq!(calls[i].program, "mount");
+            assert_eq!(calls[i].args[0], "-o");
+            assert_eq!(calls[i].args[1], "bind");
+            assert_eq!(calls[i].args[2], *src);
+        }
+        for (i, src) in expected_srcs.iter().rev().enumerate() {
+            let umount_call = &calls[n + i];
+            assert_eq!(umount_call.program, "umount");
+            let expected_suffix = src.trim_start_matches('/');
+            let normalized_arg = umount_call.args[0].replace('\\', "/");
+            assert!(
+                normalized_arg.ends_with(expected_suffix),
+                "expected umount arg '{}' to end with '{}'",
+                normalized_arg,
+                expected_suffix
+            );
+        }
     }
 
     /// Runner wrapper that materializes a synthetic `system.json` when `restic restore` is called
@@ -1268,7 +1589,7 @@ proc /mnt/target/proc proc rw 0 0
         fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
             let out = self.inner.run(spec)?;
             if spec.program == "restic"
-                && spec.args.first().map(String::as_str) == Some("restore")
+                && spec.args.iter().any(|a| a == "restore")
                 && out.success()
             {
                 if let Some(pos) = spec.args.iter().position(|a| a == "--target") {
@@ -1289,6 +1610,52 @@ proc /mnt/target/proc proc rw 0 0
         fn which(&self, program: &str) -> bool {
             self.inner.which(program)
         }
+    }
+
+    #[test]
+    fn test_run_restore_alpine_fails_when_root_uuid_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+
+        // Target passes `mountpoint -q`, but findmnt & blkid yield no UUID for `/`
+        let inner = MockRunner::new();
+        inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        inner.push_response("findmnt -rno TARGET,UUID", CommandOutput::err(1, "not found"));
+        inner.push_response("findmnt -rno TARGET,SOURCE", CommandOutput::err(1, "not found"));
+        // Default MockRunner returns exit 0 for `mountpoint -q <target>`, so mountpoint check passes!
+        let runner = RestoreMetaMockRunner {
+            inner,
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: None,
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+
+        let opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: pw_file.to_string_lossy().into_owned(),
+            target,
+            snapshot: "latest".into(),
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: None,
+            efi_dir: None,
+            skip_bootloader: true,
+            dry_run: false,
+            yes: true,
+        };
+
+        let err = run_restore_alpine(&runner, &opts).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("root filesystem UUID"), "unexpected error: {msg}");
+        assert!(msg.contains("apk add util-linux blkid"), "unexpected error: {msg}");
     }
 
     #[test]
@@ -1501,6 +1868,25 @@ proc /mnt/target/proc proc rw 0 0
             assert!(uefi_target.join(d).is_dir());
         }
         let uefi_calls = uefi_inner.calls();
+        // Verify full restore used disk-backed cache directory on target and cleaned it up after
+        assert!(uefi_calls.iter().any(|c| {
+            c.program == "restic"
+                && c.args.contains(&"--cache-dir".to_string())
+                && c.args
+                    .iter()
+                    .any(|a| a.contains(".alpine-vault-restic-cache"))
+                && c.args.contains(&"restore".to_string())
+        }));
+        assert!(
+            !uefi_target.join(".alpine-vault-restic-cache").exists(),
+            "disk-backed restic cache dir must be removed after restore"
+        );
+        // Verify chroot bind mounts used BusyBox-compatible `mount -o bind`
+        assert!(uefi_calls.iter().any(|c| {
+            c.program == "mount"
+                && c.args.first().map(String::as_str) == Some("-o")
+                && c.args.get(1).map(String::as_str) == Some("bind")
+        }));
         // Verify mkinitfs was called with each installed kernel release
         assert!(uefi_calls.iter().any(|c| {
             c.program == "chroot"
@@ -1517,6 +1903,14 @@ proc /mnt/target/proc proc rw 0 0
                 && c.args.contains(&"grub-install".to_string())
                 && c.args.contains(&"--target=arm64-efi".to_string())
                 && c.args.contains(&"--efi-directory=/boot/efi".to_string())
+                && c.args.contains(&"--bootloader-id=alpine".to_string())
+        }));
+        assert!(uefi_calls.iter().any(|c| {
+            c.program == "chroot"
+                && c.args.contains(&"grub-install".to_string())
+                && c.args.contains(&"--target=arm64-efi".to_string())
+                && c.args.contains(&"--efi-directory=/boot/efi".to_string())
+                && c.args.contains(&"--removable".to_string())
         }));
         assert!(uefi_calls
             .iter()

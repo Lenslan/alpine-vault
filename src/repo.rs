@@ -431,7 +431,43 @@ impl<'a> ResticRepo<'a> {
         Ok(paths)
     }
 
+    /// Looks up the `meta_dir:<path>` tag recorded on `snapshot` (or the last snapshot when
+    /// `snapshot == "latest"`), enabling O(1) metadata discovery without `restic ls`.
+    pub fn snapshot_meta_dir_tag(&self, snapshot: &str) -> Option<String> {
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            return None;
+        }
+        let snaps = self.snapshots().ok()?;
+        let matched = if snapshot.eq_ignore_ascii_case("latest") {
+            snaps.last()
+        } else {
+            snaps.iter().find(|s| {
+                s.id == snapshot
+                    || (!s.short_id.is_empty() && s.short_id == snapshot)
+                    || s.id.starts_with(snapshot)
+            })
+        }?;
+
+        matched.tags.iter().find_map(|tag| {
+            tag.strip_prefix("meta_dir:")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        })
+    }
+
     pub fn restore(&self, snapshot: &str, target: &Path, includes: &[String]) -> Result<()> {
+        self.restore_with_excludes(snapshot, target, includes, &[])
+    }
+
+    pub fn restore_with_excludes(
+        &self,
+        snapshot: &str,
+        target: &Path,
+        includes: &[String],
+        excludes: &[String],
+    ) -> Result<()> {
         let snapshot = snapshot.trim();
         if snapshot.is_empty() {
             bail!("restic restore requires a non-empty snapshot ID");
@@ -442,8 +478,11 @@ impl<'a> ResticRepo<'a> {
             .base_cmd()
             .stream_stderr(true)
             .args(["restore", "--target", &target_str]);
-        for inc in includes {
+        for inc in includes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--include", inc]);
+        }
+        for ex in excludes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cmd = cmd.args(["--exclude", ex]);
         }
         cmd = cmd.args(["--", snapshot]);
 
@@ -870,5 +909,77 @@ mod tests {
             "RESTIC_PASSWORD_FILE".to_string(),
             "/etc/alpine-vault/restic.key".to_string()
         )));
+    }
+
+    #[test]
+    fn test_restic_restore_with_excludes_and_snapshot_meta_dir_tag() {
+        let mock = MockRunner::new();
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+
+        let includes = vec!["/etc".to_string()];
+        let excludes = vec![
+            "/etc/shadow".to_string(),
+            "   ".to_string(),
+            "/etc/gshadow".to_string(),
+        ];
+        repo.restore_with_excludes("latest", Path::new("/tmp/out"), &includes, &excludes)
+            .unwrap();
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].args,
+            vec![
+                "restore",
+                "--target",
+                "/tmp/out",
+                "--include",
+                "/etc",
+                "--exclude",
+                "/etc/shadow",
+                "--exclude",
+                "/etc/gshadow",
+                "--",
+                "latest",
+            ]
+        );
+
+        let snaps_json = r#"[
+            {
+                "id": "aaaa111122223333",
+                "short_id": "aaaa1111",
+                "time": "2026-12-18T02:00:00Z",
+                "hostname": "host-a",
+                "paths": ["/"],
+                "tags": ["alpine-vault", "meta_dir:/opt/custom/meta"]
+            },
+            {
+                "id": "bbbb444455556666",
+                "short_id": "bbbb4444",
+                "time": "2026-12-19T02:00:00Z",
+                "hostname": "host-b",
+                "paths": ["/Users/alice"],
+                "tags": ["alpine-vault", "meta_dir:/Users/alice/.local/share/alpine-vault/meta"]
+            }
+        ]"#;
+        mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
+        mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
+        mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
+        mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
+
+        assert_eq!(
+            repo.snapshot_meta_dir_tag("latest").as_deref(),
+            Some("/Users/alice/.local/share/alpine-vault/meta")
+        );
+        assert_eq!(
+            repo.snapshot_meta_dir_tag("aaaa1111").as_deref(),
+            Some("/opt/custom/meta")
+        );
+        assert_eq!(
+            repo.snapshot_meta_dir_tag("aaaa111122223333").as_deref(),
+            Some("/opt/custom/meta")
+        );
+        assert_eq!(repo.snapshot_meta_dir_tag("nonexistent"), None);
+        assert_eq!(repo.snapshot_meta_dir_tag("   "), None);
     }
 }

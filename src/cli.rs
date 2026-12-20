@@ -258,6 +258,18 @@ pub enum Commands {
         /// Inspect snapshot metadata and preview restore plan without modifying destination or Docker
         #[arg(long)]
         dry_run: bool,
+
+        /// Helper container image used to import Docker named volumes
+        #[arg(long, default_value = "alpine:latest")]
+        helper_image: String,
+
+        /// Wipe and overwrite existing Docker named volumes instead of aborting
+        #[arg(long)]
+        overwrite_volumes: bool,
+
+        /// Additional snapshot paths to extract into `<dest>/fs` (repeatable)
+        #[arg(long = "include")]
+        extra_includes: Vec<String>,
     },
 }
 
@@ -463,6 +475,9 @@ pub(crate) fn execute_with_io(
             force_amd64,
             no_start,
             dry_run,
+            helper_image,
+            overwrite_volumes,
+            extra_includes,
         } => {
             let opts = MacOsRestoreOptions {
                 repo,
@@ -473,6 +488,9 @@ pub(crate) fn execute_with_io(
                 force_amd64,
                 no_start,
                 dry_run,
+                helper_image,
+                overwrite_volumes,
+                extra_includes,
             };
             let summary = restore_macos::run_restore_macos(runner, &opts)?;
             println!("{}", format_macos_restore_summary(&summary));
@@ -1085,6 +1103,13 @@ mod tests {
             "--force-amd64",
             "--no-start",
             "--dry-run",
+            "--helper-image",
+            "registry.local/alpine:3.20",
+            "--overwrite-volumes",
+            "--include",
+            "/srv/extra",
+            "--include",
+            "/opt/tools",
         ])
         .unwrap();
         match cli.command {
@@ -1097,6 +1122,9 @@ mod tests {
                 force_amd64,
                 no_start,
                 dry_run,
+                helper_image,
+                overwrite_volumes,
+                extra_includes,
             } => {
                 assert_eq!(repo, "/Volumes/CloudDrive/repo");
                 assert_eq!(password_file, "/Users/admin/restic.key");
@@ -1106,6 +1134,12 @@ mod tests {
                 assert!(force_amd64);
                 assert!(no_start);
                 assert!(dry_run);
+                assert_eq!(helper_image, "registry.local/alpine:3.20");
+                assert!(overwrite_volumes);
+                assert_eq!(
+                    extra_includes,
+                    vec!["/srv/extra".to_string(), "/opt/tools".to_string()]
+                );
             }
             _ => panic!("expected RestoreMacos"),
         }
