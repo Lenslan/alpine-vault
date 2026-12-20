@@ -107,8 +107,17 @@ alpine-vault backup
 # 仅执行本地备份、跳过云端同步
 alpine-vault backup --skip-sync
 
+# 跳过 Stage 5 保留策略清理与数据重打包（适合大仓库或 direct-cloud 延后维护）
+alpine-vault backup --skip-prune
+
 # 手动增量同步到 CloudDrive2
 alpine-vault sync
+
+# 对大小相同的远端既有文件补做 SHA-256 校验，发现损坏时自动重新上传修复
+alpine-vault sync --verify-existing
+
+# 清理因上次异常中断遗留的 Restic 仓库陈旧锁（对应 restic unlock）
+alpine-vault unlock
 
 # 6 项系统与云端快照对齐健康检查（支持 --json）
 alpine-vault doctor
@@ -120,7 +129,15 @@ alpine-vault list --cloud
 # 校验 Restic 数据块完整性与云端镜像一致性
 alpine-vault verify
 alpine-vault verify --subset 10%
+
+# 在 verify_mode = "sha256" 时强制对远端全部 pack 文件做全量 SHA-256 校验（不抽样）
+alpine-vault verify --full-hash
 ```
+
+### 6. 关键配置项说明
+
+- **`cloud.verify_mode`（默认推荐 `"size"`）**：在 CloudDrive2 / 百度网盘 FUSE 挂载场景下，写入后立即读回可能命中 CloudDrive2 本地上传缓存而非真正从云端回读，且日常对全量 pack 做 SHA-256 校验会触发网盘大量下载流量与限速。因此推荐日常同步使用 `verify_mode = "size"`，定期巡检时再结合 `alpine-vault verify`（按比例抽样）或 `alpine-vault verify --full-hash` / `alpine-vault sync --verify-existing` 做深度完整性核查与修复。
+- **`backup.docker_helper_image`（默认 `"alpine:latest"`）**：导出 Docker 命名卷（`export_docker_volumes`）时使用的轻量辅助容器镜像；在中国大陆镜像加速或离线内网环境下，可将其修改为内部可拉取的镜像地址（例如 `docker_helper_image = "registry.local/library/alpine:3.20"`），`restore-macos` 同样支持通过 `--helper-image` 覆盖。
 
 ---
 
@@ -128,7 +145,7 @@ alpine-vault verify --subset 10%
 
 ### Alpine Linux（crond + logrotate）
 
-仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板：
+仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板（内置 `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`，确保 `/usr/local/bin` 下的数据库导出等命令在 cron 中可被找到）：
 
 ```sh
 # 安装 cron 定时任务
@@ -141,15 +158,26 @@ apk add --no-cache logrotate
 install -m 0644 deploy/logrotate-alpine-vault /etc/logrotate.d/alpine-vault
 ```
 
-### macOS（launchd LaunchAgent）
+### macOS（launchd LaunchAgent + newsyslog）
 
 ```sh
+# 1. 安装 launchd 定时任务（通过 /usr/bin/caffeinate -is 防止备份期间系统进入空闲休眠）
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 sed "s|YOUR_USERNAME|$USER|g" deploy/com.alpine-vault.backup.plist \
   > ~/Library/LaunchAgents/com.alpine-vault.backup.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alpine-vault.backup.plist
 launchctl list | grep com.alpine-vault.backup
+
+# 2. 安装 newsyslog 日志轮转（每周轮转 ~/Library/Logs/alpine-vault.log，保留 8 份 gzip 压缩日志）
+sed "s|YOUR_USERNAME|$USER|g" deploy/newsyslog-alpine-vault.conf \
+  | sudo tee /etc/newsyslog.d/alpine-vault.conf > /dev/null
+sudo chmod 644 /etc/newsyslog.d/alpine-vault.conf
+sudo newsyslog -nv -f /etc/newsyslog.d/alpine-vault.conf
 ```
+
+> **macOS 权限与休眠说明**：
+> - **TCC 完全磁盘访问权限（Full Disk Access）**：如果 `include_paths` 包含受 macOS TCC 保护的目录（如 `~/Documents`、`~/Desktop`、`~/Downloads`），请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中为 `/usr/local/bin/alpine-vault`（及定时执行环境）授权，否则后台 `launchd` 任务读取这些目录时会遇到权限拒绝。
+> - **防休眠与断网兜底**：模板已使用 `/usr/bin/caffeinate -is` 阻止系统在备份期间进入空闲休眠，并在 `PATH` 中包含 Homebrew、Docker Desktop 与 OrbStack 路径。若 Mac 刚从休眠唤醒而 CloudDrive2 尚未完成重连，`local-mirror` 模式仍会先安全完成本地快照，稍后执行 `alpine-vault sync` 补传即可。
 
 日志默认输出至 `~/Library/Logs/alpine-vault.log`。
 

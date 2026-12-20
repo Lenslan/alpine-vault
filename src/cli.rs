@@ -131,6 +131,10 @@ pub enum Commands {
         #[arg(long)]
         skip_sync: bool,
 
+        /// Skip Stage 5 retention pruning (`restic forget --prune`)
+        #[arg(long)]
+        skip_prune: bool,
+
         /// Run pre-flight checks and log backup plan without modifying data or stopping services
         #[arg(long)]
         dry_run: bool,
@@ -145,6 +149,10 @@ pub enum Commands {
         /// Preview sync plan without uploading or deleting remote files
         #[arg(long)]
         dry_run: bool,
+
+        /// Verify SHA-256 of existing remote files with matching sizes and re-upload any corrupted files
+        #[arg(long)]
+        verify_existing: bool,
     },
 
     /// Verify Restic repository integrity and CloudDrive2 mirror consistency
@@ -156,6 +164,17 @@ pub enum Commands {
         /// Override repository.check_read_subset (e.g. "5%", "1/20", "2G")
         #[arg(long)]
         subset: Option<String>,
+
+        /// Verify SHA-256 of every remote pack file instead of sampling when verify_mode = "sha256"
+        #[arg(long)]
+        full_hash: bool,
+    },
+
+    /// Remove stale locks from the active Restic repository
+    Unlock {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
     },
 
     /// List snapshots in the active repository or remote CloudDrive2 mirror
@@ -352,24 +371,35 @@ pub(crate) fn execute_with_io(
         Commands::Backup {
             config,
             skip_sync,
+            skip_prune,
             dry_run,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let report = backup::run_backup(runner, &cfg, os, skip_sync, dry_run)?;
+            let report = backup::run_backup_with_options(
+                runner, &cfg, os, skip_sync, skip_prune, dry_run,
+            )?;
             println!("{}", format_backup_summary(&report));
             Ok(())
         }
 
-        Commands::Sync { config, dry_run } => {
+        Commands::Sync {
+            config,
+            dry_run,
+            verify_existing,
+        } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let stats = backup::run_sync(runner, &cfg, os, dry_run, false)?;
+            let stats = backup::run_sync(runner, &cfg, os, dry_run, verify_existing)?;
             println!("{}", format_sync_summary(&stats, dry_run));
             Ok(())
         }
 
-        Commands::Verify { config, subset } => {
+        Commands::Verify {
+            config,
+            subset,
+            full_hash,
+        } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
             if let Some(ref spec) = subset {
@@ -382,13 +412,26 @@ pub(crate) fn execute_with_io(
                     });
                 }
             }
-            let report = backup::run_verify(runner, &cfg, os, subset.as_deref(), false)?;
+            let report = backup::run_verify(runner, &cfg, os, subset.as_deref(), full_hash)?;
             println!("{}", format_verify_report(&report));
             if report.mirror_diff.as_ref().is_some_and(|d| !d.is_clean()) {
                 return Err(CliError::CheckFailed {
                     message: "cloud mirror verification detected discrepancies".to_string(),
                     already_printed: true,
                 });
+            }
+            Ok(())
+        }
+
+        Commands::Unlock { config } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            let output = backup::run_unlock(runner, &cfg, os)?;
+            let trimmed = output.trim();
+            if trimmed.is_empty() {
+                println!("Repository locks removed.");
+            } else {
+                println!("{trimmed}");
             }
             Ok(())
         }
@@ -521,6 +564,19 @@ fn load_validated_config(path: &Path, os: TargetOs) -> Result<Config, CliError> 
     Ok(cfg)
 }
 
+fn render_example_toml_for_os(os: TargetOs, home: Option<&str>) -> String {
+    let base = config::example_toml(os);
+    if os == TargetOs::MacOs {
+        if let Some(raw_home) = home {
+            let trimmed = raw_home.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && trimmed.starts_with('/') {
+                return base.replace("/Users/admin", trimmed);
+            }
+        }
+    }
+    base.to_string()
+}
+
 fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
     if path.exists() && !force {
         bail!(
@@ -536,7 +592,9 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
             )
         })?;
     }
-    fs::write(path, config::example_toml(os))
+    let current_home = std::env::var("HOME").ok();
+    let content = render_example_toml_for_os(os, current_home.as_deref());
+    fs::write(path, content)
         .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
 
     let default_key_path = if os == TargetOs::MacOs {
@@ -623,6 +681,12 @@ fn format_backup_summary(report: &LastRunReport) -> String {
         format_bytes(report.uploaded_bytes),
         report.deleted_files
     ));
+    if !report.warnings.is_empty() {
+        lines.push("Warnings      :".to_string());
+        for w in &report.warnings {
+            lines.push(format!("  - {w}"));
+        }
+    }
     if !report.stages_ms.is_empty() {
         lines.push("Stage timings :".to_string());
         for (stage, ms) in &report.stages_ms {
@@ -655,13 +719,14 @@ fn format_verify_report(report: &VerifyReport) -> String {
     match &report.mirror_diff {
         Some(diff) => {
             lines.push(format!(
-                "Cloud mirror verification: {} ({} file(s) checked)",
+                "Cloud mirror verification: {} ({} file(s) checked, {} SHA-256 hashed)",
                 if diff.is_clean() {
                     "CLEAN"
                 } else {
                     "DISCREPANCIES FOUND"
                 },
-                diff.checked_files
+                diff.checked_files,
+                diff.hashed_files
             ));
             if !diff.missing_on_remote.is_empty() {
                 lines.push(format!(
@@ -884,12 +949,15 @@ fn format_macos_restore_summary(summary: &MacOsRestoreSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::MockRunner;
+    use crate::cloud_sync::VerifyDiff;
+    use crate::config::StorageMode;
+    use crate::runner::{CommandOutput, MockRunner};
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     use tempfile::TempDir;
 
     #[test]
-    fn test_parse_all_nine_subcommands() {
+    fn test_parse_all_ten_subcommands() {
         // 1. init
         let cli = Cli::try_parse_from([
             "alpine-vault",
@@ -943,13 +1011,14 @@ mod tests {
             _ => panic!("expected Config::Check"),
         }
 
-        // 3. backup
+        // 3. backup (including --skip-prune)
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "backup",
             "-c",
             "/tmp/b.toml",
             "--skip-sync",
+            "--skip-prune",
             "--dry-run",
         ])
         .unwrap();
@@ -957,36 +1026,70 @@ mod tests {
             Commands::Backup {
                 config,
                 skip_sync,
+                skip_prune,
                 dry_run,
             } => {
                 assert_eq!(config, Some(PathBuf::from("/tmp/b.toml")));
                 assert!(skip_sync);
+                assert!(skip_prune);
                 assert!(dry_run);
             }
             _ => panic!("expected Backup"),
         }
 
-        // 4. sync
-        let cli = Cli::try_parse_from(["alpine-vault", "sync", "--dry-run"]).unwrap();
+        // 4. sync (including --verify-existing)
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "sync",
+            "--dry-run",
+            "--verify-existing",
+        ])
+        .unwrap();
         match cli.command {
-            Commands::Sync { config, dry_run } => {
+            Commands::Sync {
+                config,
+                dry_run,
+                verify_existing,
+            } => {
                 assert!(config.is_none());
                 assert!(dry_run);
+                assert!(verify_existing);
             }
             _ => panic!("expected Sync"),
         }
 
-        // 5. verify
-        let cli = Cli::try_parse_from(["alpine-vault", "verify", "--subset", "10%"]).unwrap();
+        // 5. verify (including --full-hash)
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "verify",
+            "--subset",
+            "10%",
+            "--full-hash",
+        ])
+        .unwrap();
         match cli.command {
-            Commands::Verify { config, subset } => {
+            Commands::Verify {
+                config,
+                subset,
+                full_hash,
+            } => {
                 assert!(config.is_none());
                 assert_eq!(subset.as_deref(), Some("10%"));
+                assert!(full_hash);
             }
             _ => panic!("expected Verify"),
         }
 
-        // 6. list
+        // 6. unlock
+        let cli = Cli::try_parse_from(["alpine-vault", "unlock", "-c", "/tmp/u.toml"]).unwrap();
+        match cli.command {
+            Commands::Unlock { config } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/u.toml")));
+            }
+            _ => panic!("expected Unlock"),
+        }
+
+        // 7. list
         let cli = Cli::try_parse_from(["alpine-vault", "list", "--cloud"]).unwrap();
         match cli.command {
             Commands::List { config, cloud } => {
@@ -996,7 +1099,7 @@ mod tests {
             _ => panic!("expected List"),
         }
 
-        // 7. doctor
+        // 8. doctor
         let cli = Cli::try_parse_from(["alpine-vault", "doctor", "--json"]).unwrap();
         match cli.command {
             Commands::Doctor { config, json } => {
@@ -1006,7 +1109,7 @@ mod tests {
             _ => panic!("expected Doctor"),
         }
 
-        // 8. restore-alpine
+        // 9. restore-alpine
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "restore-alpine",
@@ -1056,7 +1159,7 @@ mod tests {
             _ => panic!("expected RestoreAlpine"),
         }
 
-        // 8b. restore-alpine defaults
+        // 9b. restore-alpine defaults
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "restore-alpine",
@@ -1086,7 +1189,7 @@ mod tests {
             _ => panic!("expected RestoreAlpine"),
         }
 
-        // 9. restore-macos
+        // 10. restore-macos (including --helper-image, --overwrite-volumes, --include)
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "restore-macos",
@@ -1143,6 +1246,121 @@ mod tests {
             }
             _ => panic!("expected RestoreMacos"),
         }
+    }
+
+    #[test]
+    fn test_render_example_toml_for_os_and_summary_formatters() {
+        let mac_alice = render_example_toml_for_os(TargetOs::MacOs, Some("/Users/alice"));
+        assert!(mac_alice.contains("/Users/alice/Documents"));
+        assert!(mac_alice.contains("/Users/alice/Backups/alpine-vault/repo"));
+        assert!(mac_alice.contains("/Users/alice/.config/alpine-vault/restic.key"));
+        assert!(!mac_alice.contains("/Users/admin"));
+
+        // Trailing slash is normalized cleanly
+        let mac_trailing = render_example_toml_for_os(TargetOs::MacOs, Some("/Users/bob/"));
+        assert!(mac_trailing.contains("/Users/bob/Documents"));
+        assert!(!mac_trailing.contains("/Users/bob//Documents"));
+
+        // Non-absolute / empty / None HOME falls back to unmodified template
+        for invalid_home in [None, Some(""), Some("/"), Some("relative/home"), Some("C:\\Users\\alice")] {
+            assert_eq!(
+                render_example_toml_for_os(TargetOs::MacOs, invalid_home),
+                config::example_toml(TargetOs::MacOs)
+            );
+        }
+
+        // Alpine template is untouched regardless of HOME
+        assert_eq!(
+            render_example_toml_for_os(TargetOs::Alpine, Some("/Users/alice")),
+            config::example_toml(TargetOs::Alpine)
+        );
+
+        // format_backup_summary prints warnings cleanly
+        let report = LastRunReport {
+            started_at: "2026-12-20T03:00:00Z".into(),
+            finished_at: "2026-12-20T03:05:00Z".into(),
+            source_os: TargetOs::Alpine,
+            storage_mode: StorageMode::LocalMirror,
+            status: "success".into(),
+            snapshot_id: Some("abc12345".into()),
+            uploaded_files: 3,
+            uploaded_bytes: 2048,
+            deleted_files: 1,
+            error: None,
+            warnings: vec!["restic backup exited with code 3 (partial backup)".into()],
+            stages_ms: BTreeMap::new(),
+        };
+        let rendered_backup = format_backup_summary(&report);
+        assert!(rendered_backup.contains("Warnings"));
+        assert!(rendered_backup.contains("code 3"));
+
+        // format_verify_report includes hashed_files count
+        let verify_report = VerifyReport {
+            restic_check_output: "no errors were found".into(),
+            mirror_diff: Some(VerifyDiff {
+                checked_files: 42,
+                hashed_files: 6,
+                ..VerifyDiff::default()
+            }),
+        };
+        let rendered_verify = format_verify_report(&verify_report);
+        assert!(rendered_verify.contains("42 file(s) checked"));
+        assert!(rendered_verify.contains("6 SHA-256 hashed"));
+    }
+
+    #[test]
+    fn test_unlock_subcommand_executes_restic_unlock() {
+        let tmp = TempDir::new().unwrap();
+        let pw_file = tmp.path().join("restic.key");
+        fs::write(&pw_file, "strong-passphrase\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let local_repo = tmp.path().join("repo");
+        let meta_dir = tmp.path().join("meta");
+        let cfg_path = tmp.path().join("unlock.toml");
+        let cfg_toml = format!(
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+            local_repo.to_string_lossy().replace('\\', "/"),
+            meta_dir.to_string_lossy().replace('\\', "/"),
+            pw_file.to_string_lossy().replace('\\', "/"),
+        );
+        fs::write(&cfg_path, cfg_toml).unwrap();
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response(
+            "restic unlock",
+            CommandOutput::ok("successfully removed locks\n"),
+        );
+
+        let cli = Cli::try_parse_from([
+            "alpine-vault",
+            "unlock",
+            "-c",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute(cli, &mock, TargetOs::Alpine).expect("unlock should succeed");
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "restic");
+        assert_eq!(calls[0].args.first().map(String::as_str), Some("unlock"));
     }
 
     #[test]

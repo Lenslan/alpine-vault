@@ -7,6 +7,16 @@
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpine-vault.backup.plist
   Verify:
     launchctl list | grep com.alpine-vault.backup
+
+  Important macOS notes:
+    1. TCC Full Disk Access: if backing up ~/Documents, ~/Desktop, or ~/Downloads, grant
+       Full Disk Access (完全磁盘访问权限) to /usr/local/bin/alpine-vault (or the launcher) in
+       System Settings -> Privacy & Security -> Full Disk Access.
+    2. Sleep & CloudDrive2 reconnect: /usr/bin/caffeinate -is prevents idle sleep mid-backup.
+       If the Mac wakes at backup time before CloudDrive2 reconnects, local-mirror mode still
+       completes the local snapshot safely and you can push later via `alpine-vault sync`.
+    3. Log rotation: install deploy/newsyslog-alpine-vault.conf into /etc/newsyslog.d/alpine-vault.conf
+       to rotate ~/Library/Logs/alpine-vault.log weekly.
 -->
 <plist version="1.0">
 <dict>
@@ -15,6 +25,8 @@
 
     <key>ProgramArguments</key>
     <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-is</string>
         <string>/usr/local/bin/alpine-vault</string>
         <string>backup</string>
         <string>-c</string>
@@ -24,7 +36,9 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:/Users/YOUR_USERNAME/.orbstack/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOMEBREW_NO_AUTO_UPDATE</key>
+        <string>1</string>
     </dict>
 
     <key>StartCalendarInterval</key>

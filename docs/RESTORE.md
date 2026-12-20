@@ -16,7 +16,7 @@
 ```sh
 setup-interfaces -a && rc-service networking start
 setup-apkrepos -1
-apk add --no-cache restic lsblk blkid e2fsprogs dosfstools parted
+apk add --no-cache restic util-linux lsblk blkid e2fsprogs dosfstools parted
 ```
 
 3. 将静态编译的 `alpine-vault` 二进制与离线密钥 `restic.key` 拷贝至 `/root/`：
@@ -97,7 +97,11 @@ mount -o ro /dev/sdb1 /mnt/usb
   --boot-disk /dev/sda
 ```
 
-> `restore-alpine` 会自动完成：全盘文件还原、重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`、备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 重写 `/mnt/target/etc/fstab`、在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导。
+> `restore-alpine` 会自动完成：
+> - 在目标磁盘上创建临时 Restic 缓存目录（`<target>/.alpine-vault-restic-cache`，恢复结束后自动清理），避免在大容量还原时将索引缓存写入 Live ISO 内存 `tmpfs` 导致 RAM OOM；
+> - 全盘文件还原，并重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`；
+> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 重写 `/mnt/target/etc/fstab`；
+> - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下除写入常规 NVRAM 引导项外，还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），确保更换新主板或无 NVRAM 写入权限时仍能正常启动。
 
 ### 1.5 重启前检查与网卡核对
 
@@ -108,10 +112,12 @@ cat /mnt/target/etc/fstab
 ```
 
 2. 若更换了不同型号网卡，检查并按需调整 `/mnt/target/etc/network/interfaces` 中的网卡名（如 `eth0` / `enp*`）。
-3. 卸载并重启：
+3. 卸载并重启（Alpine Live ISO 默认 BusyBox `umount` 不支持 `-R`，请按挂载层级显式卸载）：
 
 ```sh
-umount -R /mnt/target
+umount /mnt/target/boot/efi 2>/dev/null || true
+umount /mnt/target/boot 2>/dev/null || true
+umount /mnt/target
 reboot
 ```
 
@@ -169,7 +175,13 @@ alpine-vault restore-macos \
   --force-amd64
 ```
 
-> 若希望先审阅生成的 `docker-compose.macos.yml` 再手动启动容器，可附加 `--no-start`。
+常用高级选项与注意事项：
+
+- `--no-start`：仅恢复文件、导入命名卷并生成 `docker-compose.macos.yml`，不自动执行 `docker compose up -d`，便于先审阅配置。
+- `--helper-image <IMAGE>`：指定导入 Docker 命名卷所用的辅助镜像（默认 `alpine:latest`）；在国内网络或离线环境下可替换为私有镜像源（如 `--helper-image registry.local/alpine:3.20`）。
+- `--overwrite-volumes`：默认情况下若目标 macOS Docker 中已存在同名命名卷，工具会中止导入以防误覆盖现有数据；确认需要清空并覆盖旧卷时再显式传入该参数。
+- `--include <PATH>`（可重复指定）：追加需要从快照提取到 `<dest>/fs` 的额外路径（例如 `--include /data/custom --include /var/lib/myapp`）。对于 Alpine 全盘快照，`restore-macos` 已会自动提取 `/etc`、Docker bind-mount 源路径，以及常见业务目录 `/srv`、`/opt`、`/var/www`、`/home`。
+- **APFS 大小写不敏感提示**：macOS 默认 APFS 卷不区分文件名大小写；若原 Linux 的 `/etc`、`/srv`、`/opt`、`/var/www` 或 `/home` 中存在仅大小写不同的同名文件，提取到默认 APFS 卷可能互相覆盖。如业务依赖区分大小写，请先创建大小写敏感的 APFS 卷并将 `--dest` 指向该卷。
 
 ### 2.3 阅读迁移报告并完成原生服务与数据库恢复
 
@@ -182,8 +194,8 @@ alpine-vault restore-macos \
 2. **原生服务与软件包**：
    - 按报告中根据 `apk-world.txt` 自动映射的 `brew install ...` 命令安装 macOS 替代软件。
    - 参考 `~/alpine-restore/fs/etc` 中的原配置（Nginx、PostgreSQL、MariaDB、定时任务等）迁移到本地 Homebrew 服务。
-3. **数据库逻辑备份（SQL Dump）**：
-   - 逻辑导出文件位于 `~/alpine-restore/meta/db_dumps/`，按实际数据库类型导入：
+3. **数据库逻辑备份（SQL Dump，跨架构迁移强烈推荐）**：
+   - 当从 Alpine `x86_64` 迁移至 Apple Silicon `arm64`（或其他跨架构/跨主版本组合）时，直接复用底层二进制数据卷（尤其是 PostgreSQL、MySQL/MariaDB 的物理数据文件）可能因架构页格式或 glibc/musl 排序规则差异导致启动失败或索引损坏。此时请优先使用 `~/alpine-restore/meta/db_dumps/` 中的逻辑 SQL 导出文件在新数据库实例中导入重建：
 
 ```sh
 # MySQL / MariaDB
