@@ -34,7 +34,11 @@ where
 #[serde(rename_all = "PascalCase")]
 struct InspectContainer {
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    state: InspectState,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     config: InspectConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -43,6 +47,14 @@ struct InspectContainer {
     mounts: Vec<InspectMount>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     network_settings: InspectNetworkSettings,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct InspectState {
+    #[serde(rename = "Running", default, deserialize_with = "deserialize_null_default")]
+    running: bool,
+    #[serde(rename = "Status", default, deserialize_with = "deserialize_null_default")]
+    status: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -112,6 +124,14 @@ struct InspectHostConfig {
     extra_hosts: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     binds: Vec<String>,
+    #[serde(rename = "ShmSize", default, deserialize_with = "deserialize_null_default")]
+    shm_size: u64,
+    #[serde(rename = "Tmpfs", default, deserialize_with = "deserialize_null_default")]
+    tmpfs: BTreeMap<String, String>,
+    #[serde(rename = "Dns", default, deserialize_with = "deserialize_null_default")]
+    dns: Vec<String>,
+    #[serde(rename = "Sysctls", default, deserialize_with = "deserialize_null_default")]
+    sysctls: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -130,10 +150,16 @@ struct InspectMount {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+struct InspectNetworkEndpoint {
+    #[serde(rename = "Aliases", default, deserialize_with = "deserialize_null_default")]
+    aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct InspectNetworkSettings {
     #[serde(default, deserialize_with = "deserialize_null_default")]
-    networks: BTreeMap<String, serde_json::Value>,
+    networks: BTreeMap<String, Option<InspectNetworkEndpoint>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -150,10 +176,18 @@ pub struct ComposeFile {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeServiceNetwork {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposeService {
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -172,8 +206,8 @@ pub struct ComposeService {
     pub volumes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub networks: BTreeMap<String, ComposeServiceNetwork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privileged: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,6 +216,14 @@ pub struct ComposeService {
     pub devices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tmpfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctls: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
 }
@@ -270,6 +312,68 @@ fn format_devices(devices: &[InspectDevice]) -> Vec<String> {
     out
 }
 
+fn escape_compose_dollar(s: &str) -> String {
+    s.replace('$', "$$")
+}
+
+fn format_shm_size(bytes: u64) -> Option<String> {
+    const DEFAULT_SHM_SIZE: u64 = 67_108_864; // 64 MiB Docker default
+    const ONE_MIB: u64 = 1_048_576;
+    if bytes == 0 || bytes == DEFAULT_SHM_SIZE {
+        return None;
+    }
+    if bytes % ONE_MIB == 0 {
+        Some(format!("{}m", bytes / ONE_MIB))
+    } else {
+        Some(bytes.to_string())
+    }
+}
+
+fn format_tmpfs(tmpfs: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (path, opts) in tmpfs {
+        let p = path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let o = opts.trim();
+        if o.is_empty() {
+            out.push(p.to_string());
+        } else {
+            out.push(format!("{p}:{o}"));
+        }
+    }
+    out
+}
+
+fn filter_network_aliases(
+    raw_aliases: &[String],
+    container_id: &str,
+    container_name: &str,
+) -> Vec<String> {
+    let trimmed_id = container_id.trim();
+    let short_id = if trimmed_id.len() >= 12 {
+        &trimmed_id[..12]
+    } else {
+        trimmed_id
+    };
+    let mut aliases = BTreeSet::new();
+    for alias in raw_aliases {
+        let a = alias.trim();
+        if a.is_empty() {
+            continue;
+        }
+        if (!short_id.is_empty() && a == short_id)
+            || (!trimmed_id.is_empty() && a == trimmed_id)
+            || (!container_name.is_empty() && a == container_name)
+        {
+            continue;
+        }
+        aliases.insert(a.to_string());
+    }
+    aliases.into_iter().collect()
+}
+
 fn is_bind_path_source(src: &str) -> bool {
     src.starts_with('/')
         || src.starts_with("./")
@@ -307,7 +411,12 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             raw_name.to_string()
         };
 
-        let mut env = c.config.env.clone();
+        let mut env: Vec<String> = c
+            .config
+            .env
+            .iter()
+            .map(|e| escape_compose_dollar(e))
+            .collect();
         env.sort();
 
         let ports = format_port_bindings(&c.host_config.port_bindings);
@@ -374,16 +483,20 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             }
         }
 
-        // Network mode / custom networks
+        // Network mode / custom networks (preserving custom DNS aliases)
         let nm = c.host_config.network_mode.trim();
         let (network_mode, service_networks) =
             if nm == "host" || nm == "none" || nm.starts_with("container:") {
-                (Some(nm.to_string()), Vec::new())
+                (Some(nm.to_string()), BTreeMap::new())
             } else {
-                let mut nets = BTreeSet::new();
-                for net_name in c.network_settings.networks.keys() {
+                let mut nets = BTreeMap::new();
+                for (net_name, maybe_endpoint) in &c.network_settings.networks {
                     if !matches!(net_name.as_str(), "bridge" | "default" | "host" | "none") {
-                        nets.insert(net_name.clone());
+                        let aliases = maybe_endpoint
+                            .as_ref()
+                            .map(|ep| filter_network_aliases(&ep.aliases, &c.id, raw_name))
+                            .unwrap_or_default();
+                        nets.insert(net_name.clone(), ComposeServiceNetwork { aliases });
                         compose.networks.insert(
                             net_name.clone(),
                             ComposeNetwork {
@@ -396,7 +509,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
                     && !nm.is_empty()
                     && !matches!(nm, "bridge" | "default" | "host" | "none")
                 {
-                    nets.insert(nm.to_string());
+                    nets.insert(nm.to_string(), ComposeServiceNetwork::default());
                     compose.networks.insert(
                         nm.to_string(),
                         ComposeNetwork {
@@ -404,7 +517,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
                         },
                     );
                 }
-                (None, nets.into_iter().collect())
+                (None, nets)
             };
 
         // Extract original compose file paths from standard Docker Compose label.
@@ -424,15 +537,51 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             .labels
             .iter()
             .filter(|(k, _)| !k.starts_with("com.docker.compose."))
+            .map(|(k, v)| (k.clone(), escape_compose_dollar(v)))
+            .collect();
+
+        // Stopped/historical containers get `profiles: ["stopped"]` so `docker compose up -d`
+        // does not accidentally start old debugging/migration containers.
+        let profiles = if !c.state.status.trim().is_empty() && !c.state.running {
+            vec!["stopped".to_string()]
+        } else {
+            Vec::new()
+        };
+
+        let entrypoint: Vec<String> = c
+            .config
+            .entrypoint
+            .iter()
+            .map(|s| escape_compose_dollar(s))
+            .collect();
+        let command: Vec<String> = c
+            .config
+            .cmd
+            .iter()
+            .map(|s| escape_compose_dollar(s))
+            .collect();
+        let dns: Vec<String> = c
+            .host_config
+            .dns
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let sysctls: BTreeMap<String, String> = c
+            .host_config
+            .sysctls
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
         let service = ComposeService {
             image: c.config.image.clone(),
             container_name: (!raw_name.is_empty()).then(|| raw_name.to_string()),
+            profiles,
             restart: format_restart_policy(&c.host_config.restart_policy),
-            entrypoint: c.config.entrypoint.clone(),
-            command: c.config.cmd.clone(),
+            entrypoint,
+            command,
             working_dir: (!c.config.working_dir.trim().is_empty())
                 .then(|| c.config.working_dir.clone()),
             user: (!c.config.user.trim().is_empty()).then(|| c.config.user.clone()),
@@ -445,6 +594,10 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             cap_add: c.host_config.cap_add.clone(),
             devices: format_devices(&c.host_config.devices),
             extra_hosts: c.host_config.extra_hosts.clone(),
+            shm_size: format_shm_size(c.host_config.shm_size),
+            tmpfs: format_tmpfs(&c.host_config.tmpfs),
+            dns,
+            sysctls,
             labels: filtered_labels,
         };
 
@@ -775,7 +928,13 @@ mod tests {
             ]
         );
         assert_eq!(nginx.network_mode, None);
-        assert_eq!(nginx.networks, vec!["frontend_net"]);
+        assert_eq!(
+            nginx.networks,
+            BTreeMap::from([(
+                "frontend_net".to_string(),
+                ComposeServiceNetwork::default()
+            )])
+        );
         assert_eq!(nginx.privileged, None);
         assert_eq!(nginx.cap_add, vec!["NET_BIND_SERVICE"]);
         assert_eq!(nginx.devices, vec!["/dev/dri:/dev/dri:rwm"]);
@@ -790,7 +949,13 @@ mod tests {
                 "/srv/myapp/init:/docker-entrypoint-initdb.d:ro",
             ]
         );
-        assert_eq!(pg.networks, vec!["myapp_default"]);
+        assert_eq!(
+            pg.networks,
+            BTreeMap::from([(
+                "myapp_default".to_string(),
+                ComposeServiceNetwork::default()
+            )])
+        );
         // com.docker.compose.* labels must be stripped while non-compose labels remain.
         assert_eq!(pg.labels.get("app").map(String::as_str), Some("web"));
         assert!(!pg
@@ -909,7 +1074,13 @@ mod tests {
             vec!["8081:80", "[::1]:8080:80", "[fe80::1]:8082:80"]
         );
         assert_eq!(edge.network_mode, None);
-        assert_eq!(edge.networks, vec!["custom_app_net"]);
+        assert_eq!(
+            edge.networks,
+            BTreeMap::from([(
+                "custom_app_net".to_string(),
+                ComposeServiceNetwork::default()
+            )])
+        );
         assert_eq!(
             parsed.networks.get("custom_app_net"),
             Some(&ComposeNetwork {
@@ -1062,5 +1233,199 @@ mod tests {
         assert!(!is_anonymous_docker_volume(&"a".repeat(65)));
         assert!(!is_anonymous_docker_volume("pg_data"));
         assert!(!is_anonymous_docker_volume(&format!("g{}", "a".repeat(63))));
+    }
+
+    #[test]
+    fn test_generate_compose_preserves_aliases_escapes_dollar_profiles_stopped_and_exports_shm_tmpfs_dns_sysctls(
+    ) {
+        let inspect_json = r#"[
+          {
+            "Id": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+            "Name": "/myapp-postgres-1",
+            "State": {
+              "Running": true,
+              "Status": "running"
+            },
+            "Config": {
+              "Image": "postgres:16-alpine",
+              "Env": [
+                "BCRYPT_HASH=$2b$12$abcdef",
+                "APP_URL=https://example.com/${PATH}"
+              ],
+              "Entrypoint": ["/bin/sh", "-c", "echo $HOME && exec docker-entrypoint.sh"],
+              "Cmd": ["postgres", "-c", "shared_buffers=256MB", "-c", "password=$secret"],
+              "Labels": {
+                "traefik.http.middlewares.auth.basicauth.users": "admin:$apr1$xyz$123",
+                "com.docker.compose.service": "db"
+              }
+            },
+            "HostConfig": {
+              "ShmSize": 268435456,
+              "Tmpfs": {
+                "/run": "rw,noexec,nosuid,size=65536k",
+                "/tmp": ""
+              },
+              "Dns": ["1.1.1.1", "8.8.8.8"],
+              "Sysctls": {
+                "net.core.somaxconn": "1024",
+                "net.ipv4.ip_unprivileged_port_start": "0"
+              }
+            },
+            "NetworkSettings": {
+              "Networks": {
+                "backend_net": {
+                  "Aliases": ["db", "postgres", "abcdef123456", "myapp-postgres-1", "db"]
+                },
+                "bridge": {
+                  "Aliases": ["ignored"]
+                }
+              }
+            }
+          },
+          {
+            "Id": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+            "Name": "/old-migration-job",
+            "State": {
+              "Running": false,
+              "Status": "exited"
+            },
+            "Config": {
+              "Image": "alpine:3.20",
+              "Cmd": ["sh", "-c", "echo $MIGRATION_DONE"]
+            },
+            "HostConfig": {
+              "ShmSize": 67108864,
+              "Tmpfs": null,
+              "Dns": null,
+              "Sysctls": null
+            },
+            "NetworkSettings": {
+              "Networks": {
+                "backend_net": {
+                  "Aliases": null
+                }
+              }
+            }
+          },
+          {
+            "Name": "/odd-shm-svc",
+            "State": {
+              "Running": true,
+              "Status": "running"
+            },
+            "Config": {
+              "Image": "redis:7-alpine"
+            },
+            "HostConfig": {
+              "ShmSize": 100000000
+            },
+            "NetworkSettings": {
+              "Networks": {
+                "backend_net": {
+                  "Aliases": ["redis"]
+                }
+              }
+            }
+          }
+        ]"#;
+
+        let generated =
+            generate_compose_from_inspect(inspect_json).expect("generate compose should succeed");
+        let parsed: ComposeFile =
+            serde_yaml::from_str(&generated.compose_yaml).expect("parse generated YAML");
+
+        let pg = parsed
+            .services
+            .get("myapp-postgres-1")
+            .expect("postgres service");
+        // Running container has no `profiles`
+        assert!(pg.profiles.is_empty());
+        // Dollar signs escaped as `$$` in environment, entrypoint, command, and labels
+        assert_eq!(
+            pg.environment,
+            vec![
+                "APP_URL=https://example.com/$${PATH}",
+                "BCRYPT_HASH=$$2b$$12$$abcdef",
+            ]
+        );
+        assert_eq!(
+            pg.entrypoint,
+            vec!["/bin/sh", "-c", "echo $$HOME && exec docker-entrypoint.sh"]
+        );
+        assert_eq!(
+            pg.command,
+            vec![
+                "postgres",
+                "-c",
+                "shared_buffers=256MB",
+                "-c",
+                "password=$$secret"
+            ]
+        );
+        assert_eq!(
+            pg.labels
+                .get("traefik.http.middlewares.auth.basicauth.users")
+                .map(String::as_str),
+            Some("admin:$$apr1$$xyz$$123")
+        );
+        // Network aliases preserved, deduplicated & sorted; short ID and container name filtered out
+        assert_eq!(
+            pg.networks,
+            BTreeMap::from([(
+                "backend_net".to_string(),
+                ComposeServiceNetwork {
+                    aliases: vec!["db".to_string(), "postgres".to_string()],
+                }
+            )])
+        );
+        // Extra production runtime fields exported
+        assert_eq!(pg.shm_size.as_deref(), Some("256m"));
+        assert_eq!(
+            pg.tmpfs,
+            vec!["/run:rw,noexec,nosuid,size=65536k", "/tmp"]
+        );
+        assert_eq!(pg.dns, vec!["1.1.1.1", "8.8.8.8"]);
+        assert_eq!(
+            pg.sysctls.get("net.core.somaxconn").map(String::as_str),
+            Some("1024")
+        );
+        assert_eq!(
+            pg.sysctls
+                .get("net.ipv4.ip_unprivileged_port_start")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Stopped/exited container gets `profiles: ["stopped"]` and default 64MiB ShmSize omitted
+        let stopped = parsed
+            .services
+            .get("old-migration-job")
+            .expect("stopped service");
+        assert_eq!(stopped.profiles, vec!["stopped"]);
+        assert_eq!(stopped.shm_size, None);
+        assert_eq!(stopped.command, vec!["sh", "-c", "echo $$MIGRATION_DONE"]);
+        assert_eq!(
+            stopped.networks,
+            BTreeMap::from([(
+                "backend_net".to_string(),
+                ComposeServiceNetwork::default()
+            )])
+        );
+
+        // Non-MiB-aligned ShmSize formatted as byte string, and `"redis"` alias kept
+        let odd_shm = parsed
+            .services
+            .get("odd-shm-svc")
+            .expect("odd-shm-svc service");
+        assert_eq!(odd_shm.shm_size.as_deref(), Some("100000000"));
+        assert_eq!(
+            odd_shm.networks,
+            BTreeMap::from([(
+                "backend_net".to_string(),
+                ComposeServiceNetwork {
+                    aliases: vec!["redis".to_string()],
+                }
+            )])
+        );
     }
 }

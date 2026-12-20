@@ -492,8 +492,13 @@ pub fn generate_migration_report(
     }
     if !manifest.compose_file_paths.is_empty() {
         let _ = writeln!(md, "### Original Compose File References\n");
+        let _ = writeln!(
+            md,
+            "> **Reminder**: `docker-compose.macos.yml` was reconstructed from runtime `docker inspect` state and may omit `build:`, `depends_on:`, `healthcheck:`, or comments from your original Compose project. Review the original Compose file(s) restored under `{fs_root}` alongside the generated compose file:\n"
+        );
         for p in &manifest.compose_file_paths {
-            let _ = writeln!(md, "- `{p}`");
+            let mapped = join_fs_root_and_bind(&fs_root, p);
+            let _ = writeln!(md, "- `{p}` -> `{mapped}`");
         }
         let _ = writeln!(md);
     }
@@ -931,6 +936,12 @@ pub fn build_selective_includes(manifest: &Manifest, extra_includes: &[String]) 
     out
 }
 
+#[derive(Debug, Default)]
+struct VolumeImportResult {
+    imported: Vec<String>,
+    fs_fallback_volumes: Vec<String>,
+}
+
 fn import_named_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
@@ -938,9 +949,9 @@ fn import_named_volumes(
     fs_root: &Path,
     helper_image: &str,
     overwrite_volumes: bool,
-) -> Result<Vec<String>> {
+) -> Result<VolumeImportResult> {
     if volumes.is_empty() {
-        return Ok(Vec::new());
+        return Ok(VolumeImportResult::default());
     }
 
     let docker_ready = runner
@@ -949,7 +960,51 @@ fn import_named_volumes(
         .unwrap_or(false);
     if !docker_ready {
         warn!("Docker daemon is not available; skipping named volume imports");
-        return Ok(Vec::new());
+        return Ok(VolumeImportResult::default());
+    }
+
+    // Pass 1 (pre-flight): validate EVERY volume name and check ALL existing volume conflicts
+    // BEFORE creating or mutating any Docker volume so partial state is never left behind.
+    let mut validated_vols: Vec<&str> = Vec::new();
+    for raw_vol in volumes {
+        let vol = raw_vol.trim();
+        if vol.is_empty() {
+            continue;
+        }
+        validate_docker_volume_name(vol)?;
+        validated_vols.push(vol);
+    }
+    if validated_vols.is_empty() {
+        return Ok(VolumeImportResult::default());
+    }
+
+    let mut existing_vols: HashSet<&str> = HashSet::new();
+    let mut conflicts: Vec<&str> = Vec::new();
+    for &vol in &validated_vols {
+        let volume_exists = runner
+            .run(&CommandSpec::new("docker").args(["volume", "inspect", vol]))
+            .map(|o| o.success())
+            .unwrap_or(false);
+        if volume_exists {
+            existing_vols.insert(vol);
+            if !overwrite_volumes {
+                conflicts.push(vol);
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        if conflicts.len() == 1 {
+            bail!(
+                "Docker volume '{}' already exists; refusing to mix restored data into an existing \
+                 volume (re-run with --overwrite-volumes to wipe and replace it)",
+                conflicts[0]
+            );
+        }
+        bail!(
+            "Docker volumes already exist ({}); refusing to mix restored data into existing \
+             volumes before modifying any volume (re-run with --overwrite-volumes to wipe and replace them)",
+            conflicts.join(", ")
+        );
     }
 
     let helper = {
@@ -962,26 +1017,11 @@ fn import_named_volumes(
     };
 
     let archive_dir = meta_dest.join("docker").join("volume_archives");
-    let mut imported = Vec::new();
+    let mut result = VolumeImportResult::default();
 
-    for raw_vol in volumes {
-        let vol = raw_vol.trim();
-        if vol.is_empty() {
-            continue;
-        }
-        validate_docker_volume_name(vol)?;
-
-        let volume_exists = runner
-            .run(&CommandSpec::new("docker").args(["volume", "inspect", vol]))
-            .map(|o| o.success())
-            .unwrap_or(false);
-
-        if volume_exists && !overwrite_volumes {
-            bail!(
-                "Docker volume '{vol}' already exists; refusing to mix restored data into an existing \
-                 volume (re-run with --overwrite-volumes to wipe and replace it)"
-            );
-        }
+    // Pass 2: create missing volumes and import data.
+    for &vol in &validated_vols {
+        let volume_exists = existing_vols.contains(vol);
 
         if !volume_exists {
             let create_out = runner
@@ -1055,7 +1095,7 @@ fn import_named_volumes(
                     out.stderr.trim()
                 );
             }
-            imported.push(vol.to_string());
+            result.imported.push(vol.to_string());
         } else if host_vol_data.is_dir() {
             let src_data =
                 fs::canonicalize(&host_vol_data).unwrap_or_else(|_| host_vol_data.clone());
@@ -1087,7 +1127,8 @@ fn import_named_volumes(
                     out.stderr.trim()
                 );
             }
-            imported.push(vol.to_string());
+            result.imported.push(vol.to_string());
+            result.fs_fallback_volumes.push(vol.to_string());
         } else {
             warn!(
                 volume = %vol,
@@ -1098,7 +1139,7 @@ fn import_named_volumes(
         }
     }
 
-    Ok(imported)
+    Ok(result)
 }
 
 /// Restores either an Alpine/Linux snapshot or a macOS snapshot onto macOS, selectively
@@ -1158,8 +1199,9 @@ pub fn run_restore_macos(
         .map(|o| o.stdout.trim().to_string())
         .unwrap_or_default();
 
+    let cross_arch = is_cross_arch(&manifest.arch, &host_arch);
     let mut compose_warnings = Vec::new();
-    if is_cross_arch(&manifest.arch, &host_arch) {
+    if cross_arch {
         if opts.force_amd64 {
             if compose_src.is_some() {
                 compose_warnings.push(format!(
@@ -1169,10 +1211,10 @@ pub fn run_restore_macos(
             }
         } else {
             compose_warnings.push(format!(
-                "cross-architecture migration detected (snapshot is {}, host is {}): \
-                 re-run with `--force-amd64` if any container image lacks native {} support, \
-                 and prefer SQL dumps over mounting physical database volumes directly",
-                manifest.arch, host_arch, host_arch
+                "cross-architecture migration detected without --force-amd64: skipped automatic 'docker compose up -d' \
+                 to prevent {host_arch} database images from corrupting {} physical data volumes; review MIGRATION_REPORT.md \
+                 and either re-run with --force-amd64 or initialize databases from meta/db_dumps/*.sql",
+                manifest.arch
             ));
         }
     }
@@ -1280,7 +1322,7 @@ pub fn run_restore_macos(
             })?;
     }
 
-    let imported_volumes = import_named_volumes(
+    let vol_import = import_named_volumes(
         runner,
         &manifest.named_volumes,
         &meta_dest,
@@ -1288,6 +1330,15 @@ pub fn run_restore_macos(
         &opts.helper_image,
         opts.overwrite_volumes,
     )?;
+    let imported_volumes = vol_import.imported;
+    if !vol_import.fs_fallback_volumes.is_empty() {
+        compose_warnings.push(format!(
+            "volume(s) {} fell back to restored Alpine `_data` directories instead of tar archives: \
+             macOS non-root extraction does not preserve Linux UID/GID ownership (database or non-root containers \
+             may fail with permission errors); configure `export_docker_volumes = \"always\"` on Alpine for future macOS migrations",
+            vol_import.fs_fallback_volumes.join(", ")
+        ));
+    }
 
     if let (Some(ref compose_path), Some(ref yaml)) = (&planned_compose_path, &remapped_compose) {
         fs::write(compose_path, yaml).with_context(|| {
@@ -1313,9 +1364,10 @@ pub fn run_restore_macos(
     fs::write(&report_path, report_md)
         .with_context(|| format!("failed to write '{}'", report_path.display()))?;
 
+    let skip_start_for_cross_arch = cross_arch && !opts.force_amd64;
     let mut containers_started = false;
     if let Some(ref compose_path) = planned_compose_path {
-        if !opts.no_start {
+        if !opts.no_start && !skip_start_for_cross_arch {
             let compose_str = compose_path.to_string_lossy().into_owned();
             let spec =
                 CommandSpec::new("docker").args(["compose", "-f", &compose_str, "up", "-d"]);
@@ -1951,7 +2003,8 @@ services:
             true,
         )
         .unwrap();
-        assert_eq!(imported, vec!["pg_data".to_string()]);
+        assert_eq!(imported.imported, vec!["pg_data".to_string()]);
+        assert!(imported.fs_fallback_volumes.is_empty());
         let calls = mock_overwrite.calls();
         assert!(calls.iter().any(|c| {
             c.program == "docker"
@@ -2093,5 +2146,164 @@ services:
         assert!(report.contains("myproj-api:latest"));
         assert!(report.contains("/srv/myproj/docker-compose.yml"));
         assert!(report.contains("APFS"));
+    }
+
+    #[test]
+    fn test_import_named_volumes_preflights_all_volumes_before_creating_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("vol_a.tar"), b"fake-tar-a").unwrap();
+        fs::write(archive_dir.join("vol_b.tar"), b"fake-tar-b").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        // vol_a does NOT exist, but vol_b ALREADY exists
+        mock.push_response(
+            "docker volume inspect vol_a",
+            CommandOutput::err(1, "Error: No such volume: vol_a"),
+        );
+        mock.push_response(
+            "docker volume inspect vol_b",
+            CommandOutput::ok("[{\"Name\":\"vol_b\"}]"),
+        );
+
+        let err = import_named_volumes(
+            &mock,
+            &["vol_a".to_string(), "vol_b".to_string()],
+            &meta_dest,
+            &fs_root,
+            "alpine:latest",
+            false,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("vol_b"), "expected vol_b in error: {msg}");
+        assert!(
+            msg.contains("--overwrite-volumes"),
+            "expected --overwrite-volumes hint in error: {msg}"
+        );
+
+        // Pre-flight MUST reject before calling `docker volume create vol_a` or any `docker run`
+        let calls = mock.calls();
+        assert!(
+            calls.iter().all(|c| !(c.program == "docker"
+                && c.args.first().map(String::as_str) == Some("volume")
+                && c.args.get(1).map(String::as_str) == Some("create"))),
+            "docker volume create must NEVER be called when a later volume conflicts: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|c| !(c.program == "docker"
+                && c.args.first().map(String::as_str) == Some("run"))),
+            "docker run must NEVER be called when pre-flight fails: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_run_restore_macos_cross_arch_without_force_amd64_skips_compose_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+        let dest = dir.path().join("cross_arch_dest");
+
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-20T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["pg_data".into()],
+            bind_mount_sources: vec!["/srv/app".into()],
+            compose_file_paths: vec!["/srv/app/docker-compose.yml".into()],
+            has_brewfile: false,
+            db_dumps: vec!["pg_all.sql".into()],
+        };
+
+        let compose_yaml = r#"
+services:
+  db:
+    image: postgres:16-alpine
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - /srv/app:/app
+"#;
+
+        let inner = MockRunner::new();
+        inner.push_response("uname -m", CommandOutput::ok("arm64\n"));
+        inner.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        inner.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::err(1, "Error: No such volume: pg_data"),
+        );
+
+        let runner = MacOsRestoreMockRunner {
+            inner: inner.clone(),
+            manifest,
+            meta_dir_posix: DEFAULT_META_DIR.into(),
+            compose_yaml: Some(compose_yaml.into()),
+            tar_volumes: vec![],
+            fs_fallback_volumes: vec!["pg_data".into()],
+        };
+
+        let summary = run_restore_macos(
+            &runner,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: dest.clone(),
+                snapshot: "latest".into(),
+                meta_dir: None,
+                force_amd64: false,
+                no_start: false,
+                dry_run: false,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                extra_includes: vec![],
+            },
+        )
+        .expect("cross-arch restore without --force-amd64 should succeed safely without starting");
+
+        assert!(!summary.containers_started);
+        assert_eq!(summary.imported_volumes, vec!["pg_data".to_string()]);
+
+        // Verify `docker compose ... up -d` was NEVER invoked
+        let calls = inner.calls();
+        assert!(
+            calls.iter().all(|c| !(c.program == "docker"
+                && c.args.first().map(String::as_str) == Some("compose"))),
+            "docker compose up -d must be skipped on cross-arch without --force-amd64: {calls:?}"
+        );
+
+        // Verify prominent cross-arch skip warning AND `_data` UID/GID fallback warning
+        assert!(
+            summary.compose_warnings.iter().any(|w| {
+                w.contains("skipped automatic 'docker compose up -d'")
+                    && w.contains("--force-amd64")
+                    && w.contains("meta/db_dumps/*.sql")
+            }),
+            "missing cross-arch skip warning: {:?}",
+            summary.compose_warnings
+        );
+        assert!(
+            summary.compose_warnings.iter().any(|w| {
+                w.contains("pg_data")
+                    && w.contains("UID/GID")
+                    && w.contains("export_docker_volumes = \"always\"")
+            }),
+            "missing _data UID/GID ownership warning: {:?}",
+            summary.compose_warnings
+        );
+
+        // Verify MIGRATION_REPORT.md contains both warnings and the original compose file reminder
+        let report = fs::read_to_string(dest.join("MIGRATION_REPORT.md")).unwrap();
+        assert!(report.contains("skipped automatic 'docker compose up -d'"));
+        assert!(report.contains("export_docker_volumes = \"always\""));
+        assert!(report.contains("/srv/app/docker-compose.yml"));
+        assert!(report.contains("Original Compose File References"));
     }
 }
