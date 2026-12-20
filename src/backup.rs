@@ -285,6 +285,8 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
             os,
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
+            true,
+            cfg.cloud.io_timeout_secs,
         )
         .context("direct-cloud init requires a healthy CloudDrive2 mount")?;
     }
@@ -304,7 +306,14 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
     if cfg.repository.storage_mode == StorageMode::LocalMirror && cfg.cloud.enabled {
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        match verify_cloud_mount_health(runner, os, mount_root, target_repo) {
+        match verify_cloud_mount_health(
+            runner,
+            os,
+            mount_root,
+            target_repo,
+            true,
+            cfg.cloud.io_timeout_secs,
+        ) {
             Ok(()) => {
                 let stats = execute_sync(
                     Path::new(&cfg.repository.local_repo),
@@ -383,6 +392,8 @@ fn execute_backup_stages(
                 os,
                 Path::new(&cfg.cloud.mount_root),
                 Path::new(&cfg.cloud.target_repo),
+                !dry_run,
+                cfg.cloud.io_timeout_secs,
             )
             .context("pre-flight CloudDrive2 mount health check failed for direct-cloud mode")?;
         }
@@ -545,8 +556,15 @@ fn execute_backup_stages(
         let t6 = Instant::now();
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        verify_cloud_mount_health(runner, os, mount_root, target_repo)
-            .context("stage 6 CloudDrive2 mount health check failed")?;
+        verify_cloud_mount_health(
+            runner,
+            os,
+            mount_root,
+            target_repo,
+            true,
+            cfg.cloud.io_timeout_secs,
+        )
+        .context("stage 6 CloudDrive2 mount health check failed")?;
         let sync_stats = execute_sync(
             Path::new(&cfg.repository.local_repo),
             target_repo,
@@ -680,13 +698,43 @@ pub fn run_sync(
 
     let mount_root = Path::new(&cfg.cloud.mount_root);
     let target_repo = Path::new(&cfg.cloud.target_repo);
-    verify_cloud_mount_health(runner, os, mount_root, target_repo)?;
+    verify_cloud_mount_health(
+        runner,
+        os,
+        mount_root,
+        target_repo,
+        !dry_run,
+        cfg.cloud.io_timeout_secs,
+    )?;
     execute_sync(
         Path::new(&cfg.repository.local_repo),
         target_repo,
         &cfg.cloud,
         dry_run,
     )
+}
+
+/// Parses a percentage (1..=100) from a Restic `--read-data-subset` expression
+/// (e.g. `"5%"` -> `Some(5)`, `"1/20"` -> `Some(5)`, `"2G"` -> `None`).
+fn parse_subset_percent(subset: &str) -> Option<u8> {
+    let trimmed = subset.trim();
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        if let Ok(pct) = pct_str.parse::<u8>() {
+            if (1..=100).contains(&pct) {
+                return Some(pct);
+            }
+        }
+        return None;
+    }
+    if let Some((_n_str, m_str)) = trimmed.split_once('/') {
+        if let Ok(m) = m_str.parse::<u64>() {
+            if m >= 1 {
+                let pct = 100u64.div_ceil(m).clamp(1, 100) as u8;
+                return Some(pct);
+            }
+        }
+    }
+    None
 }
 
 /// Runs `restic check` on the active repository and (in `local-mirror` mode with cloud enabled)
@@ -707,6 +755,8 @@ pub fn run_verify(
             os,
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
+            false,
+            cfg.cloud.io_timeout_secs,
         )?;
     }
 
@@ -718,11 +768,19 @@ pub fn run_verify(
     {
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        verify_cloud_mount_health(runner, os, mount_root, target_repo)?;
+        verify_cloud_mount_health(
+            runner,
+            os,
+            mount_root,
+            target_repo,
+            false,
+            cfg.cloud.io_timeout_secs,
+        )?;
         Some(verify_remote_mirror(
             Path::new(&cfg.repository.local_repo),
             target_repo,
             cfg.cloud.verify_mode,
+            parse_subset_percent(effective_subset),
         )?)
     } else {
         None
@@ -755,6 +813,8 @@ pub fn run_list(
             os,
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
+            false,
+            cfg.cloud.io_timeout_secs,
         )?;
         let cloud_repo = ResticRepo::new(
             runner,
@@ -771,6 +831,8 @@ pub fn run_list(
             os,
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
+            false,
+            cfg.cloud.io_timeout_secs,
         )?;
     }
 
@@ -856,6 +918,7 @@ mod tests {
                 bandwidth_limit_mbps: 0,
                 max_retries: 2,
                 retry_base_delay_secs: 0,
+                io_timeout_secs: 60,
             },
             quiesce: QuiesceConfig {
                 stop_openrc_services: vec![],

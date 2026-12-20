@@ -75,30 +75,28 @@ impl<'a> ServiceGuard<'a> {
             let inspect_out = runner.run(&inspect).with_context(|| {
                 format!("failed to execute docker inspect for container '{container}'")
             })?;
-            if inspect_out.success() {
-                if inspect_out.stdout.trim() == "true" {
-                    let stop = CommandSpec::new("docker")
-                        .args(["stop", &container])
-                        .timeout_secs(timeout);
-                    let stop_out = runner.run(&stop).with_context(|| {
-                        format!("failed to execute docker stop for container '{container}'")
-                    })?;
-                    if !stop_out.success() {
-                        bail!(
-                            "docker stop '{container}' failed (exit {}): {}",
-                            stop_out.status_code,
-                            stop_out.stderr.trim()
-                        );
-                    }
-                    guard.stopped_docker.push(container);
-                }
-            } else {
-                tracing::warn!(
-                    container = %container,
-                    status = inspect_out.status_code,
-                    stderr = %inspect_out.stderr.trim(),
-                    "docker inspect failed; skipping container"
+            if !inspect_out.success() {
+                bail!(
+                    "configured container '{container}' in quiesce.stop_docker_containers was not found or docker inspect failed (exit {}): {}",
+                    inspect_out.status_code,
+                    inspect_out.stderr.trim()
                 );
+            }
+            if inspect_out.stdout.trim() == "true" {
+                let stop = CommandSpec::new("docker")
+                    .args(["stop", &container])
+                    .timeout_secs(timeout);
+                let stop_out = runner.run(&stop).with_context(|| {
+                    format!("failed to execute docker stop for container '{container}'")
+                })?;
+                if !stop_out.success() {
+                    bail!(
+                        "docker stop '{container}' failed (exit {}): {}",
+                        stop_out.status_code,
+                        stop_out.stderr.trim()
+                    );
+                }
+                guard.stopped_docker.push(container);
             }
         }
 
@@ -138,6 +136,7 @@ impl<'a> ServiceGuard<'a> {
                 let list_cmd = CommandSpec::new("brew")
                     .args(["services", "list"])
                     .env("HOMEBREW_NO_COLOR", "1")
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
                     .timeout_secs(timeout);
                 let list_out = runner
                     .run(&list_cmd)
@@ -155,6 +154,7 @@ impl<'a> ServiceGuard<'a> {
                     if statuses.get(&svc).map(String::as_str) == Some("started") {
                         let stop = CommandSpec::new("brew")
                             .args(["services", "stop", &svc])
+                            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
                             .timeout_secs(timeout);
                         let stop_out = runner.run(&stop).with_context(|| {
                             format!("failed to execute `brew services stop {svc}`")
@@ -194,6 +194,7 @@ impl Drop for ServiceGuard<'_> {
         for svc in self.stopped_brew.iter().rev() {
             let start = CommandSpec::new("brew")
                 .args(["services", "start", svc])
+                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
                 .timeout_secs(self.command_timeout_secs);
             match self.runner.run(&start) {
                 Ok(out) if out.success() => {}
@@ -380,10 +381,6 @@ mod tests {
             CommandOutput::ok("false\n"),
         );
         mock.push_response(
-            "docker inspect -f {{.State.Running}} missing_container",
-            CommandOutput::err(1, "Error: No such object: missing_container"),
-        );
-        mock.push_response(
             "docker inspect -f {{.State.Running}} postgres",
             CommandOutput::ok("true\n"),
         );
@@ -396,7 +393,6 @@ mod tests {
             stop_docker_containers: vec![
                 "redis".into(),
                 "stopped_app".into(),
-                "missing_container".into(),
                 "postgres".into(),
                 "redis".into(), // duplicate should be ignored
             ],
@@ -431,7 +427,6 @@ mod tests {
                 "docker inspect -f {{.State.Running}} redis",
                 "docker stop redis",
                 "docker inspect -f {{.State.Running}} stopped_app",
-                "docker inspect -f {{.State.Running}} missing_container",
                 "docker inspect -f {{.State.Running}} postgres",
                 "docker stop postgres",
                 "rc-service nginx status",
@@ -443,6 +438,57 @@ mod tests {
                 "rc-service mariadb start",
                 "rc-service nginx start",
                 "docker start postgres",
+                "docker start redis",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_service_guard_errors_when_configured_container_missing_and_rolls_back() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} redis",
+            CommandOutput::ok("true\n"),
+        );
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} missing_container",
+            CommandOutput::err(1, "Error: No such object: missing_container"),
+        );
+
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec![
+                "redis".into(),
+                "missing_container".into(),
+                "postgres".into(),
+            ],
+            ..Default::default()
+        };
+
+        let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::Alpine)
+            .err()
+            .expect("missing configured container should fail quiesce")
+            .to_string();
+        assert!(
+            err.contains("missing_container"),
+            "error should name missing container: {err}"
+        );
+        assert!(
+            err.contains("quiesce.stop_docker_containers"),
+            "error should point to config key: {err}"
+        );
+        assert!(
+            err.contains("No such object"),
+            "error should preserve docker stderr: {err}"
+        );
+
+        let calls = format_calls(&mock.calls());
+        assert_eq!(
+            calls,
+            vec![
+                "docker inspect -f {{.State.Running}} redis",
+                "docker stop redis",
+                "docker inspect -f {{.State.Running}} missing_container",
+                // Automatic rollback via Drop restarts redis and never inspects postgres
                 "docker start redis",
             ]
         );
@@ -535,9 +581,20 @@ mod tests {
         }
 
         let raw_calls = mock.calls();
-        let brew_list_call = raw_calls
+        let brew_calls: Vec<_> = raw_calls.iter().filter(|c| c.program == "brew").collect();
+        assert_eq!(brew_calls.len(), 5);
+        for brew_call in &brew_calls {
+            assert!(
+                brew_call
+                    .envs
+                    .contains(&("HOMEBREW_NO_AUTO_UPDATE".to_string(), "1".to_string())),
+                "brew call {:?} must set HOMEBREW_NO_AUTO_UPDATE=1",
+                brew_call.args
+            );
+        }
+        let brew_list_call = brew_calls
             .iter()
-            .find(|c| c.program == "brew" && c.args == ["services", "list"])
+            .find(|c| c.args == ["services", "list"])
             .expect("brew services list call should exist");
         assert!(brew_list_call
             .envs

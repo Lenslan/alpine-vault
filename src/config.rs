@@ -186,6 +186,8 @@ pub struct CloudConfig {
     pub max_retries: u32,
     #[serde(default = "default_retry_base_delay_secs")]
     pub retry_base_delay_secs: u64,
+    #[serde(default = "default_io_timeout_secs")]
+    pub io_timeout_secs: u64,
 }
 
 impl Default for CloudConfig {
@@ -198,6 +200,7 @@ impl Default for CloudConfig {
             bandwidth_limit_mbps: 0,
             max_retries: default_max_retries(),
             retry_base_delay_secs: default_retry_base_delay_secs(),
+            io_timeout_secs: default_io_timeout_secs(),
         }
     }
 }
@@ -285,6 +288,9 @@ fn default_max_retries() -> u32 {
 }
 fn default_retry_base_delay_secs() -> u64 {
     5
+}
+fn default_io_timeout_secs() -> u64 {
+    60
 }
 fn default_command_timeout_secs() -> u64 {
     300
@@ -750,6 +756,17 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    if cfg.cloud.io_timeout_secs < 5 {
+        report.push_error(
+            "cloud.io_timeout_secs",
+            format!(
+                "must be >= 5 seconds (got {})",
+                cfg.cloud.io_timeout_secs
+            ),
+            Some("Set 'cloud.io_timeout_secs' to at least 5 (default: 60).".to_string()),
+        );
+    }
+
     if cfg.quiesce.command_timeout_secs < 10 {
         report.push_error(
             "quiesce.command_timeout_secs",
@@ -1143,6 +1160,7 @@ verify_mode = "sha256"                    # "size" | "sha256"
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
 
 [quiesce]
 stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "nginx"]
@@ -1201,6 +1219,7 @@ verify_mode = "sha256"                    # "size" | "sha256"
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
 
 [quiesce]
 stop_openrc_services = []
@@ -1263,6 +1282,7 @@ stop_docker_containers = ["redis"]
         assert_eq!(cfg.repository.retention.keep_monthly, 1);
         assert_eq!(cfg.cloud.verify_mode, VerifyMode::Sha256);
         assert_eq!(cfg.cloud.max_retries, 3);
+        assert_eq!(cfg.cloud.io_timeout_secs, 60);
         assert_eq!(cfg.quiesce.command_timeout_secs, 300);
         assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");
         assert!(!cfg.should_export_docker_volumes(TargetOs::Alpine));
@@ -1409,6 +1429,7 @@ keep_monthly = 0
 [cloud]
 enabled = false
 max_retries = 0
+io_timeout_secs = 2
 
 [quiesce]
 command_timeout_secs = 5
@@ -1425,6 +1446,7 @@ command_timeout_secs = 5
         assert!(err_fields.contains("repository.prune_max_unused"));
         assert!(err_fields.contains("repository.check_read_subset"));
         assert!(err_fields.contains("cloud.max_retries"));
+        assert!(err_fields.contains("cloud.io_timeout_secs"));
         assert!(err_fields.contains("quiesce.command_timeout_secs"));
     }
 

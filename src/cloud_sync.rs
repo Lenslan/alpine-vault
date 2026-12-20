@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -12,7 +13,7 @@ use tracing::{debug, info, warn};
 use walkdir::WalkDir;
 
 use crate::config::{CloudConfig, VerifyMode};
-use crate::platform::{normalize_posix_path, path_is_same_or_under, TargetOs};
+use crate::platform::{normalize_posix_path, TargetOs};
 use crate::runner::{CommandRunner, CommandSpec};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
@@ -43,6 +44,7 @@ pub struct VerifyDiff {
     pub hash_mismatched: Vec<String>,
     pub extra_on_remote: Vec<String>,
     pub checked_files: usize,
+    pub hashed_files: usize,
 }
 
 impl VerifyDiff {
@@ -96,7 +98,7 @@ fn unescape_proc_mount_field(raw: &str) -> String {
 }
 
 /// Parses Linux `/proc/mounts` content and returns `true` iff `mount_root` itself
-/// or a non-root ancestor is an active mountpoint.
+/// is an exact active non-root mountpoint (ancestor mounts never satisfy this check).
 pub fn is_mounted_in_proc_mounts(proc_mounts_content: &str, mount_root: &str) -> bool {
     let norm_root = normalize_posix_path(mount_root);
     if norm_root.is_empty() || norm_root == "/" {
@@ -118,7 +120,7 @@ pub fn is_mounted_in_proc_mounts(proc_mounts_content: &str, mount_root: &str) ->
         if mp.is_empty() || mp == "/" {
             continue;
         }
-        if path_is_same_or_under(&norm_root, &mp) {
+        if mp == norm_root {
             return true;
         }
     }
@@ -127,7 +129,8 @@ pub fn is_mounted_in_proc_mounts(proc_mounts_content: &str, mount_root: &str) ->
 }
 
 /// Parses macOS `mount` output (`<src> on <mountpoint> (<opts>)`) and returns `true`
-/// iff `mount_root` itself or a non-root ancestor is an active non-root mountpoint.
+/// iff `mount_root` itself is an exact active non-root mountpoint (ancestor mounts
+/// such as `/Volumes/ExtDisk` or `/System/Volumes/Data` never satisfy this check).
 pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) -> bool {
     let norm_root = normalize_posix_path(mount_root);
     if norm_root.is_empty() || norm_root == "/" {
@@ -151,7 +154,7 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
         if mp.is_empty() || mp == "/" {
             continue;
         }
-        if path_is_same_or_under(&norm_root, &mp) {
+        if mp == norm_root {
             return true;
         }
     }
@@ -182,48 +185,16 @@ impl Drop for ProbeGuard<'_> {
     }
 }
 
-/// Verifies that the CloudDrive2 mountpoint is genuinely mounted, readable, and
-/// writable (via a write/read/delete probe file inside `target_repo`).
-pub fn verify_cloud_mount_health(
-    runner: &dyn CommandRunner,
-    os: TargetOs,
+fn probe_cloud_mount_io(
     mount_root: &Path,
     target_repo: &Path,
+    require_writable: bool,
 ) -> Result<()> {
     if !mount_root.exists() || !mount_root.is_dir() {
         bail!(
             "cloud mount root '{}' does not exist or is not a directory",
             mount_root.display()
         );
-    }
-
-    let mount_root_str = mount_root.to_string_lossy();
-    if os.is_linux() {
-        let content = fs::read_to_string("/proc/mounts")
-            .context("failed to read /proc/mounts while verifying CloudDrive2 mount")?;
-        if !is_mounted_in_proc_mounts(&content, &mount_root_str) {
-            bail!(
-                "CloudDrive2 is not mounted at '{}' (no active non-root mount in /proc/mounts); refusing to write into local root disk",
-                mount_root.display()
-            );
-        }
-    } else if os == TargetOs::MacOs {
-        let out = runner
-            .run(&CommandSpec::new("mount"))
-            .context("failed to run `mount` to verify macOS CloudDrive2 mount")?;
-        if !out.success() {
-            bail!(
-                "`mount` exited with status {} while checking CloudDrive2 mount: {}",
-                out.status_code,
-                out.stderr.trim()
-            );
-        }
-        if !is_mounted_in_macos_mount_output(&out.stdout, &mount_root_str) {
-            bail!(
-                "CloudDrive2 is not mounted at '{}' (no active non-root mount in `mount` output); refusing to write into local root disk",
-                mount_root.display()
-            );
-        }
     }
 
     // Verify readability on target_repo (or its parent / mount_root if target_repo doesn't exist yet).
@@ -240,6 +211,15 @@ pub fn verify_cloud_mount_health(
             dir_to_read.display()
         )
     })?;
+
+    if !require_writable {
+        info!(
+            mount_root = %mount_root.display(),
+            target_repo = %target_repo.display(),
+            "cloud mount health probe passed (read-only)"
+        );
+        return Ok(());
+    }
 
     // Lightweight write / read / delete probe inside target_repo.
     fs::create_dir_all(target_repo).with_context(|| {
@@ -292,6 +272,70 @@ pub fn verify_cloud_mount_health(
         "cloud mount health probe passed"
     );
     Ok(())
+}
+
+/// Verifies that the CloudDrive2 mountpoint is genuinely mounted (exact mount-table match),
+/// readable, and — when `require_writable` is `true` — writable (via a write/read/delete probe
+/// file inside `target_repo`). FUSE filesystem I/O is guarded by a watchdog timeout of
+/// `io_timeout_secs` seconds so a hung FUSE mount cannot block indefinitely.
+pub fn verify_cloud_mount_health(
+    runner: &dyn CommandRunner,
+    os: TargetOs,
+    mount_root: &Path,
+    target_repo: &Path,
+    require_writable: bool,
+    io_timeout_secs: u64,
+) -> Result<()> {
+    let timeout_secs = io_timeout_secs.max(1);
+    let mount_root_str = mount_root.to_string_lossy();
+    if os.is_linux() {
+        let content = fs::read_to_string("/proc/mounts")
+            .context("failed to read /proc/mounts while verifying CloudDrive2 mount")?;
+        if !is_mounted_in_proc_mounts(&content, &mount_root_str) {
+            bail!(
+                "CloudDrive2 is not mounted at '{}' (no active exact mount in /proc/mounts); refusing to access local root disk",
+                mount_root.display()
+            );
+        }
+    } else if os == TargetOs::MacOs {
+        let out = runner
+            .run(&CommandSpec::new("mount").timeout_secs(timeout_secs))
+            .context("failed to run `mount` to verify macOS CloudDrive2 mount")?;
+        if !out.success() {
+            bail!(
+                "`mount` exited with status {} while checking CloudDrive2 mount: {}",
+                out.status_code,
+                out.stderr.trim()
+            );
+        }
+        if !is_mounted_in_macos_mount_output(&out.stdout, &mount_root_str) {
+            bail!(
+                "CloudDrive2 is not mounted at '{}' (no active exact mount in `mount` output); refusing to access local root disk",
+                mount_root.display()
+            );
+        }
+    }
+
+    let mount_root_owned = mount_root.to_path_buf();
+    let target_repo_owned = target_repo.to_path_buf();
+    let (tx, rx) = mpsc::channel::<Result<()>>();
+
+    std::thread::spawn(move || {
+        let res = probe_cloud_mount_io(&mount_root_owned, &target_repo_owned, require_writable);
+        let _ = tx.send(res);
+    });
+
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(res) => res,
+        Err(RecvTimeoutError::Timeout) => {
+            bail!(
+                "CloudDrive2 mount health probe timed out after {timeout_secs}s (FUSE mount may be hung)"
+            );
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            bail!("CloudDrive2 mount health probe worker thread terminated unexpectedly");
+        }
+    }
 }
 
 fn relative_posix_path(root: &Path, path: &Path) -> Result<String> {
@@ -367,16 +411,11 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(files)
 }
 
-/// Scans `local_repo` and `remote_repo` and builds a deterministic 4-batch sync plan:
-/// - Batch 1 (upload): `config`, `keys/*`, `data/*`
-/// - Batch 2 (upload): `index/*`, `snapshots/*`, and any other files
-/// - Batch 3 (delete): stale remote `snapshots/*`, `index/*`
-/// - Batch 4 (delete): stale remote `data/*`, `keys/*` (never `config`)
-///
-/// Strictly ignores `locks/` and `.alpine-vault-probe*` files on both sides, and
-/// refuses to sync an uninitialized/empty local repository (missing `config`) onto
-/// a non-empty remote repository.
-pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
+fn plan_sync_internal(
+    local_repo: &Path,
+    remote_repo: &Path,
+    verify_existing: bool,
+) -> Result<SyncPlan> {
     if !local_repo.exists() || !local_repo.is_dir() {
         bail!(
             "local repository '{}' does not exist or is not a directory",
@@ -408,17 +447,37 @@ pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
     let mut plan = SyncPlan::default();
 
     for (rel, &local_size) in &local_files {
-        match remote_files.get(rel) {
+        let needs_upload = match remote_files.get(rel) {
             Some(&remote_size) if remote_size == local_size => {
-                plan.skipped_unchanged += 1;
-            }
-            _ => {
-                plan.bytes_to_upload = plan.bytes_to_upload.saturating_add(local_size);
-                if rel == "config" || rel.starts_with("keys/") || rel.starts_with("data/") {
-                    plan.batch1_upload.push(rel.clone());
+                if verify_existing {
+                    if crate::lock::is_shutdown_requested() {
+                        bail!("cloud sync interrupted by termination signal");
+                    }
+                    let local_path = join_rel_posix(local_repo, rel);
+                    let remote_path = join_rel_posix(remote_repo, rel);
+                    let matches = sha256_file(&local_path)? == sha256_file(&remote_path)?;
+                    if !matches {
+                        warn!(
+                            file = %rel,
+                            "same-size remote file failed SHA-256 verification; scheduling for repair upload"
+                        );
+                    }
+                    !matches
                 } else {
-                    plan.batch2_upload.push(rel.clone());
+                    false
                 }
+            }
+            _ => true,
+        };
+
+        if !needs_upload {
+            plan.skipped_unchanged += 1;
+        } else {
+            plan.bytes_to_upload = plan.bytes_to_upload.saturating_add(local_size);
+            if rel == "config" || rel.starts_with("keys/") || rel.starts_with("data/") {
+                plan.batch1_upload.push(rel.clone());
+            } else {
+                plan.batch2_upload.push(rel.clone());
             }
         }
     }
@@ -439,6 +498,25 @@ pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
     plan.batch4_delete.sort();
 
     Ok(plan)
+}
+
+/// Scans `local_repo` and `remote_repo` and builds a deterministic 4-batch sync plan:
+/// - Batch 1 (upload): `config`, `keys/*`, `data/*`
+/// - Batch 2 (upload): `index/*`, `snapshots/*`, and any other files
+/// - Batch 3 (delete): stale remote `snapshots/*`, `index/*`
+/// - Batch 4 (delete): stale remote `data/*`, `keys/*` (never `config`)
+///
+/// Strictly ignores `locks/` and `.alpine-vault-probe*` files on both sides, and
+/// refuses to sync an uninitialized/empty local repository (missing `config`) onto
+/// a non-empty remote repository. Uses fast size-based change detection.
+pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
+    plan_sync_internal(local_repo, remote_repo, false)
+}
+
+/// Same as [`plan_sync`], but also compares SHA-256 digests for same-size existing
+/// remote files so silently corrupted remote files are re-queued for upload and healed.
+pub fn plan_sync_with_hash_repair(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
+    plan_sync_internal(local_repo, remote_repo, true)
 }
 
 fn finalize_sha256_hex(hasher: Sha256) -> String {
@@ -499,6 +577,9 @@ where
     let mut total_written: u64 = 0;
 
     loop {
+        if crate::lock::is_shutdown_requested() {
+            bail!("cloud sync interrupted by termination signal");
+        }
         let n = src_file
             .read(&mut buf)
             .with_context(|| format!("failed to read local file '{}'", src.display()))?;
@@ -663,7 +744,14 @@ pub fn execute_sync(
     cfg: &CloudConfig,
     dry_run: bool,
 ) -> Result<SyncStats> {
-    execute_sync_with_sleep(local_repo, remote_repo, cfg, dry_run, std::thread::sleep)
+    execute_sync_with_options(
+        local_repo,
+        remote_repo,
+        cfg,
+        dry_run,
+        false,
+        std::thread::sleep,
+    )
 }
 
 /// Same as [`execute_sync`], accepting a custom sleep callback for deterministic testing.
@@ -672,12 +760,28 @@ pub fn execute_sync_with_sleep<F>(
     remote_repo: &Path,
     cfg: &CloudConfig,
     dry_run: bool,
+    sleep_fn: F,
+) -> Result<SyncStats>
+where
+    F: FnMut(Duration),
+{
+    execute_sync_with_options(local_repo, remote_repo, cfg, dry_run, false, sleep_fn)
+}
+
+/// Same as [`execute_sync`], with `verify_existing` (re-hashing same-size remote files
+/// to detect and heal silent corruption) and a custom sleep callback.
+pub fn execute_sync_with_options<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    cfg: &CloudConfig,
+    dry_run: bool,
+    verify_existing: bool,
     mut sleep_fn: F,
 ) -> Result<SyncStats>
 where
     F: FnMut(Duration),
 {
-    let plan = plan_sync(local_repo, remote_repo)?;
+    let plan = plan_sync_internal(local_repo, remote_repo, verify_existing)?;
 
     if dry_run {
         return Ok(SyncStats {
@@ -703,6 +807,9 @@ where
 
     // Execute Batch 1 uploads, then Batch 2 uploads.
     for rel in plan.batch1_upload.iter().chain(plan.batch2_upload.iter()) {
+        if crate::lock::is_shutdown_requested() {
+            bail!("cloud sync interrupted by termination signal");
+        }
         let src = join_rel_posix(local_repo, rel);
         let dst = join_rel_posix(remote_repo, rel);
 
@@ -710,6 +817,9 @@ where
         let mut last_err = None;
 
         for attempt in 1..=max_attempts {
+            if crate::lock::is_shutdown_requested() {
+                bail!("cloud sync interrupted by termination signal");
+            }
             match copy_and_verify_file(
                 &src,
                 &dst,
@@ -725,6 +835,9 @@ where
                     break;
                 }
                 Err(err) => {
+                    if crate::lock::is_shutdown_requested() {
+                        return Err(err);
+                    }
                     warn!(
                         file = %rel,
                         attempt,
@@ -750,12 +863,18 @@ where
 
     // Only after ALL Batch 1 & Batch 2 uploads succeed, execute Batch 3 & Batch 4 deletions.
     for rel in plan.batch3_delete.iter().chain(plan.batch4_delete.iter()) {
+        if crate::lock::is_shutdown_requested() {
+            bail!("cloud sync interrupted by termination signal");
+        }
         let dst = join_rel_posix(remote_repo, rel);
 
         let mut deleted = false;
         let mut last_err = None;
 
         for attempt in 1..=max_attempts {
+            if crate::lock::is_shutdown_requested() {
+                bail!("cloud sync interrupted by termination signal");
+            }
             match fs::remove_file(&dst) {
                 Ok(()) => {
                     stats.deleted_files += 1;
@@ -805,13 +924,35 @@ where
     Ok(stats)
 }
 
+/// Computes deterministic evenly-spaced indices into a slice of length `total`
+/// corresponding to `pct` percent (`1..=99`), always returning at least 1 index
+/// when `total > 0` and `pct > 0`.
+fn sampled_data_indices(total: usize, pct: u8) -> HashSet<usize> {
+    if total == 0 || pct == 0 {
+        return HashSet::new();
+    }
+    if pct >= 100 {
+        return (0..total).collect();
+    }
+    let sample_count = ((total as u128 * u128::from(pct)).div_ceil(100) as usize).clamp(1, total);
+    (0..sample_count)
+        .map(|k| (k * total) / sample_count)
+        .collect()
+}
+
 /// Compares `local_repo` against `remote_repo` (ignoring `locks/` and probe files),
-/// reporting missing files, size mismatches, extra remote files, and (when
-/// `VerifyMode::Sha256`) SHA-256 content mismatches.
+/// always verifying existence and size of 100% of files (metadata-only `stat`).
+///
+/// When `verify_mode == VerifyMode::Sha256`:
+/// - Always hashes 100% of metadata files (`config`, `keys/*`, `index/*`, `snapshots/*`, etc.).
+/// - For `data/*` pack files: if `data_sample_percent` is `Some(pct)` with `pct < 100`,
+///   deterministically hashes `pct%` of `data/*` files (at least 1 when `pct > 0` and
+///   `data/*` is non-empty); if `None` or `Some(100)`, hashes 100% of `data/*`.
 pub fn verify_remote_mirror(
     local_repo: &Path,
     remote_repo: &Path,
     verify_mode: VerifyMode,
+    data_sample_percent: Option<u8>,
 ) -> Result<VerifyDiff> {
     if !local_repo.exists() || !local_repo.is_dir() {
         bail!(
@@ -834,6 +975,8 @@ pub fn verify_remote_mirror(
     };
 
     let mut diff = VerifyDiff::default();
+    let mut size_matched_meta: Vec<&String> = Vec::new();
+    let mut size_matched_data: Vec<&String> = Vec::new();
 
     for (rel, &local_size) in &local_files {
         diff.checked_files += 1;
@@ -843,13 +986,46 @@ pub fn verify_remote_mirror(
                 diff.size_mismatched.push(rel.clone());
             }
             Some(_) => {
-                if verify_mode == VerifyMode::Sha256 {
-                    let local_path = join_rel_posix(local_repo, rel);
-                    let remote_path = join_rel_posix(remote_repo, rel);
-                    if sha256_file(&local_path)? != sha256_file(&remote_path)? {
-                        diff.hash_mismatched.push(rel.clone());
-                    }
+                if rel.starts_with("data/") {
+                    size_matched_data.push(rel);
+                } else {
+                    size_matched_meta.push(rel);
                 }
+            }
+        }
+    }
+
+    if verify_mode == VerifyMode::Sha256 {
+        // Always hash 100% of small metadata files.
+        for rel in size_matched_meta {
+            if crate::lock::is_shutdown_requested() {
+                bail!("remote mirror verification interrupted by termination signal");
+            }
+            let local_path = join_rel_posix(local_repo, rel);
+            let remote_path = join_rel_posix(remote_repo, rel);
+            diff.hashed_files += 1;
+            if sha256_file(&local_path)? != sha256_file(&remote_path)? {
+                diff.hash_mismatched.push(rel.clone());
+            }
+        }
+
+        // Hash either 100% or a deterministic subset of `data/*` pack files.
+        let selected_data = match data_sample_percent {
+            Some(pct) if pct < 100 => sampled_data_indices(size_matched_data.len(), pct),
+            _ => (0..size_matched_data.len()).collect(),
+        };
+        for (idx, rel) in size_matched_data.into_iter().enumerate() {
+            if !selected_data.contains(&idx) {
+                continue;
+            }
+            if crate::lock::is_shutdown_requested() {
+                bail!("remote mirror verification interrupted by termination signal");
+            }
+            let local_path = join_rel_posix(local_repo, rel);
+            let remote_path = join_rel_posix(remote_repo, rel);
+            diff.hashed_files += 1;
+            if sha256_file(&local_path)? != sha256_file(&remote_path)? {
+                diff.hash_mismatched.push(rel.clone());
             }
         }
     }
@@ -979,9 +1155,11 @@ mod tests {
         );
 
         // Remote mirror should now match local cleanly under SHA-256
-        let diff = verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256).unwrap();
+        let diff =
+            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256, None).unwrap();
         assert!(diff.is_clean(), "expected clean mirror, got: {diff:?}");
         assert_eq!(diff.checked_files, 5);
+        assert_eq!(diff.hashed_files, 5);
 
         // Locks were strictly ignored on both sides
         assert!(!join_rel_posix(remote.path(), "locks/local-lock").exists());
@@ -1092,13 +1270,14 @@ mod tests {
 
         // Size-only mode does not catch same-size corruption
         let size_diff =
-            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Size).unwrap();
+            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Size, None).unwrap();
         assert!(size_diff.is_clean());
         assert_eq!(size_diff.checked_files, 3);
+        assert_eq!(size_diff.hashed_files, 0);
 
         // SHA-256 mode catches the corrupted file
         let hash_diff =
-            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256).unwrap();
+            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256, None).unwrap();
         assert!(!hash_diff.is_clean());
         assert_eq!(hash_diff.hash_mismatched, vec!["data/ab/pack1".to_string()]);
         assert!(hash_diff.missing_on_remote.is_empty());
@@ -1111,7 +1290,7 @@ mod tests {
         write_file(remote.path(), "data/ff/orphan", b"extra");
 
         let full_diff =
-            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256).unwrap();
+            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256, None).unwrap();
         assert!(!full_diff.is_clean());
         assert_eq!(full_diff.missing_on_remote, vec!["snapshots/s1".to_string()]);
         assert_eq!(full_diff.size_mismatched, vec!["config".to_string()]);
@@ -1123,22 +1302,30 @@ mod tests {
     fn test_proc_mounts_and_macos_mount_parsers() {
         let proc_mounts = "\
 /dev/sda1 / ext4 rw,relatime 0 0
+/dev/sdb1 /mnt ext4 rw,relatime 0 0
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
 CloudFS /mnt/clouddrive fuse.cloudfs rw,nosuid,nodev,relatime 0 0
 CloudFS /mnt/My\\040Cloud\\011Drive fuse.cloudfs rw,relatime 0 0
 CloudFS /mnt/slash\\134dir fuse.cloudfs rw,relatime 0 0
 ";
 
+        // Exact matches return true
         assert!(is_mounted_in_proc_mounts(proc_mounts, "/mnt/clouddrive"));
-        assert!(is_mounted_in_proc_mounts(
-            proc_mounts,
-            "/mnt/clouddrive/BaiduNetdisk/repo"
-        ));
+        assert!(is_mounted_in_proc_mounts(proc_mounts, "/mnt/clouddrive/"));
         assert!(is_mounted_in_proc_mounts(
             proc_mounts,
             "/mnt/My Cloud\tDrive"
         ));
-        assert!(is_mounted_in_proc_mounts(
+        // Ancestor mounts (/mnt) or subdirectories MUST return false (exact match only)
+        assert!(!is_mounted_in_proc_mounts(
+            proc_mounts,
+            "/mnt/unmounted_clouddrive"
+        ));
+        assert!(!is_mounted_in_proc_mounts(
+            proc_mounts,
+            "/mnt/clouddrive/BaiduNetdisk/repo"
+        ));
+        assert!(!is_mounted_in_proc_mounts(
             proc_mounts,
             "/mnt/My Cloud\tDrive/backups/repo"
         ));
@@ -1148,15 +1335,32 @@ CloudFS /mnt/slash\\134dir fuse.cloudfs rw,relatime 0 0
 
         let macos_mount = "\
 /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+/dev/disk4s1 on /Volumes/ExtDisk (apfs, local, nodev, nosuid, journaled)
 devfs on /dev (devfs, local, nobrowse)
-clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchronous)
+clouddrive@macfuse0 on /Volumes/CloudDrive (macfuse, nodev, nosuid, synchronous)
+clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchronous)
 ";
 
+        // Exact matches return true
+        assert!(is_mounted_in_macos_mount_output(
+            macos_mount,
+            "/Volumes/CloudDrive"
+        ));
         assert!(is_mounted_in_macos_mount_output(
             macos_mount,
             "/Volumes/My CloudDrive"
         ));
-        assert!(is_mounted_in_macos_mount_output(
+        // Ancestor mounts (/System/Volumes/Data, /Volumes/ExtDisk) & subdirectories MUST return false
+        assert!(!is_mounted_in_macos_mount_output(
+            macos_mount,
+            "/System/Volumes/Data/CloudDrive"
+        ));
+        assert!(!is_mounted_in_macos_mount_output(
+            macos_mount,
+            "/Volumes/ExtDisk/CloudDrive"
+        ));
+        assert!(!is_mounted_in_macos_mount_output(
             macos_mount,
             "/Volumes/My CloudDrive/BaiduNetdisk/repo"
         ));
@@ -1180,14 +1384,30 @@ clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
 
         let mount_root_posix = normalize_posix_path(&mount_root.to_string_lossy());
         let mock = MockRunner::new();
+
+        // Read-only probe (require_writable = false) succeeds without creating target_repo or probes
         mock.push_response(
             "mount",
             CommandOutput::ok(format!(
                 "/dev/disk3s1s1 on / (apfs, sealed)\nclouddrive@macfuse0 on {mount_root_posix} (macfuse, nodev)\n"
             )),
         );
+        verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo, false, 10)
+            .unwrap();
+        assert!(
+            !target_repo.exists(),
+            "read-only health probe must not create target_repo"
+        );
 
-        verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo).unwrap();
+        // Writable probe creates target_repo and cleans up probe file
+        mock.push_response(
+            "mount",
+            CommandOutput::ok(format!(
+                "/dev/disk3s1s1 on / (apfs, sealed)\nclouddrive@macfuse0 on {mount_root_posix} (macfuse, nodev)\n"
+            )),
+        );
+        verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo, true, 10)
+            .unwrap();
         assert!(target_repo.is_dir());
 
         // Ensure probe file was cleaned up
@@ -1205,8 +1425,9 @@ clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             "mount",
             CommandOutput::ok("/dev/disk3s1s1 on / (apfs, sealed)\n"),
         );
-        let err = verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo)
-            .unwrap_err();
+        let err =
+            verify_cloud_mount_health(&mock, TargetOs::MacOs, &mount_root, &target_repo, true, 10)
+                .unwrap_err();
         assert!(err.to_string().contains("not mounted"));
     }
 
@@ -1289,7 +1510,8 @@ clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         assert_eq!(stats.deleted_files, 0);
         assert_eq!(stats.skipped_files, 0);
 
-        let diff = verify_remote_mirror(local.path(), &remote, VerifyMode::Sha256).unwrap();
+        let diff =
+            verify_remote_mirror(local.path(), &remote, VerifyMode::Sha256, None).unwrap();
         assert!(diff.is_clean(), "expected clean mirror, got: {diff:?}");
     }
 
@@ -1330,5 +1552,111 @@ clouddrive@macfuse0 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         // Subsequent plan_sync still schedules the file for upload
         let plan = plan_sync(local.path(), remote.path()).unwrap();
         assert!(plan.batch1_upload.contains(&"data/aa/pack1".to_string()));
+    }
+
+    #[test]
+    fn test_plan_and_execute_sync_with_hash_repair_heals_same_size_corruption() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        write_file(local.path(), "config", b"repo-config-v2");
+        write_file(local.path(), "data/aa/pack1", b"good-pack-payload-1234");
+        write_file(local.path(), "snapshots/s1", b"snapshot-json-bytes");
+
+        let cfg = CloudConfig {
+            verify_mode: VerifyMode::Sha256,
+            retry_base_delay_secs: 0,
+            ..Default::default()
+        };
+        execute_sync(local.path(), remote.path(), &cfg, false).unwrap();
+
+        // Corrupt remote pack in-place keeping identical length
+        write_file(remote.path(), "data/aa/pack1", b"good-pack-payloXd-1234");
+
+        // Fast size-only plan_sync skips the same-size corrupted file
+        let fast_plan = plan_sync(local.path(), remote.path()).unwrap();
+        assert!(fast_plan.batch1_upload.is_empty());
+        assert!(fast_plan.batch2_upload.is_empty());
+        assert_eq!(fast_plan.skipped_unchanged, 3);
+
+        // Hash-repair planner detects and schedules the corrupted file for re-upload
+        let repair_plan = plan_sync_with_hash_repair(local.path(), remote.path()).unwrap();
+        assert_eq!(repair_plan.batch1_upload, vec!["data/aa/pack1".to_string()]);
+        assert!(repair_plan.batch2_upload.is_empty());
+        assert_eq!(repair_plan.skipped_unchanged, 2);
+
+        // Executing sync with verify_existing = true repairs the corrupted file
+        let stats = execute_sync_with_options(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(stats.uploaded_files, 1);
+        assert_eq!(stats.skipped_files, 2);
+
+        let diff =
+            verify_remote_mirror(local.path(), remote.path(), VerifyMode::Sha256, None).unwrap();
+        assert!(diff.is_clean(), "mirror should be healed: {diff:?}");
+    }
+
+    #[test]
+    fn test_verify_remote_mirror_subset_sampling_hashes_all_metadata_and_subset_of_data() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        // 4 metadata files
+        write_file(local.path(), "config", b"repo-config-v2");
+        write_file(local.path(), "keys/k1", b"key-json-data");
+        write_file(local.path(), "index/i1", b"index-payload");
+        write_file(local.path(), "snapshots/s1", b"snapshot-json");
+
+        // 20 data/* pack files
+        for i in 0..20u32 {
+            let rel = format!("data/{:02x}/pack-{i:02}", i % 16);
+            let payload = format!("pack-data-content-{i:04}");
+            write_file(local.path(), &rel, payload.as_bytes());
+        }
+
+        let cfg = CloudConfig::default();
+        execute_sync(local.path(), remote.path(), &cfg, false).unwrap();
+
+        // With 10% data sampling: all 24 files checked by stat, 4 metadata + 2 data = 6 files hashed (not 24)
+        let sampled = verify_remote_mirror(
+            local.path(),
+            remote.path(),
+            VerifyMode::Sha256,
+            Some(10),
+        )
+        .unwrap();
+        assert!(sampled.is_clean());
+        assert_eq!(sampled.checked_files, 24);
+        assert_eq!(sampled.hashed_files, 6);
+
+        // Corrupting any metadata file (e.g. snapshots/s1) is ALWAYS caught even under 10% sampling
+        write_file(remote.path(), "snapshots/s1", b"snapshot-jXon");
+        let meta_corrupt = verify_remote_mirror(
+            local.path(),
+            remote.path(),
+            VerifyMode::Sha256,
+            Some(10),
+        )
+        .unwrap();
+        assert!(!meta_corrupt.is_clean());
+        assert_eq!(meta_corrupt.hash_mismatched, vec!["snapshots/s1".to_string()]);
+        assert_eq!(meta_corrupt.hashed_files, 6);
+
+        // Full verification (None or Some(100)) hashes all 24 files
+        let full = verify_remote_mirror(
+            local.path(),
+            remote.path(),
+            VerifyMode::Sha256,
+            Some(100),
+        )
+        .unwrap();
+        assert_eq!(full.hashed_files, 24);
     }
 }

@@ -218,8 +218,15 @@ pub fn run_doctor(
                 let mount_root = Path::new(&cfg.cloud.mount_root);
                 let target_repo = Path::new(&cfg.cloud.target_repo);
                 Some(
-                    verify_cloud_mount_health(runner, os, mount_root, target_repo)
-                        .map_err(|err| format!("CloudDrive2 mount health check failed: {err}")),
+                    verify_cloud_mount_health(
+                        runner,
+                        os,
+                        mount_root,
+                        target_repo,
+                        false,
+                        cfg.cloud.io_timeout_secs,
+                    )
+                    .map_err(|err| format!("CloudDrive2 mount health check failed: {err}")),
                 )
             }
         } else {
@@ -317,7 +324,14 @@ pub fn run_doctor(
     } else {
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        match verify_cloud_mount_health(runner, os, mount_root, target_repo) {
+        match verify_cloud_mount_health(
+            runner,
+            os,
+            mount_root,
+            target_repo,
+            false,
+            cfg.cloud.io_timeout_secs,
+        ) {
             Err(err) => {
                 checks.push(DoctorCheck {
                     name: "cloud".to_string(),

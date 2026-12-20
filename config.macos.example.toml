@@ -37,6 +37,7 @@ verify_mode = "sha256"                    # "size" | "sha256"
 bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
 max_retries = 3
 retry_base_delay_secs = 5
+io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes (seconds)
 
 [quiesce]
 stop_openrc_services = []

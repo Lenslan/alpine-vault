@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ pub struct CommandSpec {
     pub envs: Vec<(String, String)>,
     pub stdin_data: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
+    pub stream_stderr: bool,
 }
 
 impl CommandSpec {
@@ -24,6 +25,7 @@ impl CommandSpec {
             envs: Vec::new(),
             stdin_data: None,
             timeout_secs: None,
+            stream_stderr: false,
         }
     }
 
@@ -53,6 +55,11 @@ impl CommandSpec {
 
     pub fn timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
+        self
+    }
+
+    pub fn stream_stderr(mut self, enabled: bool) -> Self {
+        self.stream_stderr = enabled;
         self
     }
 }
@@ -117,11 +124,34 @@ pub struct RealRunner;
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
+    stream_program: Option<String>,
 ) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
-    pipe.map(|mut reader| {
+    pipe.map(|reader| {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            reader.read_to_end(&mut buf)?;
+            match stream_program {
+                None => {
+                    let mut reader = reader;
+                    reader.read_to_end(&mut buf)?;
+                }
+                Some(program) => {
+                    let mut reader = BufReader::new(reader);
+                    let mut line_buf = Vec::new();
+                    loop {
+                        line_buf.clear();
+                        let n = reader.read_until(b'\n', &mut line_buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&line_buf);
+                        let line_lossy = String::from_utf8_lossy(&line_buf);
+                        let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
+                        if !trimmed.is_empty() {
+                            tracing::info!(cmd = %program, "{trimmed}");
+                        }
+                    }
+                }
+            }
             Ok(buf)
         })
     })
@@ -134,18 +164,54 @@ fn join_pipe_reader(handle: Option<JoinHandle<std::io::Result<Vec<u8>>>>) -> Vec
         .unwrap_or_default()
 }
 
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        let neg_pgid = format!("-{pgid}");
+        let _ = Command::new("kill")
+            .args(["-TERM", neg_pgid.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let grace_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= grace_deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let _ = Command::new("kill")
+            .args(["-KILL", neg_pgid.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 fn wait_with_optional_timeout(
     child: &mut Child,
     program: &str,
     timeout_secs: Option<u64>,
 ) -> Result<ExitStatus> {
-    let Some(secs) = timeout_secs else {
-        return child
-            .wait()
-            .with_context(|| format!("failed waiting on command `{program}`"));
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    let deadline = timeout_secs.map(|secs| (secs, Instant::now() + Duration::from_secs(secs)));
     loop {
         match child
             .try_wait()
@@ -153,13 +219,20 @@ fn wait_with_optional_timeout(
         {
             Some(status) => return Ok(status),
             None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("command '{program}' timed out after {secs}s");
+                if crate::lock::is_shutdown_requested() {
+                    terminate_child(child);
+                    bail!("command '{program}' interrupted by termination signal");
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(Duration::from_millis(25)));
+                if let Some((secs, dl)) = deadline {
+                    if Instant::now() >= dl {
+                        terminate_child(child);
+                        bail!("command '{program}' timed out after {secs}s");
+                    }
+                    let remaining = dl.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(Duration::from_millis(25)));
+                } else {
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
         }
     }
@@ -178,21 +251,28 @@ impl CommandRunner for RealRunner {
         } else {
             cmd.stdin(Stdio::null());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn command `{}`", spec.program))?;
 
-        let stdout_handle = spawn_pipe_reader(child.stdout.take());
-        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+        let stdout_handle = spawn_pipe_reader(child.stdout.take(), None);
+        let stderr_handle = spawn_pipe_reader(
+            child.stderr.take(),
+            spec.stream_stderr.then(|| spec.program.clone()),
+        );
 
         if let Some(data) = &spec.stdin_data {
             use std::io::Write;
             if let Some(mut stdin) = child.stdin.take() {
                 if let Err(err) = stdin.write_all(data) {
                     drop(stdin);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                     return Err(err.into());
                 }
             }
@@ -229,6 +309,11 @@ impl CommandRunner for RealRunner {
         } else {
             cmd.stdin(Stdio::null());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let spawn_res = cmd
             .spawn()
@@ -244,15 +329,17 @@ impl CommandRunner for RealRunner {
             }
         };
 
-        let stderr_handle = spawn_pipe_reader(child.stderr.take());
+        let stderr_handle = spawn_pipe_reader(
+            child.stderr.take(),
+            spec.stream_stderr.then(|| spec.program.clone()),
+        );
 
         if let Some(data) = &spec.stdin_data {
             use std::io::Write;
             if let Some(mut stdin) = child.stdin.take() {
                 if let Err(err) = stdin.write_all(data) {
                     drop(stdin);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                     let _ = std::fs::remove_file(stdout_path);
                     return Err(err.into());
                 }
@@ -451,6 +538,34 @@ mod tests {
         assert!(
             !out_file.exists(),
             "timed-out run_to_file must remove partial output file"
+        );
+    }
+
+    #[test]
+    fn test_real_runner_stream_stderr_captures_full_output() {
+        let base_spec = if cfg!(windows) {
+            CommandSpec::new("cmd").args(["/C", "echo stderr-line-1 1>&2 && echo stderr-line-2 1>&2"])
+        } else {
+            CommandSpec::new("sh").args(["-c", "echo stderr-line-1 >&2; echo stderr-line-2 >&2"])
+        };
+        assert!(!base_spec.stream_stderr);
+
+        let streamed = base_spec.stream_stderr(true);
+        assert!(streamed.stream_stderr);
+
+        let out = RealRunner
+            .run(&streamed)
+            .expect("streamed stderr command should succeed");
+        assert!(out.success());
+        assert!(
+            out.stderr.contains("stderr-line-1"),
+            "missing first line in stderr: {:?}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("stderr-line-2"),
+            "missing second line in stderr: {:?}",
+            out.stderr
         );
     }
 }

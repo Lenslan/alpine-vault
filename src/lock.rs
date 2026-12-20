@@ -105,6 +105,13 @@ impl Drop for FileLock {
     }
 }
 
+static GLOBAL_FLAG: OnceLock<ShutdownFlag> = OnceLock::new();
+
+/// Returns `true` if a process-wide termination signal (SIGINT/SIGTERM) has been requested.
+pub fn is_shutdown_requested() -> bool {
+    GLOBAL_FLAG.get().is_some_and(ShutdownFlag::is_requested)
+}
+
 /// Thread-safe cooperative cancellation flag driven by OS signals (SIGINT/SIGTERM).
 #[derive(Debug, Clone, Default)]
 pub struct ShutdownFlag(Arc<AtomicBool>);
@@ -125,7 +132,6 @@ impl ShutdownFlag {
     /// Installs a process-wide Ctrl-C / termination signal handler wired to a shared
     /// `ShutdownFlag`. Safe to call more than once (subsequent calls reuse the same flag).
     pub fn install_signal_handler() -> Result<ShutdownFlag> {
-        static GLOBAL_FLAG: OnceLock<ShutdownFlag> = OnceLock::new();
         static INSTALLED: Mutex<bool> = Mutex::new(false);
 
         let flag = GLOBAL_FLAG.get_or_init(ShutdownFlag::new).clone();
@@ -260,5 +266,6 @@ mod tests {
         let f1 = ShutdownFlag::install_signal_handler().expect("first install");
         let f2 = ShutdownFlag::install_signal_handler().expect("second install");
         assert!(Arc::ptr_eq(&f1.0, &f2.0));
+        assert!(!is_shutdown_requested());
     }
 }
