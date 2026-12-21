@@ -177,7 +177,8 @@ impl<'a> ResticRepo<'a> {
     fn base_cmd(&self) -> CommandSpec {
         let mut cmd = CommandSpec::new("restic")
             .env("RESTIC_REPOSITORY", &self.repo_path)
-            .env("RESTIC_PASSWORD_FILE", &self.password_file);
+            .env("RESTIC_PASSWORD_FILE", &self.password_file)
+            .grace_period_secs(10);
         if self.no_cache {
             cmd = cmd.arg("--no-cache");
         } else if let Some(ref dir) = self.cache_dir {
@@ -189,9 +190,39 @@ impl<'a> ResticRepo<'a> {
         cmd
     }
 
-    pub fn is_initialized(&self) -> bool {
+    /// Checks whether the Restic repository is initialized by running `restic cat config`.
+    ///
+    /// Distinguishes an uninitialized repository (`Ok(false)`: exit code 10 or missing-config
+    /// stderr) from real operational failures such as wrong password, stale lock, permission
+    /// denied, or FUSE I/O errors (`Err(...)`).
+    pub fn check_initialized(&self) -> Result<bool> {
         let cmd = self.base_cmd().args(["cat", "config"]);
-        self.runner.run(&cmd).map(|o| o.success()).unwrap_or(false)
+        let out = self
+            .runner
+            .run(&cmd)
+            .context("failed to execute `restic cat config`")?;
+        if out.success() {
+            return Ok(true);
+        }
+        let stderr = out.stderr.trim();
+        let stderr_lower = stderr.to_lowercase();
+        if out.status_code == 10
+            || stderr_lower.contains("is there a repository")
+            || stderr_lower.contains("config file does not exist")
+            || stderr_lower.contains("does not exist")
+        {
+            return Ok(false);
+        }
+        let hint = stale_lock_hint(stderr);
+        bail!(
+            "failed to open Restic repository '{}' (exit {}): {stderr}{hint}",
+            self.repo_path,
+            out.status_code
+        );
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.check_initialized().unwrap_or(false)
     }
 
     pub fn init(&self) -> Result<()> {
@@ -1091,5 +1122,63 @@ mod tests {
         mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
         assert!(repo_no_timeout.snapshots().unwrap().is_empty());
         assert_eq!(mock.calls()[1].timeout_secs, None);
+        assert_eq!(mock.calls()[1].grace_period_secs, Some(10));
+    }
+
+    #[test]
+    fn test_check_initialized_distinguishes_uninitialized_from_real_errors() {
+        let mock = MockRunner::new();
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+
+        // 1. Exit 0 -> Ok(true)
+        mock.push_response("restic cat config", CommandOutput::ok("{\"version\":2}\n"));
+        assert!(repo.check_initialized().unwrap());
+
+        // 2. Exit 10 (Restic standard repo-not-found exit code) -> Ok(false)
+        mock.push_response("restic cat config", CommandOutput::err(10, "repository does not exist"));
+        assert!(!repo.check_initialized().unwrap());
+
+        // 3. Exit 1 with "Is there a repository" -> Ok(false)
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(
+                1,
+                "Fatal: unable to open config file: stat /var/backups/repo/config: no such file or directory\nIs there a repository at the following location?",
+            ),
+        );
+        assert!(!repo.check_initialized().unwrap());
+
+        // 4. Exit 1 with "config file does not exist" -> Ok(false)
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "Fatal: config file does not exist"),
+        );
+        assert!(!repo.check_initialized().unwrap());
+
+        // 5. Wrong password -> Err(...) preserving stderr (NEVER misreported as Ok(false))
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "Fatal: wrong password or no key found"),
+        );
+        let pw_err = repo
+            .check_initialized()
+            .expect_err("wrong password must return Err");
+        assert!(pw_err.to_string().contains("wrong password"));
+
+        // 6. Stale lock -> Err(...) with unlock hint
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "repository is already locked exclusively by PID 99"),
+        );
+        let lock_err = repo
+            .check_initialized()
+            .expect_err("locked repo must return Err");
+        assert!(lock_err.to_string().contains("already locked"));
+        assert!(lock_err.to_string().contains("alpine-vault unlock"));
+
+        // Verify base_cmd always sets 10s SIGTERM grace period
+        for call in mock.calls() {
+            assert_eq!(call.grace_period_secs, Some(10));
+        }
     }
 }

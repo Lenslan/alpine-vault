@@ -6,13 +6,15 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::backup::{last_run_path, LastRunReport};
-use crate::cloud_sync::{sha256_file, verify_cloud_mount_health};
+use crate::backup::{last_run_path, legacy_last_run_path, LastRunReport};
+use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
 use crate::platform::{path_is_same_or_under, TargetOs};
 use crate::repo::ResticRepo;
 use crate::runner::{CommandRunner, CommandSpec};
+
+const PROBE_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -69,7 +71,11 @@ pub fn run_doctor(
         });
         false
     } else {
-        match runner.run(&CommandSpec::new("restic").arg("version")) {
+        match runner.run(
+            &CommandSpec::new("restic")
+                .arg("version")
+                .timeout_secs(PROBE_TIMEOUT_SECS),
+        ) {
             Ok(out) if out.success() => {
                 let version = out.stdout.trim();
                 let detail = if version.is_empty() {
@@ -122,7 +128,11 @@ pub fn run_doctor(
             },
         });
     } else {
-        match runner.run(&CommandSpec::new("docker").arg("info")) {
+        match runner.run(
+            &CommandSpec::new("docker")
+                .arg("info")
+                .timeout_secs(PROBE_TIMEOUT_SECS),
+        ) {
             Ok(out) if out.success() => {
                 checks.push(DoctorCheck {
                     name: "docker".to_string(),
@@ -167,29 +177,67 @@ pub fn run_doctor(
         }
     }
 
-    // 4. Local disk space check (local_repo in local-mirror; meta_dir in direct-cloud)
-    let space_path = match cfg.repository.storage_mode {
-        StorageMode::LocalMirror => &cfg.repository.local_repo,
-        StorageMode::DirectCloud => &cfg.repository.meta_dir,
-    };
-    match available_space_gib(Path::new(space_path)) {
-        Ok(avail) => {
-            let ok = avail >= cfg.backup.min_free_space_gib;
-            checks.push(DoctorCheck {
-                name: "disk_space".to_string(),
-                ok,
-                detail: format!(
-                    "{avail} GiB available for '{}' (minimum required: {} GiB)",
-                    space_path, cfg.backup.min_free_space_gib
-                ),
-            });
+    // 4. Local disk space check (both local_repo and meta_dir in local-mirror; meta_dir in direct-cloud)
+    let min_gib = cfg.backup.min_free_space_gib;
+    match cfg.repository.storage_mode {
+        StorageMode::LocalMirror => {
+            let local_res = available_space_gib(Path::new(&cfg.repository.local_repo));
+            let meta_res = available_space_gib(Path::new(&cfg.repository.meta_dir));
+            match (local_res, meta_res) {
+                (Ok(local_avail), Ok(meta_avail)) => {
+                    let ok = local_avail >= min_gib && meta_avail >= min_gib;
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok,
+                        detail: format!(
+                            "{local_avail} GiB available for local_repo '{}' and {meta_avail} GiB available for meta_dir '{}' (minimum required: {min_gib} GiB)",
+                            cfg.repository.local_repo, cfg.repository.meta_dir
+                        ),
+                    });
+                }
+                (Err(err), _) => {
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "failed to query free disk space for local_repo '{}': {err}",
+                            cfg.repository.local_repo
+                        ),
+                    });
+                }
+                (_, Err(err)) => {
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "failed to query free disk space for meta_dir '{}': {err}",
+                            cfg.repository.meta_dir
+                        ),
+                    });
+                }
+            }
         }
-        Err(err) => {
-            checks.push(DoctorCheck {
-                name: "disk_space".to_string(),
-                ok: false,
-                detail: format!("failed to query free disk space for '{space_path}': {err}"),
-            });
+        StorageMode::DirectCloud => {
+            let space_path = &cfg.repository.meta_dir;
+            match available_space_gib(Path::new(space_path)) {
+                Ok(avail) => {
+                    let ok = avail >= min_gib;
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok,
+                        detail: format!(
+                            "{avail} GiB available for '{space_path}' (minimum required: {min_gib} GiB)"
+                        ),
+                    });
+                }
+                Err(err) => {
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok: false,
+                        detail: format!("failed to query free disk space for '{space_path}': {err}"),
+                    });
+                }
+            }
         }
     }
 
@@ -258,16 +306,24 @@ pub fn run_doctor(
             cache_dir.clone(),
         )
         .with_timeout_secs(restic_timeout);
-        if !repo.is_initialized() {
-            checks.push(DoctorCheck {
-                name: "repository".to_string(),
-                ok: false,
-                detail: format!(
-                    "repository '{active_repo_path}' is not initialized (run 'alpine-vault init')"
-                ),
-            });
-        } else {
-            match repo.snapshots() {
+        match repo.check_initialized() {
+            Ok(false) => {
+                checks.push(DoctorCheck {
+                    name: "repository".to_string(),
+                    ok: false,
+                    detail: format!(
+                        "repository '{active_repo_path}' is not initialized (run 'alpine-vault init')"
+                    ),
+                });
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    name: "repository".to_string(),
+                    ok: false,
+                    detail: format!("{err}"),
+                });
+            }
+            Ok(true) => match repo.snapshots() {
                 Ok(snaps) => {
                     let count = snaps.len();
                     let ids: BTreeSet<String> = snaps.into_iter().map(|s| s.id).collect();
@@ -289,7 +345,7 @@ pub fn run_doctor(
                         ),
                     });
                 }
-            }
+            },
         }
     }
 
@@ -343,29 +399,41 @@ pub fn run_doctor(
             }
             Ok(_token) => {
                 // P0-2: Verify local vs remote Restic `config` identity (SHA-256) in local-mirror mode
-                // to detect alien or mismatched cloud repositories before any sync.
+                // to detect alien or mismatched cloud repositories before any sync, guarded with
+                // `run_with_timeout` so a hung FUSE mount never stalls `doctor`.
                 let local_cfg = Path::new(&cfg.repository.local_repo).join("config");
                 let remote_cfg = target_repo.join("config");
-                let config_identity_err: Option<String> = if local_cfg.is_file()
-                    && remote_cfg.is_file()
-                {
-                    match (sha256_file(&local_cfg), sha256_file(&remote_cfg)) {
-                        (Ok(local_hash), Ok(remote_hash)) if local_hash != remote_hash => Some(
-                            format!(
+                let config_identity_err: Option<String> = if local_cfg.is_file() {
+                    let remote_cfg_owned = remote_cfg.clone();
+                    let remote_hash_res = run_with_timeout(
+                        cfg.cloud.io_timeout_secs,
+                        "doctor remote config SHA-256 check",
+                        move || {
+                            if remote_cfg_owned.is_file() {
+                                sha256_file(&remote_cfg_owned).map(Some)
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    );
+                    match remote_hash_res {
+                        Ok(Some(remote_hash)) => match sha256_file(&local_cfg) {
+                            Ok(local_hash) if local_hash != remote_hash => Some(format!(
                                 "local and remote Restic repository 'config' SHA-256 mismatch \
                                  (local={local_hash}, remote={remote_hash}); remote '{}' appears to belong to a different repository",
                                 cfg.cloud.target_repo
-                            ),
-                        ),
-                        (Err(err), _) => Some(format!(
-                            "failed to hash local repository config '{}': {err}",
-                            local_cfg.display()
-                        )),
-                        (_, Err(err)) => Some(format!(
+                            )),
+                            Err(err) => Some(format!(
+                                "failed to hash local repository config '{}': {err}",
+                                local_cfg.display()
+                            )),
+                            _ => None,
+                        },
+                        Ok(None) => None,
+                        Err(err) => Some(format!(
                             "failed to hash remote repository config '{}': {err}",
                             remote_cfg.display()
                         )),
-                        _ => None,
                     }
                 } else {
                     None
@@ -379,7 +447,12 @@ pub fn run_doctor(
                     });
                 } else if restic_ok {
                     // P2-7: Use `--no-cache` when querying remote mirror so stale local cache
-                    // never masks missing/divergent remote snapshots.
+                    // never masks missing/divergent remote snapshots, with a bounded timeout.
+                    let remote_timeout_secs = if cfg.repository.restic_timeout_secs > 0 {
+                        cfg.repository.restic_timeout_secs
+                    } else {
+                        cfg.cloud.io_timeout_secs.max(120)
+                    };
                     let remote_repo = ResticRepo::new(
                         runner,
                         &cfg.cloud.target_repo,
@@ -387,7 +460,7 @@ pub fn run_doctor(
                         cache_dir,
                     )
                     .with_no_cache(true)
-                    .with_timeout_secs(restic_timeout);
+                    .with_timeout_secs(Some(remote_timeout_secs));
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
                             let remote_ids: BTreeSet<String> =
@@ -407,6 +480,18 @@ pub fn run_doctor(
                                                 cfg.cloud.mount_root,
                                                 local_ids.len(),
                                                 remote_ids.len()
+                                            ),
+                                        });
+                                    } else if cfg.cloud.defer_delete
+                                        && missing_on_remote == 0
+                                        && extra_on_remote > 0
+                                    {
+                                        checks.push(DoctorCheck {
+                                            name: "cloud".to_string(),
+                                            ok: true,
+                                            detail: format!(
+                                                "mount healthy at '{}'; {extra_on_remote} deferred stale snapshot(s) on remote (defer_delete = true; run 'alpine-vault sync --prune-remote' when ready)",
+                                                cfg.cloud.mount_root
                                             ),
                                         });
                                     } else {
@@ -460,9 +545,21 @@ pub fn run_doctor(
         }
     }
 
-    // 7. Last backup run status & freshness (`last-run.json`)
-    let lr_path = last_run_path(&cfg);
-    match fs::read_to_string(&lr_path) {
+    // 7. Last backup run status & freshness (`last-run-<hash12>.json`, falling back to legacy `last-run.json`)
+    let primary_lr_path = last_run_path(&cfg);
+    let (lr_path, lr_read_res) = match fs::read_to_string(&primary_lr_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let legacy = legacy_last_run_path(&cfg);
+            if legacy != primary_lr_path && legacy.exists() {
+                let res = fs::read_to_string(&legacy);
+                (legacy, res)
+            } else {
+                (primary_lr_path, Err(err))
+            }
+        }
+        other => (primary_lr_path, other),
+    };
+    match lr_read_res {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             checks.push(DoctorCheck {
                 name: "last_run".to_string(),
@@ -957,5 +1054,99 @@ enabled = false
         );
         assert!(lr_stale.detail.contains("stale"));
         assert!(lr_stale.detail.contains("3-day threshold"));
+    }
+
+    #[test]
+    fn test_doctor_defer_delete_wrong_password_and_remote_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let local_repo = tmp.path().join("local_repo");
+        let meta_dir = tmp.path().join("meta");
+        let cloud_mount = tmp.path().join("cloud_mount");
+        let cloud_repo = cloud_mount.join("repo");
+        let data_dir = tmp.path().join("data");
+        let pw_file = tmp.path().join("restic.key");
+
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&cloud_mount).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        write_password_file(&pw_file);
+
+        let cfg_path = tmp.path().join("defer.toml");
+        let toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+defer_delete = true
+io_timeout_secs = 60
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+            toml_path(&cloud_mount),
+            toml_path(&cloud_repo),
+        );
+        fs::write(&cfg_path, &toml).unwrap();
+
+        let snap_1 = r#"[{"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}]"#;
+        let snap_1_and_2 = r#"[{"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},{"id":"2222","short_id":"2222","time":"2026-12-17T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}]"#;
+
+        // 1. defer_delete=true with extra snapshot on remote -> cloud check ok=true with deferred note,
+        //    remote restic call has bounded timeout (io_timeout_secs.max(120) = 120),
+        //    and disk_space checks both local_repo and meta_dir.
+        let mock_defer = MockRunner::new();
+        mock_defer.allow_bin("restic");
+        mock_defer.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+        mock_defer.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_defer.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_defer.push_response(
+            "restic --no-cache snapshots --json",
+            CommandOutput::ok(snap_1_and_2),
+        );
+        let checks = run_doctor(&mock_defer, &cfg_path, TargetOs::Other);
+        let cloud = checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(cloud.ok, "defer_delete extra snapshots should pass: {}", cloud.detail);
+        assert!(cloud.detail.contains("1 deferred stale snapshot(s) on remote"));
+        assert!(cloud.detail.contains("--prune-remote"));
+        let disk = checks.iter().find(|c| c.name == "disk_space").unwrap();
+        assert!(disk.ok);
+        assert!(disk.detail.contains("local_repo") && disk.detail.contains("meta_dir"));
+        let remote_call = mock_defer
+            .calls()
+            .into_iter()
+            .find(|c| c.program == "restic" && c.args == ["--no-cache", "snapshots", "--json"])
+            .expect("remote restic snapshots call");
+        assert_eq!(remote_call.timeout_secs, Some(120));
+
+        // 2. Wrong password during `restic cat config` surfaces real error instead of "not initialized"
+        let mock_pw = MockRunner::new();
+        mock_pw.allow_bin("restic");
+        mock_pw.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
+        mock_pw.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "Fatal: wrong password or no key found"),
+        );
+        let pw_checks = run_doctor(&mock_pw, &cfg_path, TargetOs::Other);
+        let repo_check = pw_checks.iter().find(|c| c.name == "repository").unwrap();
+        assert!(!repo_check.ok);
+        assert!(
+            repo_check.detail.contains("wrong password"),
+            "expected real password error, got: {}",
+            repo_check.detail
+        );
+        assert!(!repo_check.detail.contains("is not initialized"));
     }
 }

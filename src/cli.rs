@@ -179,6 +179,10 @@ pub enum Commands {
         /// Path to configuration TOML file
         #[arg(short, long)]
         config: Option<PathBuf>,
+
+        /// Skip acquiring the local exclusive FileLock before running `restic unlock`
+        #[arg(long)]
+        force: bool,
     },
 
     /// List snapshots in the active repository or remote CloudDrive2 mirror
@@ -428,10 +432,10 @@ pub(crate) fn execute_with_io(
             Ok(())
         }
 
-        Commands::Unlock { config } => {
+        Commands::Unlock { config, force } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let output = backup::run_unlock(runner, &cfg, os)?;
+            let output = backup::run_unlock(runner, &cfg, os, force)?;
             let trimmed = output.trim();
             if trimmed.is_empty() {
                 println!("Repository locks removed.");
@@ -1088,11 +1092,13 @@ mod tests {
             _ => panic!("expected Verify"),
         }
 
-        // 6. unlock
-        let cli = Cli::try_parse_from(["alpine-vault", "unlock", "-c", "/tmp/u.toml"]).unwrap();
+        // 6. unlock (including --force)
+        let cli = Cli::try_parse_from(["alpine-vault", "unlock", "-c", "/tmp/u.toml", "--force"])
+            .unwrap();
         match cli.command {
-            Commands::Unlock { config } => {
+            Commands::Unlock { config, force } => {
                 assert_eq!(config, Some(PathBuf::from("/tmp/u.toml")));
+                assert!(force);
             }
             _ => panic!("expected Unlock"),
         }
@@ -1365,7 +1371,7 @@ enabled = false
             cfg_path.to_str().unwrap(),
         ])
         .unwrap();
-        execute(cli, &mock, TargetOs::Alpine).expect("unlock should succeed");
+        execute(cli, &mock, TargetOs::Other).expect("unlock should succeed");
 
         let calls = mock.calls();
         assert_eq!(calls.len(), 1);

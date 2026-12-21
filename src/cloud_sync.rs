@@ -107,7 +107,7 @@ impl VerifyDiff {
 }
 
 /// Runs a potentially blocking FUSE I/O closure on a worker thread guarded by a hard timeout.
-fn run_with_timeout<T, F>(timeout_secs: u64, label: &str, f: F) -> Result<T>
+pub(crate) fn run_with_timeout<T, F>(timeout_secs: u64, label: &str, f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,

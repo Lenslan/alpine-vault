@@ -7,9 +7,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{BackupMode, Config};
-use crate::inventory::docker_compose::{generate_compose_from_inspect, is_anonymous_docker_volume};
+use crate::inventory::docker_compose::{
+    generate_compose_from_inspect_with_networks, is_anonymous_docker_volume,
+};
 use crate::platform::TargetOs;
 use crate::runner::{CommandRunner, CommandSpec};
+
+const PROBE_TIMEOUT_SECS: u64 = 30;
+const BREW_BUNDLE_TIMEOUT_SECS: u64 = 180;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootloaderInfo {
@@ -85,6 +90,152 @@ fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::write(path, serialized)
         .with_context(|| format!("failed to write '{}'", path.display()))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format_args!("{mode:04o}"),
+            error = %err,
+            "failed to set Unix permissions on metadata path"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) {}
+
+fn clean_dir_contents(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory '{}'", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "failed to remove stale metadata subdirectory '{}'",
+                    path.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(&path).with_context(|| {
+                format!("failed to remove stale metadata file '{}'", path.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes a sensitive metadata file with mode `0600` right at creation time on Unix
+/// so there is never a world-readable window.
+fn write_secret_file(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to create secret file '{}'", path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        set_unix_mode(path, 0o600);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content).with_context(|| format!("failed to write '{}'", path.display()))
+    }
+}
+
+/// Runs `docker inspect` across all container IDs, resilient to a container vanishing between
+/// `docker ps -aq` and `docker inspect`:
+/// 1. If batch `docker inspect` exits non-zero but still wrote a non-empty valid JSON array
+///    of surviving containers to stdout, uses that stdout directly.
+/// 2. Otherwise falls back to inspecting each container ID individually, logging a warning
+///    for vanished IDs and returning the serialized surviving array.
+fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let inspect_spec = CommandSpec::new("docker")
+        .arg("inspect")
+        .args(ids.iter().cloned())
+        .timeout_secs(PROBE_TIMEOUT_SECS);
+    match runner.run(&inspect_spec) {
+        Ok(out) if out.success() => Some(out.stdout),
+        Ok(out) => {
+            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
+                if !arr.is_empty() {
+                    tracing::warn!(
+                        exit_code = out.status_code,
+                        surviving = arr.len(),
+                        requested = ids.len(),
+                        stderr = %out.stderr.trim(),
+                        "docker inspect exited non-zero (container likely vanished mid-batch); using surviving containers from stdout"
+                    );
+                    return Some(out.stdout);
+                }
+            }
+            tracing::warn!(
+                exit_code = out.status_code,
+                stderr = %out.stderr.trim(),
+                "batch docker inspect failed without usable stdout; falling back to per-container inspect"
+            );
+            let mut surviving: Vec<Value> = Vec::new();
+            for id in ids {
+                let single_spec = CommandSpec::new("docker")
+                    .args(["inspect", id])
+                    .timeout_secs(PROBE_TIMEOUT_SECS);
+                match runner.run(&single_spec) {
+                    Ok(single_out) if single_out.success() => {
+                        match serde_json::from_str::<Vec<Value>>(single_out.stdout.trim()) {
+                            Ok(entries) => surviving.extend(entries),
+                            Err(err) => {
+                                tracing::warn!(
+                                    container_id = %id,
+                                    error = %err,
+                                    "failed to parse individual docker inspect JSON; skipping container"
+                                );
+                            }
+                        }
+                    }
+                    Ok(single_out) => {
+                        tracing::warn!(
+                            container_id = %id,
+                            exit_code = single_out.status_code,
+                            stderr = %single_out.stderr.trim(),
+                            "container vanished or failed individual docker inspect; skipping"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            container_id = %id,
+                            error = %err,
+                            "individual docker inspect failed to execute; skipping"
+                        );
+                    }
+                }
+            }
+            if surviving.is_empty() {
+                None
+            } else {
+                serde_json::to_string_pretty(&surviving).ok()
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "docker inspect command failed to run");
+            None
+        }
+    }
 }
 
 fn parse_json_lines(raw: &str) -> Vec<Value> {
@@ -196,7 +347,12 @@ fn collect_linux_crontabs_from(runner: &dyn CommandRunner, crontabs_dir: &Path) 
     }
 
     if entries.is_empty() {
-        if let Some(stdout) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
+        if let Some(stdout) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("crontab")
+                .arg("-l")
+                .timeout_secs(PROBE_TIMEOUT_SECS),
+        ) {
             for line in stdout.lines() {
                 let t = line.trim();
                 if !t.is_empty() && !t.starts_with('#') {
@@ -271,14 +427,22 @@ pub fn collect_inventory(
     os: TargetOs,
     meta_dir: &Path,
 ) -> Result<Manifest> {
-    if meta_dir.exists() {
-        fs::remove_dir_all(meta_dir).with_context(|| {
-            format!(
-                "failed to clean existing metadata directory '{}'",
-                meta_dir.display()
-            )
-        })?;
-    }
+    // P1-4a: Keep `meta_dir` itself intact (never `remove_dir_all(meta_dir)`) so dedicated
+    // mountpoints never fail with EBUSY; lock down permissions to 0700 before writing anything.
+    fs::create_dir_all(meta_dir).with_context(|| {
+        format!(
+            "failed to create metadata directory '{}'",
+            meta_dir.display()
+        )
+    })?;
+    set_unix_mode(meta_dir, 0o700);
+    clean_dir_contents(meta_dir).with_context(|| {
+        format!(
+            "failed to clean existing metadata directory contents '{}'",
+            meta_dir.display()
+        )
+    })?;
+
     let docker_dir = meta_dir.join("docker");
     fs::create_dir_all(&docker_dir).with_context(|| {
         format!(
@@ -286,19 +450,42 @@ pub fn collect_inventory(
             meta_dir.display()
         )
     })?;
+    set_unix_mode(&docker_dir, 0o700);
 
-    let hostname = run_stdout_opt(runner, &CommandSpec::new("hostname"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let arch = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-m"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let kernel = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-r"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+    let db_dumps_dir = meta_dir.join("db_dumps");
+    fs::create_dir_all(&db_dumps_dir).with_context(|| {
+        format!(
+            "failed to create db_dumps directory under '{}'",
+            meta_dir.display()
+        )
+    })?;
+    set_unix_mode(&db_dumps_dir, 0o700);
+
+    let hostname = run_stdout_opt(
+        runner,
+        &CommandSpec::new("hostname").timeout_secs(PROBE_TIMEOUT_SECS),
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "unknown".to_string());
+    let arch = run_stdout_opt(
+        runner,
+        &CommandSpec::new("uname")
+            .arg("-m")
+            .timeout_secs(PROBE_TIMEOUT_SECS),
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "unknown".to_string());
+    let kernel = run_stdout_opt(
+        runner,
+        &CommandSpec::new("uname")
+            .arg("-r")
+            .timeout_secs(PROBE_TIMEOUT_SECS),
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "unknown".to_string());
 
     let mut host_services = HostServicesInventory::default();
     let mut has_brewfile = false;
@@ -312,15 +499,23 @@ pub fn collect_inventory(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    run_stdout_opt(runner, &CommandSpec::new("uname").arg("-s"))
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
+                    run_stdout_opt(
+                        runner,
+                        &CommandSpec::new("uname")
+                            .arg("-s")
+                            .timeout_secs(PROBE_TIMEOUT_SECS),
+                    )
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_else(|| os.as_str().to_string());
 
-            if let Some(apk_pkgs) =
-                run_stdout_opt(runner, &CommandSpec::new("apk").args(["info", "-v"]))
-            {
+            if let Some(apk_pkgs) = run_stdout_opt(
+                runner,
+                &CommandSpec::new("apk")
+                    .args(["info", "-v"])
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            ) {
                 fs::write(meta_dir.join("apk-packages.txt"), apk_pkgs)
                     .context("failed to write apk-packages.txt")?;
             }
@@ -330,10 +525,20 @@ pub fn collect_inventory(
                     .context("failed to write apk-world.txt")?;
             }
 
-            let rc_status =
-                run_stdout_opt(runner, &CommandSpec::new("rc-status").arg("-a")).unwrap_or_default();
-            let rc_update = run_stdout_opt(runner, &CommandSpec::new("rc-update").arg("show"))
-                .unwrap_or_default();
+            let rc_status = run_stdout_opt(
+                runner,
+                &CommandSpec::new("rc-status")
+                    .arg("-a")
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .unwrap_or_default();
+            let rc_update = run_stdout_opt(
+                runner,
+                &CommandSpec::new("rc-update")
+                    .arg("show")
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .unwrap_or_default();
             host_services.openrc_services = parse_openrc_services(&rc_update);
             write_json_pretty(
                 &meta_dir.join("openrc-services.json"),
@@ -344,7 +549,11 @@ pub fn collect_inventory(
                 }),
             )?;
 
-            let blkid = run_stdout_opt(runner, &CommandSpec::new("blkid")).unwrap_or_default();
+            let blkid = run_stdout_opt(
+                runner,
+                &CommandSpec::new("blkid").timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .unwrap_or_default();
             let fstab = fs::read_to_string("/etc/fstab").unwrap_or_default();
             let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
             let bl = probe_linux_bootloader();
@@ -364,16 +573,19 @@ pub fn collect_inventory(
                 collect_linux_crontabs_from(runner, Path::new("/etc/crontabs"));
         }
         TargetOs::MacOs => {
-            os_release = run_stdout_opt(runner, &CommandSpec::new("sw_vers"))
-                .map(|s| {
-                    s.lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "macos".to_string());
+            os_release = run_stdout_opt(
+                runner,
+                &CommandSpec::new("sw_vers").timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "macos".to_string());
 
             bootloader = None;
 
@@ -383,7 +595,8 @@ pub fn collect_inventory(
                 runner,
                 &CommandSpec::new("brew")
                     .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                    .args(["bundle", "dump", "--force", &file_arg]),
+                    .args(["bundle", "dump", "--force", &file_arg])
+                    .timeout_secs(BREW_BUNDLE_TIMEOUT_SECS),
             )
             .is_some();
             has_brewfile = brew_dump_ok && brewfile_path.exists();
@@ -392,7 +605,8 @@ pub fn collect_inventory(
                 runner,
                 &CommandSpec::new("brew")
                     .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                    .args(["services", "list"]),
+                    .args(["services", "list"])
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
             )
             .unwrap_or_default();
             host_services.brew_services = parse_brew_services(&brew_services_raw);
@@ -408,7 +622,12 @@ pub fn collect_inventory(
             write_json_pretty(&meta_dir.join("launchd-services.json"), &launchd_entries)?;
             host_services.launchd_plists = launchd_entries.into_iter().map(|e| e.path).collect();
 
-            if let Some(cron) = run_stdout_opt(runner, &CommandSpec::new("crontab").arg("-l")) {
+            if let Some(cron) = run_stdout_opt(
+                runner,
+                &CommandSpec::new("crontab")
+                    .arg("-l")
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            ) {
                 host_services.crontabs = cron
                     .lines()
                     .map(str::trim)
@@ -418,17 +637,27 @@ pub fn collect_inventory(
             }
         }
         TargetOs::Other => {
-            os_release = run_stdout_opt(runner, &CommandSpec::new("uname").arg("-s"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "other".to_string());
+            os_release = run_stdout_opt(
+                runner,
+                &CommandSpec::new("uname")
+                    .arg("-s")
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "other".to_string());
             bootloader = None;
         }
     }
 
     // Docker collection (common to both OSes)
-    let docker_available =
-        run_stdout_opt(runner, &CommandSpec::new("docker").arg("info")).is_some();
+    let docker_available = run_stdout_opt(
+        runner,
+        &CommandSpec::new("docker")
+            .arg("info")
+            .timeout_secs(PROBE_TIMEOUT_SECS),
+    )
+    .is_some();
 
     let mut container_count = 0usize;
     let mut named_volumes_set: BTreeSet<String> = BTreeSet::new();
@@ -436,41 +665,75 @@ pub fn collect_inventory(
     let mut compose_file_paths: Vec<String> = Vec::new();
 
     if docker_available {
-        if let Some(ps_out) = run_stdout_opt(runner, &CommandSpec::new("docker").args(["ps", "-aq"]))
-        {
+        // Collect networks first so custom network driver/internal/IPAM metadata can be
+        // embedded into `docker-compose.generated.yml`.
+        let mut networks_inspect_json: Option<String> = None;
+        if let Some(net_out) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("docker")
+                .args(["network", "ls", "--format", "{{json .}}"])
+                .timeout_secs(PROBE_TIMEOUT_SECS),
+        ) {
+            let net_entries = parse_json_lines(&net_out);
+            let custom_net_names: Vec<String> = net_entries
+                .iter()
+                .filter_map(|entry| entry.get("Name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|name| {
+                    !name.is_empty() && !matches!(*name, "bridge" | "default" | "host" | "none")
+                })
+                .map(ToString::to_string)
+                .collect();
+            if !custom_net_names.is_empty() {
+                let net_inspect_spec = CommandSpec::new("docker")
+                    .args(["network", "inspect"])
+                    .args(custom_net_names)
+                    .timeout_secs(PROBE_TIMEOUT_SECS);
+                networks_inspect_json = run_stdout_opt(runner, &net_inspect_spec);
+            }
+            write_json_pretty(&docker_dir.join("networks.json"), &net_entries)?;
+        }
+
+        if let Some(ps_out) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("docker")
+                .args(["ps", "-aq"])
+                .timeout_secs(PROBE_TIMEOUT_SECS),
+        ) {
             let ids: Vec<String> = ps_out.split_whitespace().map(ToString::to_string).collect();
-            if !ids.is_empty() {
-                let mut inspect_spec = CommandSpec::new("docker").arg("inspect");
-                inspect_spec = inspect_spec.args(ids);
-                if let Some(inspect_json) = run_stdout_opt(runner, &inspect_spec) {
-                    fs::write(docker_dir.join("containers-inspect.json"), &inspect_json)
-                        .context("failed to write containers-inspect.json")?;
+            if let Some(inspect_json) = inspect_docker_containers(runner, &ids) {
+                write_secret_file(&docker_dir.join("containers-inspect.json"), &inspect_json)
+                    .context("failed to write containers-inspect.json")?;
 
-                    let generated = generate_compose_from_inspect(&inspect_json)
-                        .context("failed to generate compose inventory from docker inspect")?;
+                let generated = generate_compose_from_inspect_with_networks(
+                    &inspect_json,
+                    networks_inspect_json.as_deref(),
+                )
+                .context("failed to generate compose inventory from docker inspect")?;
 
-                    fs::write(
-                        docker_dir.join("docker-compose.generated.yml"),
-                        &generated.compose_yaml,
-                    )
-                    .context("failed to write docker-compose.generated.yml")?;
+                write_secret_file(
+                    &docker_dir.join("docker-compose.generated.yml"),
+                    &generated.compose_yaml,
+                )
+                .context("failed to write docker-compose.generated.yml")?;
 
-                    write_json_pretty(
-                        &docker_dir.join("compose-files-index.json"),
-                        &generated.compose_file_paths,
-                    )?;
+                write_json_pretty(
+                    &docker_dir.join("compose-files-index.json"),
+                    &generated.compose_file_paths,
+                )?;
 
-                    container_count = generated.container_count;
-                    named_volumes_set.extend(generated.named_volumes);
-                    bind_mount_sources = generated.bind_mount_sources;
-                    compose_file_paths = generated.compose_file_paths;
-                }
+                container_count = generated.container_count;
+                named_volumes_set.extend(generated.named_volumes);
+                bind_mount_sources = generated.bind_mount_sources;
+                compose_file_paths = generated.compose_file_paths;
             }
         }
 
         if let Some(vol_out) = run_stdout_opt(
             runner,
-            &CommandSpec::new("docker").args(["volume", "ls", "--format", "{{json .}}"]),
+            &CommandSpec::new("docker")
+                .args(["volume", "ls", "--format", "{{json .}}"])
+                .timeout_secs(PROBE_TIMEOUT_SECS),
         ) {
             let vol_entries = parse_json_lines(&vol_out);
             for entry in &vol_entries {
@@ -492,14 +755,6 @@ pub fn collect_inventory(
                 }
             }
             write_json_pretty(&docker_dir.join("volumes.json"), &vol_entries)?;
-        }
-
-        if let Some(net_out) = run_stdout_opt(
-            runner,
-            &CommandSpec::new("docker").args(["network", "ls", "--format", "{{json .}}"]),
-        ) {
-            let net_entries = parse_json_lines(&net_out);
-            write_json_pretty(&docker_dir.join("networks.json"), &net_entries)?;
         }
     }
 
@@ -962,5 +1217,73 @@ enabled = false
         cfg_inc.backup.include_anonymous_docker_volumes = true;
         let m2 = collect_inventory(&make_mock(), &cfg_inc, TargetOs::Alpine, &dir2.path().join("meta")).unwrap();
         assert_eq!(m2.named_volumes, vec![anon_id.to_string(), "pg_data".to_string()]);
+    }
+
+    #[test]
+    fn test_collect_inventory_handles_vanished_container_race_and_probe_timeouts() {
+        // 1. Batch `docker inspect` exits non-zero but still prints surviving container JSON to stdout
+        let dir1 = tempdir().unwrap();
+        let meta1 = dir1.path().join("meta");
+        let mock1 = MockRunner::new();
+        mock1.push_response("hostname", CommandOutput::ok("node1\n"));
+        mock1.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock1.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock1.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock1.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+        mock1.push_response("docker ps -aq", CommandOutput::ok("alive1 vanished2\n"));
+        mock1.push_response(
+            "docker inspect alive1 vanished2",
+            CommandOutput {
+                status_code: 1,
+                stdout: sample_inspect_json().to_string(),
+                stderr: "Error: No such object: vanished2".to_string(),
+            },
+        );
+        let cfg = sample_alpine_config();
+        let m1 = collect_inventory(&mock1, &cfg, TargetOs::Alpine, &meta1).unwrap();
+        assert_eq!(m1.container_count, 1);
+        assert!(meta1.join("docker/containers-inspect.json").exists());
+        assert!(meta1.join("docker/docker-compose.generated.yml").exists());
+        // All probe calls carry explicit timeout_secs == Some(30)
+        for call in mock1.calls() {
+            assert_eq!(
+                call.timeout_secs,
+                Some(PROBE_TIMEOUT_SECS),
+                "probe {} {:?} missing timeout",
+                call.program,
+                call.args
+            );
+        }
+
+        // 2. Batch `docker inspect` exits non-zero with empty stdout -> falls back to per-container inspect
+        let dir2 = tempdir().unwrap();
+        let meta2 = dir2.path().join("meta");
+        let mock2 = MockRunner::new();
+        mock2.push_response("hostname", CommandOutput::ok("node2\n"));
+        mock2.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock2.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock2.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock2.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+        mock2.push_response("docker ps -aq", CommandOutput::ok("alive1 vanished2\n"));
+        mock2.push_response(
+            "docker inspect alive1 vanished2",
+            CommandOutput::err(1, "Error: No such object: vanished2"),
+        );
+        mock2.push_response("docker inspect alive1", CommandOutput::ok(sample_inspect_json()));
+        mock2.push_response(
+            "docker inspect vanished2",
+            CommandOutput::err(1, "Error: No such object: vanished2"),
+        );
+        let m2 = collect_inventory(&mock2, &cfg, TargetOs::Alpine, &meta2).unwrap();
+        assert_eq!(m2.container_count, 1);
+        assert!(meta2.join("docker/containers-inspect.json").exists());
+        assert!(mock2
+            .calls()
+            .iter()
+            .any(|c| c.program == "docker" && c.args == ["inspect", "alive1"]));
+        assert!(mock2
+            .calls()
+            .iter()
+            .any(|c| c.program == "docker" && c.args == ["inspect", "vanished2"]));
     }
 }

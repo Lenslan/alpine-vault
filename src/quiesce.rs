@@ -23,9 +23,16 @@ fn dedup_preserving_order(items: &[String]) -> Vec<String> {
     out
 }
 
-/// Parses `brew services list` stdout into a map of `service_name -> status`.
-fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
-    let mut statuses = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrewServiceEntry {
+    status: String,
+    user: Option<String>,
+}
+
+/// Parses `brew services list` stdout into a map of `service_name -> BrewServiceEntry`
+/// capturing both `Status` (2nd column) and optional `User` (3rd column).
+fn parse_brew_services_entries(stdout: &str) -> HashMap<String, BrewServiceEntry> {
+    let mut entries = HashMap::new();
     for line in stdout.lines() {
         let mut parts = line.split_whitespace();
         let (Some(name), Some(status)) = (parts.next(), parts.next()) else {
@@ -34,9 +41,25 @@ fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
         if name == "Name" && status == "Status" {
             continue;
         }
-        statuses.insert(name.to_string(), status.to_string());
+        let user = parts.next().map(ToString::to_string);
+        entries.insert(
+            name.to_string(),
+            BrewServiceEntry {
+                status: status.to_string(),
+                user,
+            },
+        );
     }
-    statuses
+    entries
+}
+
+/// Parses `brew services list` stdout into a map of `service_name -> status`.
+#[cfg(test)]
+fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
+    parse_brew_services_entries(stdout)
+        .into_iter()
+        .map(|(k, v)| (k, v.status))
+        .collect()
 }
 
 /// RAII guard that stops configured Docker containers, OpenRC services (Linux/Alpine),
@@ -164,10 +187,17 @@ impl<'a> ServiceGuard<'a> {
                     );
                 }
 
-                let statuses = parse_brew_services_list(&list_out.stdout);
+                let entries = parse_brew_services_entries(&list_out.stdout);
+                let current_is_non_root = std::env::var("USER").as_deref() != Ok("root")
+                    && crate::platform::is_current_user_root() != Some(true);
                 for svc in brew_services {
-                    match statuses.get(&svc).map(String::as_str) {
-                        Some("started") => {
+                    match entries.get(&svc) {
+                        Some(entry) if entry.status == "started" => {
+                            if entry.user.as_deref() == Some("root") && current_is_non_root {
+                                bail!(
+                                    "Homebrew service '{svc}' is running as root; a non-root user/LaunchAgent cannot stop it (remove from stop_brew_services or run with root privileges)"
+                                );
+                            }
                             let stop = CommandSpec::new("brew")
                                 .args(["services", "stop", &svc])
                                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
@@ -618,7 +648,7 @@ mod tests {
                 "Name          Status  User  File\n\
                  postgresql@16 started admin ~/Library/LaunchAgents/homebrew.mxcl.postgresql@16.plist\n\
                  redis         none\n\
-                 nginx         started root  /Library/LaunchDaemons/homebrew.mxcl.nginx.plist\n",
+                 nginx         started admin ~/Library/LaunchAgents/homebrew.mxcl.nginx.plist\n",
             ),
         );
 
@@ -921,5 +951,70 @@ mod tests {
         assert!(err.contains("empty.sql"), "unexpected error: {err}");
         assert!(!out_dir.join("empty.sql").exists());
         assert!(!out_dir.join(".empty.sql.tmp").exists());
+    }
+
+    #[test]
+    fn test_service_guard_macos_detects_root_brew_service_and_rolls_back() {
+        let entries = parse_brew_services_entries(
+            "Name          Status  User  File\n\
+             postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n\
+             nginx         started root  /Library/LaunchDaemons/nginx.plist\n\
+             redis         none\n",
+        );
+        assert_eq!(
+            entries.get("postgresql@16"),
+            Some(&BrewServiceEntry {
+                status: "started".to_string(),
+                user: Some("admin".to_string()),
+            })
+        );
+        assert_eq!(
+            entries.get("nginx"),
+            Some(&BrewServiceEntry {
+                status: "started".to_string(),
+                user: Some("root".to_string()),
+            })
+        );
+        assert_eq!(
+            entries.get("redis"),
+            Some(&BrewServiceEntry {
+                status: "none".to_string(),
+                user: None,
+            })
+        );
+
+        // When running as a non-root user, attempting to quiesce a root-owned Brew service
+        // must fail fast with an actionable message and roll back already-stopped services.
+        if std::env::var("USER").as_deref() != Ok("root")
+            && crate::platform::is_current_user_root() != Some(true)
+        {
+            let mock = MockRunner::new();
+            mock.push_response(
+                "brew services list",
+                CommandOutput::ok(
+                    "Name          Status  User  File\n\
+                     postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n\
+                     nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
+                ),
+            );
+            let cfg = QuiesceConfig {
+                stop_brew_services: vec!["postgresql@16".into(), "nginx".into()],
+                ..Default::default()
+            };
+            let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
+                .err()
+                .expect("root-owned brew service must fail for non-root user")
+                .to_string();
+            assert!(err.contains("nginx"));
+            assert!(err.contains("running as root"));
+            assert_eq!(
+                format_calls(&mock.calls()),
+                vec![
+                    "brew services list",
+                    "brew services stop postgresql@16",
+                    "brew services start postgresql@16",
+                ]
+            );
+        }
     }
 }

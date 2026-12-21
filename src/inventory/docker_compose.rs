@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -162,6 +162,35 @@ struct InspectNetworkSettings {
     networks: BTreeMap<String, Option<InspectNetworkEndpoint>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetworkIpamConfig {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    subnet: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    gateway: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetworkIpam {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    config: Vec<InspectNetworkIpamConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InspectNetwork {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    driver: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    internal: bool,
+    #[serde(rename = "IPAM", default, deserialize_with = "deserialize_null_default")]
+    ipam: InspectNetworkIpam,
+}
+
 // ---------------------------------------------------------------------------
 // Docker Compose YAML output models
 // ---------------------------------------------------------------------------
@@ -228,9 +257,28 @@ pub struct ComposeService {
     pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeNetworkIpamConfig {
+    pub subnet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeNetworkIpam {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config: Vec<ComposeNetworkIpamConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposeNetwork {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipam: Option<ComposeNetworkIpam>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -382,9 +430,87 @@ fn is_bind_path_source(src: &str) -> bool {
         || src.contains('\\')
 }
 
+fn parse_networks_inspect(networks_inspect_json: Option<&str>) -> HashMap<String, ComposeNetwork> {
+    let mut map = HashMap::new();
+    let Some(raw) = networks_inspect_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return map;
+    };
+    let parsed: Vec<InspectNetwork> = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to parse `docker network inspect` JSON; falling back to minimal network definitions"
+            );
+            return map;
+        }
+    };
+    for net in parsed {
+        let name = net.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let driver = (!net.driver.trim().is_empty()).then(|| net.driver.trim().to_string());
+        let internal = net.internal.then_some(true);
+        let ipam_configs: Vec<ComposeNetworkIpamConfig> = net
+            .ipam
+            .config
+            .into_iter()
+            .filter_map(|c| {
+                let subnet = c.subnet.trim();
+                if subnet.is_empty() {
+                    return None;
+                }
+                let gateway = (!c.gateway.trim().is_empty()).then(|| c.gateway.trim().to_string());
+                Some(ComposeNetworkIpamConfig {
+                    subnet: subnet.to_string(),
+                    gateway,
+                })
+            })
+            .collect();
+        let ipam = (!ipam_configs.is_empty()).then_some(ComposeNetworkIpam {
+            config: ipam_configs,
+        });
+        map.insert(
+            name.to_string(),
+            ComposeNetwork {
+                name: name.to_string(),
+                driver,
+                internal,
+                ipam,
+            },
+        );
+    }
+    map
+}
+
+fn build_compose_network(
+    net_name: &str,
+    inspected_networks: &HashMap<String, ComposeNetwork>,
+) -> ComposeNetwork {
+    if let Some(inspected) = inspected_networks.get(net_name) {
+        inspected.clone()
+    } else {
+        ComposeNetwork {
+            name: net_name.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
 /// Converts raw `docker inspect` JSON array output into a deterministic `docker-compose.yml`
 /// along with deduplicated bind mount sources, named volumes, and original compose file paths.
 pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDockerInventory> {
+    generate_compose_from_inspect_with_networks(inspect_json, None)
+}
+
+/// Converts raw `docker inspect` JSON array output and optional `docker network inspect` JSON
+/// output into a deterministic `docker-compose.yml` preserving custom network drivers,
+/// `internal` flags, and IPAM subnets.
+pub fn generate_compose_from_inspect_with_networks(
+    inspect_json: &str,
+    networks_inspect_json: Option<&str>,
+) -> Result<GeneratedDockerInventory> {
     let trimmed = inspect_json.trim();
     if trimmed.is_empty() {
         let compose_yaml =
@@ -397,6 +523,31 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
 
     let containers: Vec<InspectContainer> =
         serde_json::from_str(trimmed).context("failed to parse `docker inspect` JSON array")?;
+    let inspected_networks = parse_networks_inspect(networks_inspect_json);
+
+    // Pre-build lookup map for resolving `network_mode: "container:<id_or_name>"` to
+    // `"service:<target_service>"` across the inspected batch.
+    let mut container_to_service: HashMap<String, String> = HashMap::new();
+    let mut id_service_pairs: Vec<(String, String)> = Vec::new();
+    for (idx, c) in containers.iter().enumerate() {
+        let raw_name = c.name.trim().trim_start_matches('/');
+        let service_name = if raw_name.is_empty() {
+            format!("container_{idx}")
+        } else {
+            raw_name.to_string()
+        };
+        if !raw_name.is_empty() {
+            container_to_service.insert(raw_name.to_string(), service_name.clone());
+        }
+        let cid = c.id.trim();
+        if !cid.is_empty() {
+            container_to_service.insert(cid.to_string(), service_name.clone());
+            if cid.len() >= 12 {
+                container_to_service.insert(cid[..12].to_string(), service_name.clone());
+            }
+            id_service_pairs.push((cid.to_string(), service_name));
+        }
+    }
 
     let mut compose = ComposeFile::default();
     let mut bind_sources = BTreeSet::new();
@@ -415,6 +566,7 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             .config
             .env
             .iter()
+            .filter(|e| !e.starts_with("HOSTNAME="))
             .map(|e| escape_compose_dollar(e))
             .collect();
         env.sort();
@@ -483,42 +635,61 @@ pub fn generate_compose_from_inspect(inspect_json: &str) -> Result<GeneratedDock
             }
         }
 
-        // Network mode / custom networks (preserving custom DNS aliases)
+        // Network mode / custom networks (preserving custom DNS aliases and rewriting
+        // `container:<id_or_name>` to `service:<target_service>` when resolvable).
         let nm = c.host_config.network_mode.trim();
-        let (network_mode, service_networks) =
-            if nm == "host" || nm == "none" || nm.starts_with("container:") {
-                (Some(nm.to_string()), BTreeMap::new())
-            } else {
-                let mut nets = BTreeMap::new();
-                for (net_name, maybe_endpoint) in &c.network_settings.networks {
-                    if !matches!(net_name.as_str(), "bridge" | "default" | "host" | "none") {
-                        let aliases = maybe_endpoint
-                            .as_ref()
-                            .map(|ep| filter_network_aliases(&ep.aliases, &c.id, raw_name))
-                            .unwrap_or_default();
-                        nets.insert(net_name.clone(), ComposeServiceNetwork { aliases });
-                        compose.networks.insert(
-                            net_name.clone(),
-                            ComposeNetwork {
-                                name: net_name.clone(),
-                            },
-                        );
-                    }
+        let (network_mode, service_networks) = if nm == "host" || nm == "none" {
+            (Some(nm.to_string()), BTreeMap::new())
+        } else if let Some(raw_target) = nm.strip_prefix("container:") {
+            let target = raw_target.trim().trim_start_matches('/');
+            let resolved = container_to_service.get(target).cloned().or_else(|| {
+                if target.len() >= 12 {
+                    id_service_pairs
+                        .iter()
+                        .find(|(full_id, _)| full_id.starts_with(target))
+                        .map(|(_, svc)| svc.clone())
+                } else {
+                    None
                 }
-                if c.network_settings.networks.is_empty()
-                    && !nm.is_empty()
-                    && !matches!(nm, "bridge" | "default" | "host" | "none")
-                {
-                    nets.insert(nm.to_string(), ComposeServiceNetwork::default());
+            });
+            match resolved {
+                Some(target_svc) => (Some(format!("service:{target_svc}")), BTreeMap::new()),
+                None => {
+                    tracing::warn!(
+                        service = %service_name,
+                        network_mode = %nm,
+                        "could not resolve container network_mode target to a service in this inspect batch"
+                    );
+                    (Some(nm.to_string()), BTreeMap::new())
+                }
+            }
+        } else {
+            let mut nets = BTreeMap::new();
+            for (net_name, maybe_endpoint) in &c.network_settings.networks {
+                if !matches!(net_name.as_str(), "bridge" | "default" | "host" | "none") {
+                    let aliases = maybe_endpoint
+                        .as_ref()
+                        .map(|ep| filter_network_aliases(&ep.aliases, &c.id, raw_name))
+                        .unwrap_or_default();
+                    nets.insert(net_name.clone(), ComposeServiceNetwork { aliases });
                     compose.networks.insert(
-                        nm.to_string(),
-                        ComposeNetwork {
-                            name: nm.to_string(),
-                        },
+                        net_name.clone(),
+                        build_compose_network(net_name, &inspected_networks),
                     );
                 }
-                (None, nets)
-            };
+            }
+            if c.network_settings.networks.is_empty()
+                && !nm.is_empty()
+                && !matches!(nm, "bridge" | "default" | "host" | "none")
+            {
+                nets.insert(nm.to_string(), ComposeServiceNetwork::default());
+                compose.networks.insert(
+                    nm.to_string(),
+                    build_compose_network(nm, &inspected_networks),
+                );
+            }
+            (None, nets)
+        };
 
         // Extract original compose file paths from standard Docker Compose label.
         if let Some(cfg_files) = c.config.labels.get("com.docker.compose.project.config_files") {
@@ -697,7 +868,8 @@ pub fn export_named_volumes(
     let mut seen_archives = HashSet::new();
     let mut exported = Vec::new();
 
-    for vol in volumes {
+    let pid = std::process::id();
+    for (idx, vol) in volumes.iter().enumerate() {
         let vol_trimmed = vol.trim();
         if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
             continue;
@@ -712,9 +884,12 @@ pub fn export_named_volumes(
             );
         }
 
+        let container_name = format!("alpine-vault-vol-{pid}-{idx}");
         let mut spec = CommandSpec::new("docker").args([
             "run",
             "--rm",
+            "--name",
+            &container_name,
             "-v",
             &format!("{vol_trimmed}:/src:ro"),
             "-v",
@@ -731,10 +906,25 @@ pub fn export_named_volumes(
             spec = spec.timeout_secs(secs);
         }
 
-        let out = runner
-            .run(&spec)
-            .with_context(|| format!("failed to run docker volume export for '{vol_trimmed}'"))?;
+        let cleanup_orphan = |name: &str| {
+            let rm_spec = CommandSpec::new("docker")
+                .args(["rm", "-f", name])
+                .ignore_shutdown(true)
+                .timeout_secs(15);
+            let _ = runner.run(&rm_spec);
+        };
+
+        let out = match runner.run(&spec) {
+            Ok(out) => out,
+            Err(err) => {
+                cleanup_orphan(&container_name);
+                return Err(err).with_context(|| {
+                    format!("failed to run docker volume export for '{vol_trimmed}'")
+                });
+            }
+        };
         if !out.success() {
+            cleanup_orphan(&container_name);
             bail!(
                 "docker volume export failed for '{}' (exit {}): {}",
                 vol_trimmed,
@@ -976,13 +1166,15 @@ mod tests {
         assert_eq!(
             parsed.networks.get("frontend_net"),
             Some(&ComposeNetwork {
-                name: "frontend_net".to_string()
+                name: "frontend_net".to_string(),
+                ..Default::default()
             })
         );
         assert_eq!(
             parsed.networks.get("myapp_default"),
             Some(&ComposeNetwork {
-                name: "myapp_default".to_string()
+                name: "myapp_default".to_string(),
+                ..Default::default()
             })
         );
         assert!(!parsed.networks.contains_key("bridge"));
@@ -1084,7 +1276,8 @@ mod tests {
         assert_eq!(
             parsed.networks.get("custom_app_net"),
             Some(&ComposeNetwork {
-                name: "custom_app_net".to_string()
+                name: "custom_app_net".to_string(),
+                ..Default::default()
             })
         );
         // Only absolute bind source `/abs/data` is collected, not `./relative_dir`.
@@ -1160,7 +1353,7 @@ mod tests {
             .contains(&"alpine:latest".to_string()));
         assert_eq!(fallback_mock.calls()[0].timeout_secs, None);
 
-        // Non-zero exit from docker returns error.
+        // Non-zero exit from docker returns error and cleans up named helper container via `docker rm -f`.
         let failing = MockRunner::new();
         failing.push_response("docker", CommandOutput::err(1, "volume not found"));
         let err = export_named_volumes(
@@ -1174,6 +1367,21 @@ mod tests {
         .expect_err("non-zero docker exit should fail");
         assert!(err.to_string().contains("bad_vol"));
         assert!(err.to_string().contains("volume not found"));
+        let fail_calls = failing.calls();
+        assert_eq!(fail_calls.len(), 2);
+        let run_name_idx = fail_calls[0]
+            .args
+            .iter()
+            .position(|a| a == "--name")
+            .expect("docker run must pass --name");
+        let run_container_name = &fail_calls[0].args[run_name_idx + 1];
+        assert!(run_container_name.starts_with("alpine-vault-vol-"));
+        assert_eq!(
+            fail_calls[1].args,
+            vec!["rm", "-f", run_container_name.as_str()]
+        );
+        assert!(fail_calls[1].ignore_shutdown);
+        assert_eq!(fail_calls[1].timeout_secs, Some(15));
     }
 
     #[test]
@@ -1426,6 +1634,130 @@ mod tests {
                     aliases: vec!["redis".to_string()],
                 }
             )])
+        );
+    }
+
+    #[test]
+    fn test_generate_compose_resolves_container_network_mode_filters_hostname_and_preserves_network_inspect(
+    ) {
+        let inspect_json = r#"[
+          {
+            "Id": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999",
+            "Name": "/gluetun",
+            "Config": {
+              "Image": "qmcgaw/gluetun:latest",
+              "Env": ["HOSTNAME=aaaabbbbcccc", "VPN_SERVICE_PROVIDER=mullvad"]
+            },
+            "HostConfig": {
+              "NetworkMode": "isolated_net"
+            },
+            "NetworkSettings": {
+              "Networks": {
+                "isolated_net": {}
+              }
+            }
+          },
+          {
+            "Id": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+            "Name": "/downloader",
+            "Config": {
+              "Image": "linuxserver/qbittorrent:latest",
+              "Env": ["HOSTNAME=111122223333", "PUID=1000"]
+            },
+            "HostConfig": {
+              "NetworkMode": "container:aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"
+            },
+            "NetworkSettings": { "Networks": {} }
+          },
+          {
+            "Name": "/sidecar-short-id",
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": { "NetworkMode": "container:aaaabbbbcccc" },
+            "NetworkSettings": { "Networks": {} }
+          },
+          {
+            "Name": "/sidecar-by-name",
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": { "NetworkMode": "container:gluetun" },
+            "NetworkSettings": { "Networks": {} }
+          },
+          {
+            "Name": "/sidecar-unresolved",
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": { "NetworkMode": "container:vanished999999" },
+            "NetworkSettings": { "Networks": {} }
+          }
+        ]"#;
+
+        let networks_inspect_json = r#"[
+          {
+            "Name": "isolated_net",
+            "Driver": "bridge",
+            "Internal": true,
+            "IPAM": {
+              "Config": [
+                { "Subnet": "172.28.0.0/16", "Gateway": "172.28.0.1" }
+              ]
+            }
+          }
+        ]"#;
+
+        let generated = generate_compose_from_inspect_with_networks(
+            inspect_json,
+            Some(networks_inspect_json),
+        )
+        .expect("generate compose with networks should succeed");
+        let parsed: ComposeFile = serde_yaml::from_str(&generated.compose_yaml).unwrap();
+
+        // HOSTNAME=... runtime noise filtered out
+        let gluetun = parsed.services.get("gluetun").unwrap();
+        assert_eq!(gluetun.environment, vec!["VPN_SERVICE_PROVIDER=mullvad"]);
+        let downloader = parsed.services.get("downloader").unwrap();
+        assert_eq!(downloader.environment, vec!["PUID=1000"]);
+
+        // container:<full_id|short_id|name> rewritten to service:gluetun
+        assert_eq!(downloader.network_mode.as_deref(), Some("service:gluetun"));
+        assert_eq!(
+            parsed
+                .services
+                .get("sidecar-short-id")
+                .unwrap()
+                .network_mode
+                .as_deref(),
+            Some("service:gluetun")
+        );
+        assert_eq!(
+            parsed
+                .services
+                .get("sidecar-by-name")
+                .unwrap()
+                .network_mode
+                .as_deref(),
+            Some("service:gluetun")
+        );
+        // Unresolved target preserved as-is
+        assert_eq!(
+            parsed
+                .services
+                .get("sidecar-unresolved")
+                .unwrap()
+                .network_mode
+                .as_deref(),
+            Some("container:vanished999999")
+        );
+
+        // Custom network metadata preserved from `docker network inspect`
+        let net = parsed.networks.get("isolated_net").unwrap();
+        assert_eq!(net.name, "isolated_net");
+        assert_eq!(net.driver.as_deref(), Some("bridge"));
+        assert_eq!(net.internal, Some(true));
+        let ipam = net.ipam.as_ref().expect("ipam should be preserved");
+        assert_eq!(
+            ipam.config,
+            vec![ComposeNetworkIpamConfig {
+                subnet: "172.28.0.0/16".to_string(),
+                gateway: Some("172.28.0.1".to_string()),
+            }]
         );
     }
 }
