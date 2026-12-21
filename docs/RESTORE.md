@@ -48,7 +48,9 @@ mkdir -p /mnt/target/boot/efi
 mount /dev/sda1 /mnt/target/boot/efi
 ```
 
-> 安全提示：`restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`。
+> 安全提示：
+> - `restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`。
+> - UEFI 模式下必须提前挂载 FAT32 EFI 系统分区（ESP，如 `/mnt/target/boot/efi`）；若 ESP 未实际挂载，`restore-alpine` 会直接中止，防止将 GRUB 误装进根文件系统。
 
 ### 1.3 挂载 Restic 仓库（CloudDrive2 或 U 盘）
 
@@ -87,7 +89,7 @@ mount -o ro /dev/sdb1 /mnt/usb
   --efi-dir /mnt/target/boot/efi
 ```
 
-- **BIOS + GRUB 或 extlinux 机器**（需指定 `--boot-disk` 写入 MBR/引导扇区）：
+- **BIOS + GRUB 或 extlinux 机器**（需指定 `--boot-disk` 写入 MBR/引导扇区；BIOS GRUB 会显式使用 `--target=i386-pc` 安装）：
 
 ```sh
 /root/alpine-vault restore-alpine \
@@ -97,11 +99,13 @@ mount -o ro /dev/sdb1 /mnt/usb
   --boot-disk /dev/sda
 ```
 
+- **多主机共享仓库**：若多个主机共用同一个 Restic 仓库，请附加 `--host <HOST>`（例如 `--host alpine-prod-01`），使 `--snapshot latest` 精确解析为该主机的最新快照而非仓库内其他主机的快照。
+
 > `restore-alpine` 会自动完成：
 > - 在目标磁盘上创建临时 Restic 缓存目录（`<target>/.alpine-vault-restic-cache`，恢复结束后自动清理），避免在大容量还原时将索引缓存写入 Live ISO 内存 `tmpfs` 导致 RAM OOM；
 > - 全盘文件还原，并重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`；
-> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 重写 `/mnt/target/etc/fstab`；
-> - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下除写入常规 NVRAM 引导项外，还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），确保更换新主板或无 NVRAM 写入权限时仍能正常启动。
+> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 与文件系统类型重写 `/mnt/target/etc/fstab`；
+> - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下会强制验证 ESP 已挂载，除写入常规 NVRAM 引导项外还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），BIOS GRUB 模式下显式传入 `--target=i386-pc` 防止在 UEFI Live ISO 环境下误判引导目标。
 
 ### 1.5 重启前检查与网卡核对
 
@@ -177,6 +181,9 @@ alpine-vault restore-macos \
 
 常用高级选项与注意事项：
 
+- `--host <HOST>`：当多台主机共用同一个 Restic 仓库时，指定源主机名过滤快照，确保 `--snapshot latest` 精确解析为目标主机的最新快照。
+- `--cache-dir <DIR>`：指定本地 SSD 上的 Restic 缓存目录（如 `--cache-dir ~/Library/Caches/alpine-vault`），从 CloudDrive2 / FUSE 挂载恢复时可大幅加速元数据与索引读取。
+- `--cleanup-archives`：在所有 Docker 命名卷成功导入后自动删除 `<dest>/meta/docker/volume_archives/` 目录，释放临时 `.tar` 归档占用的额外磁盘空间。
 - `--no-start`：仅恢复文件、导入命名卷并生成 `docker-compose.macos.yml`，不自动执行 `docker compose up -d`，便于先审阅配置。
 - `--helper-image <IMAGE>`：指定导入 Docker 命名卷所用的辅助镜像（默认 `alpine:latest`）；在国内网络或离线环境下可替换为私有镜像源（如 `--helper-image registry.local/alpine:3.20`）。
 - `--overwrite-volumes`：默认情况下若目标 macOS Docker 中已存在同名命名卷，工具会中止导入以防误覆盖现有数据；确认需要清空并覆盖旧卷时再显式传入该参数。

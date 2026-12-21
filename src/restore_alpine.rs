@@ -20,6 +20,7 @@ pub struct AlpineRestoreOptions {
     pub password_file: String,
     pub target: PathBuf,
     pub snapshot: String,
+    pub host: Option<String>,
     pub meta_dir: String,
     pub boot_disk: Option<String>,
     pub efi_dir: Option<PathBuf>,
@@ -108,9 +109,9 @@ fn token_spans(line: &str, max_tokens: usize) -> Vec<(usize, usize)> {
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
-/// `mount_uuids`, and synchronizes the 3rd (`fstype`) column when `mount_fstypes` reports a
-/// different filesystem type on the restored target, preserving blank lines, comments, and
-/// column formatting verbatim.
+/// `mount_uuids`, and synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
+/// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
+/// preserving blank lines, comments, and column formatting verbatim.
 pub fn rewrite_fstab_uuids_and_fstypes(
     original_fstab: &str,
     mount_uuids: &HashMap<String, String>,
@@ -127,7 +128,7 @@ pub fn rewrite_fstab_uuids_and_fstypes(
             continue;
         }
 
-        let spans = token_spans(line, 3);
+        let spans = token_spans(line, 4);
         if spans.len() < 2 {
             output.push_str(raw_line);
             continue;
@@ -150,7 +151,8 @@ pub fn rewrite_fstab_uuids_and_fstypes(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
 
-        let new_fstype = matched_fstype.filter(|&fs| spans.len() >= 3 && fs != fstype);
+        let new_fstype =
+            matched_fstype.filter(|&fs| spans.len() >= 3 && !fs.eq_ignore_ascii_case(fstype));
 
         if is_virtual_pseudo_fs(fstype) && matched_uuid.is_none() && new_fstype.is_none() {
             output.push_str(raw_line);
@@ -171,6 +173,21 @@ pub fn rewrite_fstab_uuids_and_fstypes(
                 output.push_str(new_fs);
                 cursor = spans[2].1;
                 notes.push(format!("updated {norm_mp} fstype: {fstype} -> {new_fs}"));
+
+                if spans.len() >= 4 {
+                    let old_opts = &line[spans[3].0..spans[3].1];
+                    let safe_opts = if new_fs.eq_ignore_ascii_case("vfat") {
+                        "defaults"
+                    } else {
+                        "defaults,relatime"
+                    };
+                    output.push_str(&line[cursor..spans[3].0]);
+                    output.push_str(safe_opts);
+                    cursor = spans[3].1;
+                    notes.push(format!(
+                        "reset {norm_mp} mount options ({old_opts} -> {safe_opts}) after fstype change ({fstype} -> {new_fs}); review advanced options (e.g. btrfs subvol=) manually"
+                    ));
+                }
             }
             output.push_str(&line[cursor..]);
             output.push_str(ending);
@@ -334,11 +351,139 @@ fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
     rewritten
 }
 
+fn replace_rootfstype_tokens_in_line(line: &str, new_root_fstype: &str) -> String {
+    let mut rewritten = String::with_capacity(line.len() + new_root_fstype.len() + 8);
+    let mut cursor = 0usize;
+    let bytes = line.as_bytes();
+    let needle = "rootfstype=";
+
+    while let Some(rel_idx) = line[cursor..].find(needle) {
+        let abs_idx = cursor + rel_idx;
+        let valid_boundary = abs_idx == 0
+            || bytes[abs_idx - 1].is_ascii_whitespace()
+            || matches!(bytes[abs_idx - 1], b'"' | b'\'' | b'=');
+        let val_start = abs_idx + needle.len();
+
+        if !valid_boundary {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let rest = &line[val_start..];
+        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner_start = val_start + 1;
+            if let Some(close_rel) = line[inner_start..].find(quote) {
+                let inner_end = inner_start + close_rel;
+                let inner = &line[inner_start..inner_end];
+                if !inner.is_empty() && !inner.contains(char::is_whitespace) {
+                    rewritten.push_str(&line[cursor..inner_start]);
+                    rewritten.push_str(new_root_fstype);
+                    cursor = inner_end;
+                    continue;
+                }
+            }
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let val_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .map(|off| val_start + off)
+            .unwrap_or(line.len());
+        let val = &line[val_start..val_end];
+        if !val.is_empty() {
+            rewritten.push_str(&line[cursor..abs_idx]);
+            rewritten.push_str("rootfstype=");
+            rewritten.push_str(new_root_fstype);
+            cursor = val_end;
+        } else {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+        }
+    }
+    rewritten.push_str(&line[cursor..]);
+    rewritten
+}
+
+fn append_fs_to_modules_tokens_in_line(line: &str, new_root_fstype: &str) -> String {
+    let mut rewritten = String::with_capacity(line.len() + new_root_fstype.len() + 8);
+    let mut cursor = 0usize;
+    let bytes = line.as_bytes();
+    let needle = "modules=";
+
+    while let Some(rel_idx) = line[cursor..].find(needle) {
+        let abs_idx = cursor + rel_idx;
+        let valid_boundary = abs_idx == 0
+            || bytes[abs_idx - 1].is_ascii_whitespace()
+            || matches!(bytes[abs_idx - 1], b'"' | b'\'' | b'=');
+        let val_start = abs_idx + needle.len();
+
+        if !valid_boundary {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let rest = &line[val_start..];
+        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner_start = val_start + 1;
+            if let Some(close_rel) = line[inner_start..].find(quote) {
+                let inner_end = inner_start + close_rel;
+                let inner = &line[inner_start..inner_end];
+                if !inner.contains(char::is_whitespace) {
+                    let already_present = inner
+                        .split(',')
+                        .any(|m| m.trim().eq_ignore_ascii_case(new_root_fstype));
+                    rewritten.push_str(&line[cursor..inner_end]);
+                    if !already_present {
+                        if !inner.is_empty() {
+                            rewritten.push(',');
+                        }
+                        rewritten.push_str(new_root_fstype);
+                    }
+                    cursor = inner_end;
+                    continue;
+                }
+            }
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let val_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .map(|off| val_start + off)
+            .unwrap_or(line.len());
+        let val = &line[val_start..val_end];
+        let already_present = val
+            .split(',')
+            .any(|m| m.trim().eq_ignore_ascii_case(new_root_fstype));
+        rewritten.push_str(&line[cursor..val_end]);
+        if !already_present {
+            if !val.is_empty() {
+                rewritten.push(',');
+            }
+            rewritten.push_str(new_root_fstype);
+        }
+        cursor = val_end;
+    }
+    rewritten.push_str(&line[cursor..]);
+    rewritten
+}
+
 /// Replaces any `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
-/// argument in `APPEND` lines of `extlinux.conf` with `root=UUID=<new_root_uuid>`, preserving
-/// all other lines and boot flags verbatim.
-pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
+/// argument in `APPEND` lines of `extlinux.conf` with `root=UUID=<new_root_uuid>`, and when
+/// `new_root_fstype` is `Some(fs)` also updates `rootfstype=<old>` to `rootfstype=<fs>` and
+/// appends `,<fs>` to `modules=<list>` tokens if not already present.
+pub fn rewrite_extlinux_root_and_fstype(
+    conf: &str,
+    new_root_uuid: &str,
+    new_root_fstype: Option<&str>,
+) -> String {
     let mut output = String::with_capacity(conf.len() + 64);
+    let fs_opt = new_root_fstype.map(str::trim).filter(|s| !s.is_empty());
 
     for raw_line in conf.split_inclusive('\n') {
         let (line, ending) = split_line_and_ending(raw_line);
@@ -348,12 +493,86 @@ pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
             .next()
             .is_some_and(|kw| kw.eq_ignore_ascii_case("APPEND"));
 
-        if !is_append || !line.contains("root=") {
+        if !is_append {
             output.push_str(raw_line);
             continue;
         }
 
-        output.push_str(&replace_root_uuid_tokens_in_line(line, new_root_uuid));
+        let needs_root = line.contains("root=");
+        let needs_fs =
+            fs_opt.is_some() && (line.contains("rootfstype=") || line.contains("modules="));
+        if !needs_root && !needs_fs {
+            output.push_str(raw_line);
+            continue;
+        }
+
+        let mut updated = if needs_root {
+            replace_root_uuid_tokens_in_line(line, new_root_uuid)
+        } else {
+            line.to_string()
+        };
+        if let Some(fs) = fs_opt {
+            if updated.contains("rootfstype=") {
+                updated = replace_rootfstype_tokens_in_line(&updated, fs);
+            }
+            if updated.contains("modules=") {
+                updated = append_fs_to_modules_tokens_in_line(&updated, fs);
+            }
+        }
+        output.push_str(&updated);
+        output.push_str(ending);
+    }
+
+    output
+}
+
+/// Replaces any `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
+/// argument in `APPEND` lines of `extlinux.conf` with `root=UUID=<new_root_uuid>`, preserving
+/// all other lines and boot flags verbatim.
+pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
+    rewrite_extlinux_root_and_fstype(conf, new_root_uuid, None)
+}
+
+/// Rewrites `root=...` references in `/etc/update-extlinux.conf` (ignoring comments), and when
+/// `new_root_fstype` is `Some(fs)` also updates `rootfstype=<old>` and appends `,<fs>` to
+/// `modules=<list>` tokens if not already present.
+pub fn rewrite_update_extlinux_conf_root_and_fstype(
+    conf: &str,
+    new_root_uuid: &str,
+    new_root_fstype: Option<&str>,
+) -> String {
+    let mut output = String::with_capacity(conf.len() + 64);
+    let fs_opt = new_root_fstype.map(str::trim).filter(|s| !s.is_empty());
+
+    for raw_line in conf.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            output.push_str(raw_line);
+            continue;
+        }
+        let needs_root = line.contains("root=");
+        let needs_fs =
+            fs_opt.is_some() && (line.contains("rootfstype=") || line.contains("modules="));
+        if !needs_root && !needs_fs {
+            output.push_str(raw_line);
+            continue;
+        }
+
+        let mut updated = if needs_root {
+            replace_root_uuid_tokens_in_line(line, new_root_uuid)
+        } else {
+            line.to_string()
+        };
+        if let Some(fs) = fs_opt {
+            if updated.contains("rootfstype=") {
+                updated = replace_rootfstype_tokens_in_line(&updated, fs);
+            }
+            if updated.contains("modules=") {
+                updated = append_fs_to_modules_tokens_in_line(&updated, fs);
+            }
+        }
+        output.push_str(&updated);
         output.push_str(ending);
     }
 
@@ -363,20 +582,18 @@ pub fn rewrite_extlinux_root_uuid(conf: &str, new_root_uuid: &str) -> String {
 /// Rewrites `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
 /// references in `/etc/update-extlinux.conf` (ignoring comments).
 pub fn rewrite_update_extlinux_conf_root_uuid(conf: &str, new_root_uuid: &str) -> String {
-    let mut output = String::with_capacity(conf.len() + 64);
+    rewrite_update_extlinux_conf_root_and_fstype(conf, new_root_uuid, None)
+}
 
-    for raw_line in conf.split_inclusive('\n') {
-        let (line, ending) = split_line_and_ending(raw_line);
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') || !line.contains("root=") {
-            output.push_str(raw_line);
-            continue;
-        }
-        output.push_str(&replace_root_uuid_tokens_in_line(line, new_root_uuid));
-        output.push_str(ending);
-    }
-
-    output
+/// Pure-Rust GPT partition table header detection reading LBA 1 bytes `512..520` and checking for
+/// the standard `"EFI PART"` signature. Returns `None` if the device/file cannot be opened or read.
+pub fn detect_gpt_magic(disk_path: &Path) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(disk_path).ok()?;
+    file.seek(SeekFrom::Start(512)).ok()?;
+    let mut buf = [0u8; 8];
+    file.read_exact(&mut buf).ok()?;
+    Some(&buf == b"EFI PART")
 }
 
 /// Parses `UUID="..."` or `UUID='...'` from BusyBox `blkid <dev>` output
@@ -573,22 +790,48 @@ impl Drop for ChrootMountGuard<'_> {
             let spec = CommandSpec::new("umount")
                 .arg(&dst_str)
                 .ignore_shutdown(true);
-            match self.runner.run(&spec) {
-                Ok(out) if out.success() => {}
+            let primary_ok = match self.runner.run(&spec) {
+                Ok(out) if out.success() => true,
                 Ok(out) => {
-                    error!(
+                    warn!(
                         path = %dst_str,
                         exit_code = out.status_code,
                         stderr = %out.stderr.trim(),
-                        "failed to unmount chroot bind mount"
+                        "failed to unmount chroot bind mount; retrying with lazy unmount (`umount -l`)"
                     );
+                    false
                 }
                 Err(err) => {
-                    error!(
+                    warn!(
                         path = %dst_str,
                         error = %err,
-                        "error executing umount for chroot bind mount"
+                        "error executing umount for chroot bind mount; retrying with lazy unmount (`umount -l`)"
                     );
+                    false
+                }
+            };
+
+            if !primary_ok {
+                let lazy_spec = CommandSpec::new("umount")
+                    .args(["-l", &dst_str])
+                    .ignore_shutdown(true);
+                match self.runner.run(&lazy_spec) {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => {
+                        error!(
+                            path = %dst_str,
+                            exit_code = out.status_code,
+                            stderr = %out.stderr.trim(),
+                            "failed to lazy-unmount chroot bind mount (`umount -l`)"
+                        );
+                    }
+                    Err(err) => {
+                        error!(
+                            path = %dst_str,
+                            error = %err,
+                            "error executing lazy umount (`umount -l`) for chroot bind mount"
+                        );
+                    }
                 }
             }
         }
@@ -675,6 +918,7 @@ fn try_restore_and_load_system_info(
 fn resolve_and_load_system_info(
     repo: &ResticRepo<'_>,
     snapshot: &str,
+    host: Option<&str>,
     meta_dir: &str,
     staging: &Path,
 ) -> Result<(SystemInfo, PathBuf)> {
@@ -692,7 +936,7 @@ fn resolve_and_load_system_info(
     }
 
     // 2. O(1) snapshot tag `meta_dir:<path>`
-    if let Some(tagged_meta) = repo.snapshot_meta_dir_tag(snapshot) {
+    if let Some(tagged_meta) = repo.snapshot_meta_dir_tag(snapshot, host) {
         let norm = normalize_posix_path(&tagged_meta);
         if tried.insert(norm.clone()) {
             if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
@@ -1006,6 +1250,14 @@ fn detect_bootloader_choice(
         .map(|b| b.kind.to_ascii_lowercase())
         .unwrap_or_default();
 
+    if opts.efi_dir.is_some() && kind_hint == "extlinux" {
+        bail!(
+            "--efi-dir was specified, but snapshot metadata indicates BIOS-only 'extlinux' bootloader; \
+             extlinux cannot be installed onto a UEFI EFI System Partition (omit --efi-dir and pass --boot-disk, \
+             or use --skip-bootloader to migrate to UEFI GRUB manually)"
+        );
+    }
+
     let has_extlinux = target.join("boot/extlinux.conf").exists()
         || target.join("etc/update-extlinux.conf").exists();
     let has_grub = target.join("boot/grub/grub.cfg").exists()
@@ -1092,6 +1344,8 @@ pub fn run_restore_alpine(
     runner: &dyn CommandRunner,
     opts: &AlpineRestoreOptions,
 ) -> Result<AlpineRestoreSummary> {
+    let _ = crate::lock::ShutdownFlag::install_signal_handler();
+
     if !opts.dry_run && crate::platform::is_current_user_root() == Some(false) {
         bail!(
             "restore-alpine must be run as root (effective UID 0) to preserve Linux ownership, \
@@ -1184,11 +1438,14 @@ pub fn run_restore_alpine(
         (Some(guard), repo)
     };
 
+    let effective_snapshot = repo.resolve_snapshot_id(&opts.snapshot, opts.host.as_deref())?;
+
     let meta_staging =
         tempfile::tempdir().context("failed to create temporary metadata staging directory")?;
     let (system_info, extracted_meta_dir) = resolve_and_load_system_info(
         &repo,
-        &opts.snapshot,
+        &effective_snapshot,
+        opts.host.as_deref(),
         &opts.meta_dir,
         meta_staging.path(),
     )?;
@@ -1196,7 +1453,7 @@ pub fn run_restore_alpine(
     if system_info.source_os != TargetOs::Alpine {
         bail!(
             "snapshot '{}' was created on '{}' ({}); Alpine 1:1 full-disk restore only supports Alpine Linux snapshots",
-            opts.snapshot,
+            effective_snapshot,
             system_info.source_os.as_str(),
             if system_info.source_os == TargetOs::MacOs {
                 "use `restore-macos` for macOS snapshots"
@@ -1245,7 +1502,7 @@ pub fn run_restore_alpine(
         }
 
         info!(
-            snapshot = %opts.snapshot,
+            snapshot = %effective_snapshot,
             target = %canonical_target.display(),
             source_os = %system_info.source_os.as_str(),
             arch = %system_info.arch,
@@ -1253,7 +1510,7 @@ pub fn run_restore_alpine(
         );
 
         return Ok(AlpineRestoreSummary {
-            snapshot: opts.snapshot.clone(),
+            snapshot: effective_snapshot,
             target: canonical_target,
             fstab_notes: preview_notes,
             bootloader_repaired: false,
@@ -1264,11 +1521,11 @@ pub fn run_restore_alpine(
     drop(meta_staging);
 
     info!(
-        snapshot = %opts.snapshot,
+        snapshot = %effective_snapshot,
         target = %canonical_target.display(),
         "restoring complete Alpine root filesystem"
     );
-    repo.restore(&opts.snapshot, &canonical_target, &[])
+    repo.restore(&effective_snapshot, &canonical_target, &[])
         .context("failed to restore root filesystem from Restic snapshot")?;
     drop(_cache_guard);
 
@@ -1337,19 +1594,51 @@ pub fn run_restore_alpine(
             );
         }
 
+        if choice == BootloaderChoice::UefiGrub {
+            let efi_rel = resolve_efi_chroot_path(opts, &canonical_target);
+            let efi_norm = normalize_posix_path(&efi_rel);
+            if !mount_uuids.contains_key(&efi_norm) && !mount_fstypes.contains_key(&efi_norm) {
+                bail!(
+                    "UEFI EFI System Partition '{}' is not mounted; mount your FAT32 ESP before restoring to avoid installing GRUB into the root filesystem",
+                    efi_norm
+                );
+            }
+            if let Some(efi_fs) = mount_fstypes.get(&efi_norm) {
+                if !matches!(efi_fs.to_ascii_lowercase().as_str(), "vfat" | "fat32" | "msdos") {
+                    warn!(
+                        efi_dir = %efi_norm,
+                        fstype = %efi_fs,
+                        "UEFI EFI System Partition filesystem is not vfat/fat32/msdos"
+                    );
+                    fstab_notes.push(format!(
+                        "warning: UEFI EFI System Partition '{efi_norm}' has filesystem '{efi_fs}' (expected vfat/fat32/msdos)"
+                    ));
+                }
+            }
+        }
+
         // Ensure `/etc/mkinitfs/mkinitfs.conf` includes required storage & filesystem features
-        // for the restored target hardware (e.g. NVMe or changed root filesystem type).
+        // for the restored target hardware (e.g. NVMe/virtio/mmc/scsi/lvm/raid or changed root fstype).
         let mkinitfs_conf_path = canonical_target
             .join("etc")
             .join("mkinitfs")
             .join("mkinitfs.conf");
         if mkinitfs_conf_path.is_file() {
             let mut required_features: Vec<&str> = Vec::new();
-            if mount_sources
-                .get("/")
-                .is_some_and(|dev| dev.starts_with("/dev/nvme"))
-            {
-                required_features.push("nvme");
+            if let Some(dev) = mount_sources.get("/") {
+                if dev.starts_with("/dev/nvme") {
+                    required_features.push("nvme");
+                } else if dev.starts_with("/dev/vd") {
+                    required_features.push("virtio");
+                } else if dev.starts_with("/dev/mmcblk") {
+                    required_features.push("mmc");
+                } else if dev.starts_with("/dev/sd") {
+                    required_features.push("scsi");
+                } else if dev.starts_with("/dev/mapper/") {
+                    required_features.push("lvm");
+                } else if dev.starts_with("/dev/md") {
+                    required_features.push("raid");
+                }
             }
             if let Some(root_fs) = mount_fstypes.get("/") {
                 match root_fs.to_ascii_lowercase().as_str() {
@@ -1479,7 +1768,11 @@ pub fn run_restore_alpine(
             }
             BootloaderChoice::BiosGrub => {
                 let boot_disk = opts.boot_disk.as_deref().unwrap_or("").trim();
-                run_checked_chroot(runner, &canonical_target, &["grub-install", boot_disk])?;
+                run_checked_chroot(
+                    runner,
+                    &canonical_target,
+                    &["grub-install", "--target=i386-pc", boot_disk],
+                )?;
                 run_checked_chroot(
                     runner,
                     &canonical_target,
@@ -1491,6 +1784,7 @@ pub fn run_restore_alpine(
                     .join("etc")
                     .join("update-extlinux.conf");
                 let extlinux_conf = canonical_target.join("boot").join("extlinux.conf");
+                let root_fstype = mount_fstypes.get("/").map(String::as_str);
 
                 if let Some(root_uuid) = mount_uuids.get("/") {
                     if update_extlinux_conf.is_file() {
@@ -1498,7 +1792,11 @@ pub fn run_restore_alpine(
                             fs::read_to_string(&update_extlinux_conf).with_context(|| {
                                 format!("failed to read '{}'", update_extlinux_conf.display())
                             })?;
-                        let updated = rewrite_update_extlinux_conf_root_uuid(&original, root_uuid);
+                        let updated = rewrite_update_extlinux_conf_root_and_fstype(
+                            &original,
+                            root_uuid,
+                            root_fstype,
+                        );
                         fs::write(&update_extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", update_extlinux_conf.display())
                         })?;
@@ -1507,7 +1805,8 @@ pub fn run_restore_alpine(
                         let original = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let updated = rewrite_extlinux_root_uuid(&original, root_uuid);
+                        let updated =
+                            rewrite_extlinux_root_and_fstype(&original, root_uuid, root_fstype);
                         fs::write(&extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", extlinux_conf.display())
                         })?;
@@ -1525,7 +1824,8 @@ pub fn run_restore_alpine(
                         let regenerated = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let updated = rewrite_extlinux_root_uuid(&regenerated, root_uuid);
+                        let updated =
+                            rewrite_extlinux_root_and_fstype(&regenerated, root_uuid, root_fstype);
                         fs::write(&extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", extlinux_conf.display())
                         })?;
@@ -1552,8 +1852,12 @@ pub fn run_restore_alpine(
                         .ok()
                         .filter(|o| o.success())
                         .map(|o| o.stdout.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let is_gpt = pttype == "gpt";
+                        .filter(|s| !s.is_empty());
+                    let is_gpt = match pttype.as_deref() {
+                        Some("gpt") => true,
+                        Some(_) => false,
+                        None => detect_gpt_magic(Path::new(boot_disk)).unwrap_or(false),
+                    };
                     let mbr_bin = if is_gpt {
                         syslinux_dir.join("gptmbr.bin")
                     } else {
@@ -1621,7 +1925,7 @@ pub fn run_restore_alpine(
     fstab_notes.push(nic_note);
 
     Ok(AlpineRestoreSummary {
-        snapshot: opts.snapshot.clone(),
+        snapshot: effective_snapshot,
         target: canonical_target,
         fstab_notes,
         bootloader_repaired,
@@ -1987,6 +2291,7 @@ root=\"/dev/sda3\"
             password_file: pw_file.to_string_lossy().into_owned(),
             target,
             snapshot: "latest".into(),
+            host: None,
             meta_dir: "/var/backups/alpine-vault/meta".into(),
             boot_disk: None,
             efi_dir: None,
@@ -2016,6 +2321,7 @@ root=\"/dev/sda3\"
             password_file: pw_file.to_string_lossy().into_owned(),
             target: target.clone(),
             snapshot: "latest".into(),
+            host: None,
             meta_dir: "/var/backups/alpine-vault/meta".into(),
             boot_disk: None,
             efi_dir: None,
@@ -2185,7 +2491,13 @@ root=\"/dev/sda3\"
         uefi_inner.push_response("uname -m", CommandOutput::ok("aarch64\n"));
         uefi_inner.push_response(
             "findmnt -rno TARGET,UUID",
-            CommandOutput::ok(format!("{target_match} new-arm-root-uuid\n")),
+            CommandOutput::ok(format!(
+                "{target_match} new-arm-root-uuid\n{target_match}/boot/efi new-arm-efi-uuid\n"
+            )),
+        );
+        uefi_inner.push_response(
+            "findmnt -rno TARGET,FSTYPE",
+            CommandOutput::ok(format!("{target_match} ext4\n{target_match}/boot/efi vfat\n")),
         );
         let uefi_runner = RestoreMetaMockRunner {
             inner: uefi_inner.clone(),
@@ -2208,6 +2520,7 @@ root=\"/dev/sda3\"
             password_file: pw_file.to_string_lossy().into_owned(),
             target: uefi_target.clone(),
             snapshot: "latest".into(),
+            host: None,
             meta_dir: "/var/backups/alpine-vault/meta".into(),
             boot_disk: None,
             efi_dir: Some(uefi_target.join("boot/efi")),
@@ -2331,6 +2644,7 @@ root=\"/dev/sda3\"
             password_file: pw_file.to_string_lossy().into_owned(),
             target: ext_target.clone(),
             snapshot: "latest".into(),
+            host: None,
             meta_dir: "/var/backups/alpine-vault/meta".into(),
             boot_disk: Some("/dev/sda".into()),
             efi_dir: None,
@@ -2390,7 +2704,9 @@ root=\"/dev/sda3\"
         inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
         inner.push_response(
             "findmnt -rno TARGET,UUID",
-            CommandOutput::ok(format!("{target_match} new-nvme-root-uuid\n")),
+            CommandOutput::ok(format!(
+                "{target_match} new-nvme-root-uuid\n{target_match}/boot/efi new-efi-uuid\n"
+            )),
         );
         inner.push_response(
             "findmnt -rno TARGET,SOURCE",
@@ -2398,7 +2714,7 @@ root=\"/dev/sda3\"
         );
         inner.push_response(
             "findmnt -rno TARGET,FSTYPE",
-            CommandOutput::ok(format!("{target_match} btrfs\n")),
+            CommandOutput::ok(format!("{target_match} btrfs\n{target_match}/boot/efi vfat\n")),
         );
         // Simulate UEFI NVRAM write failure (e.g. efivars read-only or VM without NVRAM)
         inner.push_response(
@@ -2429,6 +2745,7 @@ root=\"/dev/sda3\"
             password_file: pw_file.to_string_lossy().into_owned(),
             target: target.clone(),
             snapshot: "latest".into(),
+            host: None,
             meta_dir: "/var/backups/alpine-vault/meta".into(),
             boot_disk: None,
             efi_dir: Some(target.join("boot/efi")),
@@ -2459,10 +2776,11 @@ root=\"/dev/sda3\"
             summary.fstab_notes
         );
 
-        // Verify fstab synchronized fstype from ext4 -> btrfs AND mkinitfs.conf gained nvme + btrfs
+        // Verify fstab synchronized fstype from ext4 -> btrfs, reset options to safe defaults,
+        // AND mkinitfs.conf gained nvme + btrfs
         assert_eq!(
             fs::read_to_string(target.join("etc/fstab")).unwrap(),
-            "UUID=new-nvme-root-uuid / btrfs rw,relatime 0 1\n"
+            "UUID=new-nvme-root-uuid / btrfs defaults,relatime 0 1\n"
         );
         assert_eq!(
             fs::read_to_string(target.join("etc/mkinitfs/mkinitfs.conf")).unwrap(),
@@ -2525,8 +2843,8 @@ UUID=old-efi-uuid       /boot/efi       vfat    fmask=0022      0 2
         let (rewritten, notes) = rewrite_fstab_uuids_and_fstypes(original, &uuids, &fstypes);
 
         assert!(rewritten
-            .contains("UUID=new-root-uuid      /               btrfs    rw,relatime     0 1\n"));
-        assert!(rewritten.contains("UUID=new-boot-uuid\t/boot\t\txfs\trw,relatime\t0 2\n"));
+            .contains("UUID=new-root-uuid      /               btrfs    defaults,relatime     0 1\n"));
+        assert!(rewritten.contains("UUID=new-boot-uuid\t/boot\t\txfs\tdefaults,relatime\t0 2\n"));
         assert!(rewritten
             .contains("UUID=new-efi-uuid       /boot/efi       vfat    fmask=0022      0 2\n"));
 
@@ -2556,5 +2874,233 @@ features=\"ata base ide scsi usb virtio ext4\"
         let (idempotent, added2) = ensure_mkinitfs_features(&updated, &["nvme", "btrfs", "ext4"]);
         assert!(added2.is_empty());
         assert_eq!(idempotent, updated);
+    }
+
+    #[test]
+    fn test_detect_gpt_magic_reads_lba1_efi_part() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let gpt_img = dir.path().join("gpt.img");
+        let mut gpt_bytes = vec![0u8; 1024];
+        gpt_bytes[512..520].copy_from_slice(b"EFI PART");
+        fs::write(&gpt_img, &gpt_bytes).unwrap();
+        assert_eq!(detect_gpt_magic(&gpt_img), Some(true));
+
+        let mbr_img = dir.path().join("mbr.img");
+        fs::write(&mbr_img, vec![0u8; 1024]).unwrap();
+        assert_eq!(detect_gpt_magic(&mbr_img), Some(false));
+
+        let short_img = dir.path().join("short.img");
+        fs::write(&short_img, vec![0u8; 128]).unwrap();
+        assert_eq!(detect_gpt_magic(&short_img), None);
+
+        assert_eq!(detect_gpt_magic(&dir.path().join("missing.img")), None);
+    }
+
+    #[test]
+    fn test_rewrite_fstab_resets_incompatible_mount_options_on_fstype_change() {
+        let original = "\
+UUID=old-root / ext4 rw,relatime,errors=remount-ro,data=ordered 0 1
+UUID=old-esp  /boot/efi ext4 rw,relatime 0 2
+UUID=old-same /srv btrfs subvol=@srv,compress=zstd 0 0
+";
+        let mut uuids = HashMap::new();
+        uuids.insert("/".to_string(), "new-root".to_string());
+        uuids.insert("/boot/efi".to_string(), "new-esp".to_string());
+        uuids.insert("/srv".to_string(), "new-srv".to_string());
+
+        let mut fstypes = HashMap::new();
+        fstypes.insert("/".to_string(), "btrfs".to_string());
+        fstypes.insert("/boot/efi".to_string(), "vfat".to_string());
+        fstypes.insert("/srv".to_string(), "BTRFS".to_string());
+
+        let (rewritten, notes) = rewrite_fstab_uuids_and_fstypes(original, &uuids, &fstypes);
+        assert!(rewritten.contains("UUID=new-root / btrfs defaults,relatime 0 1\n"));
+        assert!(rewritten.contains("UUID=new-esp  /boot/efi vfat defaults 0 2\n"));
+        // Case-insensitive identical fstype (btrfs == BTRFS) keeps original options intact
+        assert!(rewritten.contains("UUID=new-srv /srv btrfs subvol=@srv,compress=zstd 0 0\n"));
+        assert!(notes.iter().any(|n| n.contains("reset / mount options") && n.contains("subvol=")));
+        assert!(notes.iter().any(|n| n.contains("reset /boot/efi mount options") && n.contains("-> defaults")));
+        assert!(!notes.iter().any(|n| n.contains("reset /srv mount options")));
+    }
+
+    #[test]
+    fn test_rewrite_extlinux_updates_rootfstype_and_modules() {
+        let ext_conf = "\
+LABEL lts
+  LINUX vmlinuz-lts
+  APPEND root=UUID=old-uuid modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4
+LABEL already
+  APPEND root=UUID=old-uuid modules=sd-mod,btrfs quiet rootfstype=btrfs
+";
+        let updated = rewrite_extlinux_root_and_fstype(ext_conf, "new-btrfs-uuid", Some("btrfs"));
+        assert!(updated.contains(
+            "  APPEND root=UUID=new-btrfs-uuid modules=sd-mod,usb-storage,ext4,btrfs quiet rootfstype=btrfs\n"
+        ));
+        // Does not duplicate `btrfs` when already in `modules=`
+        assert!(updated.contains(
+            "  APPEND root=UUID=new-btrfs-uuid modules=sd-mod,btrfs quiet rootfstype=btrfs\n"
+        ));
+
+        let update_conf = "\
+# modules=sd-mod,ext4 rootfstype=ext4
+root=UUID=old-uuid
+modules=sd-mod,usb-storage,ext4
+default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
+";
+        let updated_ue = rewrite_update_extlinux_conf_root_and_fstype(
+            update_conf,
+            "new-xfs-uuid",
+            Some("xfs"),
+        );
+        assert!(updated_ue.contains("# modules=sd-mod,ext4 rootfstype=ext4\n"));
+        assert!(updated_ue.contains("root=UUID=new-xfs-uuid\n"));
+        assert!(updated_ue.contains("modules=sd-mod,usb-storage,ext4,xfs\n"));
+        assert!(updated_ue
+            .contains("default_kernel_opts=\"quiet root=UUID=new-xfs-uuid rootfstype=xfs\"\n"));
+    }
+
+    #[test]
+    fn test_uefi_grub_fails_when_efi_partition_not_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+
+        let target = dir.path().join("uefi_no_esp");
+        fs::create_dir_all(target.join("etc")).unwrap();
+        fs::write(target.join("etc/fstab"), "UUID=old / ext4 defaults 0 1\n").unwrap();
+
+        let target_canon = fs::canonicalize(&target).unwrap();
+        let target_match = path_for_mount_match(&target_canon);
+
+        let inner = MockRunner::new();
+        inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        // Only `/` is mounted; `/boot/efi` is NOT mounted!
+        inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!("{target_match} root-uuid-1\n")),
+        );
+        inner.push_response(
+            "findmnt -rno TARGET,FSTYPE",
+            CommandOutput::ok(format!("{target_match} ext4\n")),
+        );
+
+        let runner = RestoreMetaMockRunner {
+            inner: inner.clone(),
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine-uefi".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: Some(BootloaderInfo {
+                    firmware: "uefi".into(),
+                    kind: "grub".into(),
+                }),
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+
+        let opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: pw_file.to_string_lossy().into_owned(),
+            target: target.clone(),
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: None,
+            efi_dir: Some(target.join("boot/efi")),
+            skip_bootloader: false,
+            dry_run: false,
+            yes: true,
+        };
+
+        let err = run_restore_alpine(&runner, &opts).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("UEFI EFI System Partition '/boot/efi' is not mounted"),
+            "unexpected error: {msg}"
+        );
+        // Must NEVER run grub-install when ESP is not mounted
+        assert!(inner
+            .calls()
+            .iter()
+            .all(|c| !(c.program == "chroot" && c.args.contains(&"grub-install".to_string()))));
+
+        // Also verify --efi-dir + BIOS-only extlinux fails clearly
+        let ext_inner = MockRunner::new();
+        ext_inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        ext_inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!("{target_match} root-uuid-1\n")),
+        );
+        let ext_runner = RestoreMetaMockRunner {
+            inner: ext_inner,
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine-ext".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: Some(BootloaderInfo {
+                    firmware: "bios".into(),
+                    kind: "extlinux".into(),
+                }),
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+        let ext_err = run_restore_alpine(&ext_runner, &opts).unwrap_err();
+        assert!(
+            ext_err.to_string().contains("--efi-dir") && ext_err.to_string().contains("extlinux"),
+            "unexpected error: {ext_err}"
+        );
+
+        // Also verify BiosGrub explicitly passes --target=i386-pc
+        let bios_target = dir.path().join("bios_grub");
+        fs::create_dir_all(bios_target.join("etc")).unwrap();
+        fs::write(bios_target.join("etc/fstab"), "UUID=old / ext4 defaults 0 1\n").unwrap();
+        let bios_canon = fs::canonicalize(&bios_target).unwrap();
+        let bios_match = path_for_mount_match(&bios_canon);
+        let bios_inner = MockRunner::new();
+        bios_inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        bios_inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!("{bios_match} bios-root-uuid\n")),
+        );
+        let bios_runner = RestoreMetaMockRunner {
+            inner: bios_inner.clone(),
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine-bios".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: Some(BootloaderInfo {
+                    firmware: "bios".into(),
+                    kind: "grub".into(),
+                }),
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+        let bios_opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: pw_file.to_string_lossy().into_owned(),
+            target: bios_target,
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: Some("/dev/sda".into()),
+            efi_dir: None,
+            skip_bootloader: false,
+            dry_run: false,
+            yes: true,
+        };
+        run_restore_alpine(&bios_runner, &bios_opts).expect("BIOS GRUB restore should succeed");
+        assert!(bios_inner.calls().iter().any(|c| {
+            c.program == "chroot"
+                && c.args.contains(&"grub-install".to_string())
+                && c.args.contains(&"--target=i386-pc".to_string())
+                && c.args.contains(&"/dev/sda".to_string())
+        }));
     }
 }

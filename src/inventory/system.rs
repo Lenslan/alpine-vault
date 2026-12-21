@@ -285,21 +285,22 @@ fn parse_brew_services(brew_list_output: &str) -> Vec<String> {
     services.into_iter().collect()
 }
 
-fn probe_linux_bootloader() -> BootloaderInfo {
-    let firmware = if Path::new("/sys/firmware/efi").exists() {
+fn probe_linux_bootloader_at(root: &Path) -> BootloaderInfo {
+    let firmware = if root.join("sys/firmware/efi").exists() {
         "uefi"
     } else {
         "bios"
     }
     .to_string();
 
-    let kind = if Path::new("/boot/grub/grub.cfg").exists()
-        || Path::new("/etc/default/grub").exists()
-        || Path::new("/boot/efi/EFI/alpine/grubx64.efi").exists()
+    let kind = if root.join("boot/grub/grub.cfg").exists()
+        || root.join("etc/default/grub").exists()
+        || root.join("boot/efi/EFI/alpine/grubx64.efi").exists()
+        || root.join("boot/efi/EFI/alpine/grubaa64.efi").exists()
     {
         "grub"
-    } else if Path::new("/boot/extlinux.conf").exists()
-        || Path::new("/etc/update-extlinux.conf").exists()
+    } else if root.join("boot/extlinux.conf").exists()
+        || root.join("etc/update-extlinux.conf").exists()
     {
         "extlinux"
     } else {
@@ -308,6 +309,10 @@ fn probe_linux_bootloader() -> BootloaderInfo {
     .to_string();
 
     BootloaderInfo { firmware, kind }
+}
+
+fn probe_linux_bootloader() -> BootloaderInfo {
+    probe_linux_bootloader_at(Path::new("/"))
 }
 
 fn collect_local_d_scripts_from(dir: &Path) -> Vec<String> {
@@ -1285,5 +1290,18 @@ enabled = false
             .calls()
             .iter()
             .any(|c| c.program == "docker" && c.args == ["inspect", "vanished2"]));
+    }
+
+    #[test]
+    fn test_probe_linux_bootloader_at_detects_aarch64_grub_efi() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sys/firmware/efi")).unwrap();
+        fs::create_dir_all(root.join("boot/efi/EFI/alpine")).unwrap();
+        fs::write(root.join("boot/efi/EFI/alpine/grubaa64.efi"), b"efi").unwrap();
+
+        let info = probe_linux_bootloader_at(root);
+        assert_eq!(info.firmware, "uefi");
+        assert_eq!(info.kind, "grub");
     }
 }

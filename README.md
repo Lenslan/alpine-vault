@@ -117,8 +117,9 @@ alpine-vault sync --prune-remote
 # 对大小相同的远端既有文件补做 SHA-256 校验，发现损坏时自动重新上传修复
 alpine-vault sync --verify-existing
 
-# 清理因上次异常中断遗留的 Restic 仓库陈旧锁（对应 restic unlock）
+# 清理因上次异常中断遗留的 Restic 仓库陈旧锁（对应 restic unlock；必要时可加 --force 跳过本地 FileLock 检查）
 alpine-vault unlock
+alpine-vault unlock --force
 
 # 7 项系统、空间、配置一致性、云端快照对齐与 last-run 新鲜度健康检查（支持 --json）
 alpine-vault doctor
@@ -139,10 +140,15 @@ alpine-vault verify --full-hash
 ### 6. 关键配置项说明
 
 - **`cloud.verify_mode`（默认 `"size"`）**：在 CloudDrive2 / 百度网盘 FUSE 挂载场景下，写入后立即读回可能命中 CloudDrive2 本地上传缓存而非真正从云端回读，且日常对全量 pack 做 SHA-256 校验会触发网盘大量下载流量与限速。因此推荐日常同步使用 `verify_mode = "size"`，定期巡检时再结合 `alpine-vault verify --subset 1/20`（轮换桶抽样）或 `alpine-vault verify --full-hash` / `alpine-vault sync --verify-existing` 做深度完整性核查与修复。
-- **`cloud.defer_delete`（默认 `false`）**：开启后常规同步仅做增量上传，跳过 Batch 3/4 远端清理；待确认 CloudDrive2 后台上传队列完全清空后再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
+- **`cloud.defer_delete = true`（默认 `false`）**：开启后常规同步仅做增量上传，跳过 Batch 3/4 远端清理；待确认 CloudDrive2 后台上传队列完全清空后再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
+- **`cloud.wait_for_mount_secs`**：在系统刚开机或 macOS 刚唤醒时自动轮询等待 CloudDrive2 FUSE 挂载点就绪的超时秒数，避免定时备份在网盘重连前过早失败。
+- **`backup.skip_on_battery`**：macOS 笔记本使用电池供电时自动跳过常规备份（避免耗电或中途合盖休眠），接通电源后再执行。
 - **`backup.export_docker_volumes`**：计划执行 **Alpine → macOS 跨平台迁移** 时，建议将 Alpine 配置改为 `export_docker_volumes = "always"`，通过未压缩 `.tar` 归档完整保留 Linux 卷内 UID/GID 属主与大小写敏感文件名。
 - **`backup.docker_helper_image`（默认 `"alpine:latest"`）**：导出 Docker 命名卷时使用的轻量辅助容器镜像；在中国大陆镜像加速或离线内网环境下，可将其修改为内部可拉取的镜像地址（例如 `docker_helper_image = "registry.local/library/alpine:3.20"`），`restore-macos` 同样支持通过 `--helper-image` 覆盖。
-- **`repository.host_id`**：推荐为每台机器设置固定标识（如 `"alpine-nas"` / `"macbook-pro"`），避免 macOS 切换网络导致动态 `hostname` 变化使 Restic 丢失父快照或留存策略失效。
+- **`quiesce.stop_openrc_services` / `stop_brew_services` / `stop_docker_containers` 依赖顺序**：静默停止阶段严格按数组**正序停止**、结束（含异常回滚）时按**逆序拉起**；请将上层应用服务写在数据库服务**之前**（例如 `["nginx", "app", "postgresql"]`），确保先停应用再停数据库、先起数据库再起应用。
+- **`repository.host_id`**：推荐为每台机器设置固定标识（如 `"alpine-nas"` / `"macbook-pro"`），避免 macOS 切换网络导致动态 `hostname` 变化使 Restic 丢失父快照或留存策略失效；共享多主机仓库恢复时可在 `restore-alpine` / `restore-macos` 中指定 `--host <HOST>` 精确解析 `--snapshot latest`。
+- **`repository.state_file`**：可选显式指定 `last-run` JSON 状态文件路径；留空时默认按配置仓库路径哈希隔离为 `last-run-<hash12>.json`，避免同机多套备份配置互相覆盖状态。
+- **恢复加速与空间清理（`restore-macos`）**：从 CloudDrive2 / FUSE 挂载恢复时可通过 `--cache-dir <DIR>` 指定本地 SSD Restic 缓存目录显著提速；导入 Docker 命名卷完成后可通过 `--cleanup-archives` 自动清理 `<dest>/meta/docker/volume_archives/` 释放双倍磁盘占用。
 
 ---
 
@@ -153,11 +159,11 @@ alpine-vault verify --full-hash
 仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板（在命令行内联 `PATH=/usr/local/sbin:...`，兼容所有精简 BusyBox `crond`）：
 
 ```sh
-# 安装 cron 定时任务（自动去重避免重复插入）
+# 安装 cron 定时任务（自动去重避免重复插入；使用 restart 确保运行中的 BusyBox crond 重新加载 /etc/crontabs/root）
 grep -q "alpine-vault backup" /etc/crontabs/root || \
   grep -v '^#' deploy/alpine-vault.cron | grep -v '^$' >> /etc/crontabs/root
 rc-update add crond default
-rc-service crond start
+rc-service crond restart
 
 # 安装 logrotate 配置（每周轮转，保留 8 份压缩日志）
 apk add --no-cache logrotate

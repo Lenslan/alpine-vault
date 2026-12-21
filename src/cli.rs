@@ -226,6 +226,10 @@ pub enum Commands {
         #[arg(long, default_value = "latest")]
         snapshot: String,
 
+        /// Filter snapshots by hostname when resolving `--snapshot latest` in multi-host repositories
+        #[arg(long)]
+        host: Option<String>,
+
         /// Metadata directory path recorded inside the snapshot
         #[arg(long, default_value = DEFAULT_ALPINE_META_DIR)]
         meta_dir: String,
@@ -270,9 +274,21 @@ pub enum Commands {
         #[arg(long, default_value = "latest")]
         snapshot: String,
 
+        /// Filter snapshots by hostname when resolving `--snapshot latest` in multi-host repositories
+        #[arg(long)]
+        host: Option<String>,
+
         /// Optional metadata directory path recorded inside the snapshot
         #[arg(long)]
         meta_dir: Option<String>,
+
+        /// Local Restic cache directory to accelerate restore from CloudDrive2/FUSE mounts
+        #[arg(long)]
+        cache_dir: Option<String>,
+
+        /// Remove `<dest>/meta/docker/volume_archives/` after named volumes are imported successfully
+        #[arg(long)]
+        cleanup_archives: bool,
 
         /// Inject `platform: linux/amd64` into remapped compose services (Apple Silicon compatibility)
         #[arg(long)]
@@ -333,6 +349,8 @@ pub(crate) fn execute_with_io(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<(), CliError> {
+    let _ = crate::lock::ShutdownFlag::install_signal_handler();
+
     match cli.command {
         Commands::Init {
             config,
@@ -478,6 +496,7 @@ pub(crate) fn execute_with_io(
             password_file,
             target,
             snapshot,
+            host,
             meta_dir,
             boot_disk,
             efi_dir,
@@ -490,6 +509,7 @@ pub(crate) fn execute_with_io(
                 password_file,
                 target,
                 snapshot,
+                host,
                 meta_dir,
                 boot_disk,
                 efi_dir,
@@ -523,7 +543,10 @@ pub(crate) fn execute_with_io(
             password_file,
             dest,
             snapshot,
+            host,
             meta_dir,
+            cache_dir,
+            cleanup_archives,
             force_amd64,
             no_start,
             dry_run,
@@ -536,7 +559,10 @@ pub(crate) fn execute_with_io(
                 password_file,
                 dest,
                 snapshot,
+                host,
                 meta_dir,
+                cache_dir,
+                cleanup_archives,
                 force_amd64,
                 no_start,
                 dry_run,
@@ -603,8 +629,30 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
     }
     let current_home = std::env::var("HOME").ok();
     let content = render_example_toml_for_os(os, current_home.as_deref());
-    fs::write(path, content)
-        .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "failed to set 0600 permissions on example config '{}'",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)
+            .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+    }
 
     let default_key_path = if os == TargetOs::MacOs {
         "~/.config/alpine-vault/restic.key"
@@ -651,6 +699,9 @@ fn prompt_alpine_restore_confirmation(
     writeln!(writer, "Alpine Full-System Restore Plan:")?;
     writeln!(writer, "  Repository : {}", opts.repo)?;
     writeln!(writer, "  Snapshot   : {}", opts.snapshot)?;
+    if let Some(ref host) = opts.host {
+        writeln!(writer, "  Host       : {host}")?;
+    }
     writeln!(writer, "  Target     : {}", opts.target.display())?;
     writeln!(writer, "  Bootloader : {bootloader_mode}")?;
     write!(writer, "Type YES to proceed with full-system restore: ")?;
@@ -1135,6 +1186,8 @@ mod tests {
             "/mnt/target",
             "--snapshot",
             "abc12345",
+            "--host",
+            "alpine-prod-01",
             "--meta-dir",
             "/opt/meta",
             "--boot-disk",
@@ -1152,6 +1205,7 @@ mod tests {
                 password_file,
                 target,
                 snapshot,
+                host,
                 meta_dir,
                 boot_disk,
                 efi_dir,
@@ -1163,6 +1217,7 @@ mod tests {
                 assert_eq!(password_file, "/root/restic.key");
                 assert_eq!(target, PathBuf::from("/mnt/target"));
                 assert_eq!(snapshot, "abc12345");
+                assert_eq!(host.as_deref(), Some("alpine-prod-01"));
                 assert_eq!(meta_dir, "/opt/meta");
                 assert_eq!(boot_disk.as_deref(), Some("/dev/sda"));
                 assert_eq!(efi_dir, Some(PathBuf::from("/mnt/target/boot/efi")));
@@ -1188,6 +1243,7 @@ mod tests {
         match cli.command {
             Commands::RestoreAlpine {
                 snapshot,
+                host,
                 meta_dir,
                 skip_bootloader,
                 dry_run,
@@ -1195,6 +1251,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(snapshot, "latest");
+                assert!(host.is_none());
                 assert_eq!(meta_dir, "/var/backups/alpine-vault/meta");
                 assert!(!skip_bootloader);
                 assert!(!dry_run);
@@ -1203,7 +1260,7 @@ mod tests {
             _ => panic!("expected RestoreAlpine"),
         }
 
-        // 10. restore-macos (including --helper-image, --overwrite-volumes, --include)
+        // 10. restore-macos (including --host, --cache-dir, --cleanup-archives, --helper-image, --overwrite-volumes, --include)
         let cli = Cli::try_parse_from([
             "alpine-vault",
             "restore-macos",
@@ -1215,8 +1272,13 @@ mod tests {
             "/Users/admin/restore",
             "--snapshot",
             "deadbeef",
+            "--host",
+            "alpine-nas",
             "--meta-dir",
             "/custom/meta",
+            "--cache-dir",
+            "/tmp/restic-cache",
+            "--cleanup-archives",
             "--force-amd64",
             "--no-start",
             "--dry-run",
@@ -1235,7 +1297,10 @@ mod tests {
                 password_file,
                 dest,
                 snapshot,
+                host,
                 meta_dir,
+                cache_dir,
+                cleanup_archives,
                 force_amd64,
                 no_start,
                 dry_run,
@@ -1247,7 +1312,10 @@ mod tests {
                 assert_eq!(password_file, "/Users/admin/restic.key");
                 assert_eq!(dest, PathBuf::from("/Users/admin/restore"));
                 assert_eq!(snapshot, "deadbeef");
+                assert_eq!(host.as_deref(), Some("alpine-nas"));
                 assert_eq!(meta_dir.as_deref(), Some("/custom/meta"));
+                assert_eq!(cache_dir.as_deref(), Some("/tmp/restic-cache"));
+                assert!(cleanup_archives);
                 assert!(force_amd64);
                 assert!(no_start);
                 assert!(dry_run);
@@ -1465,6 +1533,7 @@ enabled = false
             password_file: "/root/restic.key".into(),
             target: PathBuf::from("/mnt/target"),
             snapshot: "latest".into(),
+            host: None,
             meta_dir: DEFAULT_ALPINE_META_DIR.into(),
             boot_disk: Some("/dev/sda".into()),
             efi_dir: None,

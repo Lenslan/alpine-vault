@@ -1102,13 +1102,13 @@ pub fn run_backup(
 /// Best-effort macOS sleep-prevention guard spawning `/usr/bin/caffeinate -i -w <pid>`
 /// internally so `launchd` can invoke `alpine-vault` directly (preserving TCC Full Disk Access
 /// attribution on the `alpine-vault` binary itself rather than `/usr/bin/caffeinate`).
-struct MacOsCaffeinateGuard {
+pub(crate) struct MacOsCaffeinateGuard {
     #[cfg(target_os = "macos")]
     child: Option<std::process::Child>,
 }
 
 impl MacOsCaffeinateGuard {
-    fn acquire(dry_run: bool) -> Self {
+    pub(crate) fn acquire(dry_run: bool) -> Self {
         #[cfg(target_os = "macos")]
         {
             if dry_run {

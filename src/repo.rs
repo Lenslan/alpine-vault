@@ -424,7 +424,14 @@ impl<'a> ResticRepo<'a> {
     }
 
     pub fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        let cmd = self.base_cmd().args(["snapshots", "--json"]);
+        self.snapshots_for_host(None)
+    }
+
+    pub fn snapshots_for_host(&self, host: Option<&str>) -> Result<Vec<SnapshotInfo>> {
+        let mut cmd = self.base_cmd().args(["snapshots", "--json"]);
+        if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd = cmd.args(["--host", h]);
+        }
         let out = self
             .runner
             .run(&cmd)
@@ -445,6 +452,25 @@ impl<'a> ResticRepo<'a> {
         let parsed: Option<Vec<SnapshotInfo>> = serde_json::from_str(trimmed)
             .context("failed to parse `restic snapshots --json` output")?;
         Ok(parsed.unwrap_or_default())
+    }
+
+    /// Resolves `"latest"` to the latest concrete snapshot ID for `host` when a non-empty `host`
+    /// filter is provided; otherwise returns `snapshot.trim()`.
+    pub fn resolve_snapshot_id(&self, snapshot: &str, host: Option<&str>) -> Result<String> {
+        let trimmed = snapshot.trim();
+        if trimmed.eq_ignore_ascii_case("latest") {
+            if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
+                let snaps = self.snapshots_for_host(Some(h))?;
+                if let Some(last) = snaps.last() {
+                    return Ok(last.id.clone());
+                }
+                bail!(
+                    "no snapshots found for host '{h}' in repository '{}'",
+                    self.repo_path
+                );
+            }
+        }
+        Ok(trimmed.to_string())
     }
 
     pub fn find_paths(&self, snapshot: &str, pattern: &str) -> Result<Vec<String>> {
@@ -525,13 +551,14 @@ impl<'a> ResticRepo<'a> {
     }
 
     /// Looks up the `meta_dir:<path>` tag recorded on `snapshot` (or the last snapshot when
-    /// `snapshot == "latest"`), enabling O(1) metadata discovery without `restic ls`.
-    pub fn snapshot_meta_dir_tag(&self, snapshot: &str) -> Option<String> {
+    /// `snapshot == "latest"`), optionally filtered by `host`, enabling O(1) metadata discovery
+    /// without `restic ls`.
+    pub fn snapshot_meta_dir_tag(&self, snapshot: &str, host: Option<&str>) -> Option<String> {
         let snapshot = snapshot.trim();
         if snapshot.is_empty() {
             return None;
         }
-        let snaps = self.snapshots().ok()?;
+        let snaps = self.snapshots_for_host(host).ok()?;
         let matched = if snapshot.eq_ignore_ascii_case("latest") {
             snaps.last()
         } else {
@@ -1078,19 +1105,63 @@ mod tests {
         mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
 
         assert_eq!(
-            repo.snapshot_meta_dir_tag("latest").as_deref(),
+            repo.snapshot_meta_dir_tag("latest", None).as_deref(),
             Some("/Users/alice/.local/share/alpine-vault/meta")
         );
         assert_eq!(
-            repo.snapshot_meta_dir_tag("aaaa1111").as_deref(),
+            repo.snapshot_meta_dir_tag("aaaa1111", None).as_deref(),
             Some("/opt/custom/meta")
         );
         assert_eq!(
-            repo.snapshot_meta_dir_tag("aaaa111122223333").as_deref(),
+            repo.snapshot_meta_dir_tag("aaaa111122223333", None).as_deref(),
             Some("/opt/custom/meta")
         );
-        assert_eq!(repo.snapshot_meta_dir_tag("nonexistent"), None);
-        assert_eq!(repo.snapshot_meta_dir_tag("   "), None);
+        assert_eq!(repo.snapshot_meta_dir_tag("nonexistent", None), None);
+        assert_eq!(repo.snapshot_meta_dir_tag("   ", None), None);
+
+        // Multi-host snapshot resolution and host-filtered meta_dir tag lookup
+        let host_a_json = r#"[
+            {
+                "id": "aaaa111122223333",
+                "short_id": "aaaa1111",
+                "time": "2026-12-18T02:00:00Z",
+                "hostname": "host-a",
+                "paths": ["/"],
+                "tags": ["alpine-vault", "meta_dir:/opt/custom/meta"]
+            }
+        ]"#;
+        mock.push_response(
+            "restic snapshots --json --host host-a",
+            CommandOutput::ok(host_a_json),
+        );
+        mock.push_response(
+            "restic snapshots --json --host host-a",
+            CommandOutput::ok(host_a_json),
+        );
+        mock.push_response(
+            "restic snapshots --json --host ghost-host",
+            CommandOutput::ok("[]\n"),
+        );
+
+        assert_eq!(
+            repo.resolve_snapshot_id("latest", Some("host-a")).unwrap(),
+            "aaaa111122223333"
+        );
+        assert_eq!(
+            repo.snapshot_meta_dir_tag("latest", Some("host-a"))
+                .as_deref(),
+            Some("/opt/custom/meta")
+        );
+        let missing_err = repo
+            .resolve_snapshot_id("latest", Some("ghost-host"))
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("ghost-host"));
+        // Concrete snapshot ID or empty host does not query restic snapshots
+        assert_eq!(
+            repo.resolve_snapshot_id("aaaa1111", Some("host-a")).unwrap(),
+            "aaaa1111"
+        );
+        assert_eq!(repo.resolve_snapshot_id("latest", None).unwrap(), "latest");
     }
 
     #[test]
