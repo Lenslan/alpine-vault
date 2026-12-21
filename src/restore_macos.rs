@@ -1739,6 +1739,9 @@ git@community
             compose_file_paths: vec!["/srv/app/docker-compose.yml".into()],
             has_brewfile: false,
             db_dumps: vec!["app_pg.sql".into()],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
         let alpine_services = serde_json::to_string(&HostServicesInventory {
             openrc_services: vec!["docker".into(), "nginx".into()],
@@ -1788,6 +1791,9 @@ git@community
             compose_file_paths: vec![],
             has_brewfile: true,
             db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
         let macos_services = serde_json::to_string(&HostServicesInventory {
             openrc_services: vec![],
@@ -1912,6 +1918,9 @@ git@community
             compose_file_paths: vec![],
             has_brewfile: false,
             db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let compose_yaml = r#"
@@ -2198,6 +2207,9 @@ services:
             compose_file_paths: vec![],
             has_brewfile: false,
             db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let includes = build_selective_includes(
@@ -2292,6 +2304,9 @@ services:
             compose_file_paths: vec!["/srv/myproj/docker-compose.yml".into()],
             has_brewfile: false,
             db_dumps: vec!["pg_all.sql".into()],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let report = generate_migration_report(
@@ -2389,6 +2404,9 @@ services:
             compose_file_paths: vec!["/srv/app/docker-compose.yml".into()],
             has_brewfile: false,
             db_dumps: vec!["pg_all.sql".into()],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let compose_yaml = r#"
@@ -2499,6 +2517,9 @@ services:
             compose_file_paths: vec![],
             has_brewfile: false,
             db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let inner = MockRunner::new();
@@ -2597,6 +2618,9 @@ services:
             compose_file_paths: vec![],
             has_brewfile: false,
             db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
         };
 
         let compose_yaml = "services:\n  web:\n    image: nginx:alpine\n";
@@ -2681,6 +2705,9 @@ services:
                 compose_file_paths: vec![],
                 has_brewfile: false,
                 db_dumps: vec![],
+                docker_root_dir: "/var/lib/docker".into(),
+                excluded_docker_volumes: vec![],
+                running_volume_containers: std::collections::BTreeMap::new(),
             };
 
             let inner = MockRunner::new();

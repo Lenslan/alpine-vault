@@ -6,12 +6,12 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::backup::{last_run_path, legacy_last_run_path, LastRunReport};
+use crate::backup::{last_run_path, legacy_last_run_path, quiesced_state_path, LastRunReport};
 use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
 use crate::platform::{path_is_same_or_under, TargetOs};
-use crate::repo::ResticRepo;
+use crate::repo::{parse_restic_version, ResticRepo};
 use crate::runner::{CommandRunner, CommandSpec};
 
 const PROBE_TIMEOUT_SECS: u64 = 30;
@@ -78,17 +78,31 @@ pub fn run_doctor(
         ) {
             Ok(out) if out.success() => {
                 let version = out.stdout.trim();
-                let detail = if version.is_empty() {
-                    "restic available".to_string()
-                } else {
-                    version.to_string()
-                };
-                checks.push(DoctorCheck {
-                    name: "restic".to_string(),
-                    ok: true,
-                    detail,
-                });
-                true
+                match parse_restic_version(version) {
+                    Some(ver) if ver < (0, 16, 0) => {
+                        checks.push(DoctorCheck {
+                            name: "restic".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "{version} (unsupported: Restic >= 0.16.0 is required for --pack-size, --compression, and --no-lock)"
+                            ),
+                        });
+                        false
+                    }
+                    _ => {
+                        let detail = if version.is_empty() {
+                            "restic available".to_string()
+                        } else {
+                            version.to_string()
+                        };
+                        checks.push(DoctorCheck {
+                            name: "restic".to_string(),
+                            ok: true,
+                            detail,
+                        });
+                        true
+                    }
+                }
             }
             Ok(out) => {
                 checks.push(DoctorCheck {
@@ -299,13 +313,16 @@ pub fn run_doctor(
         });
     } else {
         let active_repo_path = cfg.active_repo_path();
-        let repo = ResticRepo::new(
+        let mut repo = ResticRepo::new(
             runner,
             active_repo_path,
             &cfg.repository.password_file,
             cache_dir.clone(),
         )
         .with_timeout_secs(restic_timeout);
+        if cfg.repository.storage_mode == StorageMode::DirectCloud {
+            repo = repo.with_no_lock(true);
+        }
         match repo.check_initialized() {
             Ok(false) => {
                 checks.push(DoctorCheck {
@@ -460,6 +477,7 @@ pub fn run_doctor(
                         cache_dir,
                     )
                     .with_no_cache(true)
+                    .with_no_lock(true)
                     .with_timeout_secs(Some(remote_timeout_secs));
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
@@ -486,14 +504,36 @@ pub fn run_doctor(
                                         && missing_on_remote == 0
                                         && extra_on_remote > 0
                                     {
-                                        checks.push(DoctorCheck {
-                                            name: "cloud".to_string(),
-                                            ok: true,
-                                            detail: format!(
-                                                "mount healthy at '{}'; {extra_on_remote} deferred stale snapshot(s) on remote (defer_delete = true; run 'alpine-vault sync --prune-remote' when ready)",
-                                                cfg.cloud.mount_root
-                                            ),
-                                        });
+                                        let retention_cap = (cfg.repository.retention.keep_last
+                                            as usize)
+                                            .saturating_add(
+                                                cfg.repository.retention.keep_weekly as usize,
+                                            )
+                                            .saturating_add(
+                                                cfg.repository.retention.keep_monthly as usize,
+                                            );
+                                        let stale_limit = retention_cap.saturating_mul(2).max(4);
+                                        if extra_on_remote > stale_limit {
+                                            checks.push(DoctorCheck {
+                                                name: "cloud".to_string(),
+                                                ok: false,
+                                                detail: format!(
+                                                    "mount healthy at '{}', but {extra_on_remote} deferred stale snapshot(s) have accumulated on remote \
+                                                     (exceeds threshold {stale_limit} for retention cap {retention_cap}; defer_delete = true): \
+                                                     run 'alpine-vault sync --prune-remote' to reclaim cloud quota",
+                                                    cfg.cloud.mount_root
+                                                ),
+                                            });
+                                        } else {
+                                            checks.push(DoctorCheck {
+                                                name: "cloud".to_string(),
+                                                ok: true,
+                                                detail: format!(
+                                                    "mount healthy at '{}'; {extra_on_remote} deferred stale snapshot(s) on remote (defer_delete = true; run 'alpine-vault sync --prune-remote' when ready)",
+                                                    cfg.cloud.mount_root
+                                                ),
+                                            });
+                                        }
                                     } else {
                                         checks.push(DoctorCheck {
                                             name: "cloud".to_string(),
@@ -628,16 +668,16 @@ pub fn run_doctor(
                             } else {
                                 let snap = lr.snapshot_id.as_deref().unwrap_or("unknown");
                                 if lr.status == "partial_success" {
-                                    let first_warn = lr
-                                        .warnings
-                                        .first()
-                                        .map(|w| format!(": {w}"))
-                                        .unwrap_or_default();
+                                    let warnings_detail = if lr.warnings.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(": {}", lr.warnings.join("; "))
+                                    };
                                     checks.push(DoctorCheck {
                                         name: "last_run".to_string(),
-                                        ok: true,
+                                        ok: false,
                                         detail: format!(
-                                            "WARNING: last backup completed with partial_success at '{}' (snapshot {snap}, {} warning(s)){first_warn}",
+                                            "WARNING: last backup completed with partial_success at '{}' (snapshot {snap}, {} warning(s)){warnings_detail}",
                                             lr.finished_at,
                                             lr.warnings.len()
                                         ),
@@ -663,6 +703,19 @@ pub fn run_doctor(
                 }
             }
         },
+    }
+
+    // P1-5a: Surface orphaned quiesced services from a previously killed run in Check 7.
+    let qstate_path = quiesced_state_path(&cfg);
+    if qstate_path.exists() {
+        if let Some(last_check) = checks.last_mut() {
+            last_check.ok = false;
+            last_check.detail = format!(
+                "{}; ORPHANED QUIESCED SERVICES DETECTED at '{}': a prior run was killed while services were stopped (run 'alpine-vault backup' to auto-recover or restart services manually)",
+                last_check.detail,
+                qstate_path.display()
+            );
+        }
     }
 
     checks
@@ -758,9 +811,9 @@ target_repo = "{}"
         mock_ok.push_response("restic cat config", CommandOutput::ok("{}\n"));
         // Local snapshots
         mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
-        // Remote snapshots (aligned: {"1111"} == {"1111"}, queried with --no-cache)
+        // Remote snapshots (aligned: {"1111"} == {"1111"}, queried with --no-cache --no-lock)
         mock_ok.push_response(
-            "restic --no-cache snapshots --json",
+            "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(snap_1),
         );
 
@@ -769,10 +822,9 @@ target_repo = "{}"
         for c in &ok_checks {
             assert!(c.ok, "expected check '{}' to pass, got: {}", c.name, c.detail);
         }
-        assert!(mock_ok
-            .calls()
-            .iter()
-            .any(|c| c.program == "restic" && c.args == ["--no-cache", "snapshots", "--json"]));
+        assert!(mock_ok.calls().iter().any(|c| {
+            c.program == "restic" && c.args == ["--no-cache", "--no-lock", "snapshots", "--json"]
+        }));
         assert!(ok_checks
             .iter()
             .any(|c| c.name == "cloud" && c.detail.contains("1 local / 1 remote")));
@@ -789,7 +841,7 @@ target_repo = "{}"
         mock_diverge.push_response("restic cat config", CommandOutput::ok("{}\n"));
         mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
         mock_diverge.push_response(
-            "restic --no-cache snapshots --json",
+            "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(snap_other),
         );
 
@@ -1001,7 +1053,7 @@ enabled = false
         assert!(lr_fresh.ok, "fresh success should pass: {}", lr_fresh.detail);
         assert!(lr_fresh.detail.contains("abcd1234"));
 
-        // 1b. Fresh partial_success -> ok = true with explicit WARNING detail
+        // 1b. Fresh partial_success -> ok = false with explicit WARNING and warnings detail
         let partial_ts = (Utc::now() - Duration::hours(2)).to_rfc3339();
         fs::write(
             &lr_file,
@@ -1009,17 +1061,24 @@ enabled = false
                 "partial_success",
                 partial_ts,
                 None,
-                vec!["skipped /var/run/sock".to_string()],
+                vec![
+                    "skipped /var/run/sock".to_string(),
+                    "permission denied /Users/alice/Documents".to_string(),
+                ],
             ))
             .unwrap(),
         )
         .unwrap();
         let checks_partial = run_once();
         let lr_partial = checks_partial.iter().find(|c| c.name == "last_run").unwrap();
-        assert!(lr_partial.ok, "fresh partial_success should report warning without failing");
+        assert!(
+            !lr_partial.ok,
+            "partial_success must fail doctor check (ok = false) so silent TCC/partial backups are not masked"
+        );
         assert!(lr_partial.detail.contains("WARNING"));
         assert!(lr_partial.detail.contains("partial_success"));
         assert!(lr_partial.detail.contains("skipped /var/run/sock"));
+        assert!(lr_partial.detail.contains("permission denied /Users/alice/Documents"));
 
         // 2. Failed last run -> ok = false
         let fail_ts = (Utc::now() - Duration::minutes(10)).to_rfc3339();
@@ -1113,7 +1172,7 @@ io_timeout_secs = 60
         mock_defer.push_response("restic cat config", CommandOutput::ok("{}\n"));
         mock_defer.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
         mock_defer.push_response(
-            "restic --no-cache snapshots --json",
+            "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(snap_1_and_2),
         );
         let checks = run_doctor(&mock_defer, &cfg_path, TargetOs::Other);
@@ -1127,7 +1186,9 @@ io_timeout_secs = 60
         let remote_call = mock_defer
             .calls()
             .into_iter()
-            .find(|c| c.program == "restic" && c.args == ["--no-cache", "snapshots", "--json"])
+            .find(|c| {
+                c.program == "restic" && c.args == ["--no-cache", "--no-lock", "snapshots", "--json"]
+            })
             .expect("remote restic snapshots call");
         assert_eq!(remote_call.timeout_secs, Some(120));
 
@@ -1148,5 +1209,116 @@ io_timeout_secs = 60
             repo_check.detail
         );
         assert!(!repo_check.detail.contains("is not initialized"));
+    }
+
+    #[test]
+    fn test_doctor_rejects_old_restic_flags_excess_deferred_snapshots_and_orphaned_quiesce() {
+        let tmp = TempDir::new().unwrap();
+        let local_repo = tmp.path().join("local_repo");
+        let state_dir = tmp.path().join("state");
+        let meta_dir = state_dir.join("meta");
+        let cloud_mount = tmp.path().join("cloud_mount");
+        let cloud_repo = cloud_mount.join("repo");
+        let data_dir = tmp.path().join("data");
+        let pw_file = tmp.path().join("restic.key");
+
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cloud_mount).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        write_password_file(&pw_file);
+
+        let cfg_path = tmp.path().join("cfg.toml");
+        let toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[repository.retention]
+keep_last = 1
+keep_weekly = 0
+keep_monthly = 0
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+defer_delete = true
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+            toml_path(&cloud_mount),
+            toml_path(&cloud_repo),
+        );
+        fs::write(&cfg_path, &toml).unwrap();
+
+        // 1. Restic < 0.16.0 fails Check 2 with explicit version requirement
+        let mock_old = MockRunner::new();
+        mock_old.allow_bin("restic");
+        mock_old.push_response(
+            "restic version",
+            CommandOutput::ok("restic 0.15.2 compiled with go1.20\n"),
+        );
+        let old_checks = run_doctor(&mock_old, &cfg_path, TargetOs::Other);
+        let restic_check = old_checks.iter().find(|c| c.name == "restic").unwrap();
+        assert!(!restic_check.ok, "restic 0.15.2 must fail minimum version check");
+        assert!(restic_check.detail.contains("0.16.0"));
+
+        // 2. Excess deferred stale snapshots (> (retention_cap * 2).max(4) = 4) fails Check 6
+        //    and orphaned quiesced state file fails Check 7!
+        let (cfg_opt, _) = load_and_validate(&cfg_path, TargetOs::Other);
+        let parsed_cfg = cfg_opt.unwrap();
+        let qstate = quiesced_state_path(&parsed_cfg);
+        fs::write(
+            &qstate,
+            r#"{"stopped_docker":["db"],"stopped_openrc":[],"stopped_brew":[],"created_at":"2026-12-20T03:00:00Z"}"#,
+        )
+        .unwrap();
+
+        let local_snap = r#"[{"id":"1111","short_id":"1111","time":"2026-12-20T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}]"#;
+        let remote_snaps = r#"[
+            {"id":"1111","short_id":"1111","time":"2026-12-20T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
+            {"id":"2222","short_id":"2222","time":"2026-12-19T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
+            {"id":"3333","short_id":"3333","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
+            {"id":"4444","short_id":"4444","time":"2026-12-17T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
+            {"id":"5555","short_id":"5555","time":"2026-12-16T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},
+            {"id":"6666","short_id":"6666","time":"2026-12-15T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}
+        ]"#;
+        let mock_stale = MockRunner::new();
+        mock_stale.allow_bin("restic");
+        mock_stale.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+        mock_stale.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_stale.push_response("restic snapshots --json", CommandOutput::ok(local_snap));
+        mock_stale.push_response(
+            "restic --no-cache --no-lock snapshots --json",
+            CommandOutput::ok(remote_snaps),
+        );
+
+        let stale_checks = run_doctor(&mock_stale, &cfg_path, TargetOs::Other);
+        let cloud_check = stale_checks.iter().find(|c| c.name == "cloud").unwrap();
+        assert!(
+            !cloud_check.ok,
+            "5 extra deferred snapshots (> limit 4) must warn/fail cloud check: {}",
+            cloud_check.detail
+        );
+        assert!(cloud_check.detail.contains("--prune-remote"));
+
+        let last_run_check = stale_checks.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(
+            !last_run_check.ok,
+            "orphaned quiesced services file must fail last_run check: {}",
+            last_run_check.detail
+        );
+        assert!(last_run_check.detail.contains("ORPHANED QUIESCED SERVICES"));
     }
 }

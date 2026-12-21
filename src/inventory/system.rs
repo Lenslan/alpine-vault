@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,11 +10,16 @@ use crate::config::{BackupMode, Config};
 use crate::inventory::docker_compose::{
     generate_compose_from_inspect_with_networks, is_anonymous_docker_volume,
 };
-use crate::platform::TargetOs;
+use crate::platform::{normalize_posix_path, TargetOs};
 use crate::runner::{CommandRunner, CommandSpec};
 
 const PROBE_TIMEOUT_SECS: u64 = 30;
+const DOCKER_ROOT_PROBE_TIMEOUT_SECS: u64 = 15;
 const BREW_BUNDLE_TIMEOUT_SECS: u64 = 180;
+
+fn default_docker_root_dir() -> String {
+    "/var/lib/docker".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BootloaderInfo {
@@ -63,6 +68,12 @@ pub struct Manifest {
     pub compose_file_paths: Vec<String>,
     pub has_brewfile: bool,
     pub db_dumps: Vec<String>,
+    #[serde(default = "default_docker_root_dir")]
+    pub docker_root_dir: String,
+    #[serde(default)]
+    pub excluded_docker_volumes: Vec<String>,
+    #[serde(default)]
+    pub running_volume_containers: BTreeMap<String, Vec<String>>,
 }
 
 fn run_stdout_opt(runner: &dyn CommandRunner, spec: &CommandSpec) -> Option<String> {
@@ -668,8 +679,24 @@ pub fn collect_inventory(
     let mut named_volumes_set: BTreeSet<String> = BTreeSet::new();
     let mut bind_mount_sources: Vec<String> = Vec::new();
     let mut compose_file_paths: Vec<String> = Vec::new();
+    let mut docker_root_dir = default_docker_root_dir();
+    let mut excluded_docker_volumes: Vec<String> = Vec::new();
+    let mut running_volume_containers: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if docker_available {
+        // Probe real Docker data-root (e.g. `/data/docker` when customized in daemon.json).
+        if let Some(root_out) = run_stdout_opt(
+            runner,
+            &CommandSpec::new("docker")
+                .args(["info", "--format", "{{.DockerRootDir}}"])
+                .timeout_secs(DOCKER_ROOT_PROBE_TIMEOUT_SECS),
+        ) {
+            let trimmed = normalize_posix_path(root_out.trim());
+            if !trimmed.is_empty() && trimmed.starts_with('/') {
+                docker_root_dir = trimmed;
+            }
+        }
+
         // Collect networks first so custom network driver/internal/IPAM metadata can be
         // embedded into `docker-compose.generated.yml`.
         let mut networks_inspect_json: Option<String> = None;
@@ -731,6 +758,7 @@ pub fn collect_inventory(
                 named_volumes_set.extend(generated.named_volumes);
                 bind_mount_sources = generated.bind_mount_sources;
                 compose_file_paths = generated.compose_file_paths;
+                running_volume_containers = generated.running_volume_containers;
             }
         }
 
@@ -761,6 +789,21 @@ pub fn collect_inventory(
             }
             write_json_pretty(&docker_dir.join("volumes.json"), &vol_entries)?;
         }
+
+        // Remove volumes listed in `cfg.backup.exclude_docker_volumes` from `named_volumes`
+        // and record them in `excluded_docker_volumes` instead.
+        let excluded_cfg: BTreeSet<String> = cfg
+            .backup
+            .exclude_docker_volumes
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for ex in excluded_cfg {
+            if named_volumes_set.remove(&ex) {
+                excluded_docker_volumes.push(ex);
+            }
+        }
     }
 
     let system_info = SystemInfo {
@@ -788,6 +831,9 @@ pub fn collect_inventory(
         compose_file_paths,
         has_brewfile,
         db_dumps: Vec::new(),
+        docker_root_dir,
+        excluded_docker_volumes,
+        running_volume_containers,
     };
     write_json_pretty(&meta_dir.join("manifest.json"), &manifest)?;
 
@@ -1249,14 +1295,19 @@ enabled = false
         assert_eq!(m1.container_count, 1);
         assert!(meta1.join("docker/containers-inspect.json").exists());
         assert!(meta1.join("docker/docker-compose.generated.yml").exists());
-        // All probe calls carry explicit timeout_secs == Some(30)
+        // All probe calls carry explicit timeouts (15s for DockerRootDir, 30s for others)
         for call in mock1.calls() {
+            let expected_timeout = if call.program == "docker"
+                && call.args == ["info", "--format", "{{.DockerRootDir}}"]
+            {
+                Some(DOCKER_ROOT_PROBE_TIMEOUT_SECS)
+            } else {
+                Some(PROBE_TIMEOUT_SECS)
+            };
             assert_eq!(
-                call.timeout_secs,
-                Some(PROBE_TIMEOUT_SECS),
-                "probe {} {:?} missing timeout",
-                call.program,
-                call.args
+                call.timeout_secs, expected_timeout,
+                "probe {} {:?} unexpected timeout",
+                call.program, call.args
             );
         }
 
@@ -1303,5 +1354,59 @@ enabled = false
         let info = probe_linux_bootloader_at(root);
         assert_eq!(info.firmware, "uefi");
         assert_eq!(info.kind, "grub");
+    }
+
+    #[test]
+    fn test_collect_inventory_probes_docker_root_excludes_volumes_and_records_running_containers() {
+        let dir = tempdir().unwrap();
+        let meta_dir = dir.path().join("meta");
+
+        let inspect_running = r#"[
+          {
+            "Name": "/pg-live",
+            "State": { "Running": true, "Status": "running" },
+            "Config": { "Image": "postgres:16-alpine" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+              { "Type": "volume", "Name": "pg_data", "Source": "/data/docker/volumes/pg_data/_data", "Destination": "/var/lib/postgresql/data", "RW": true },
+              { "Type": "volume", "Name": "scratch_cache", "Source": "/data/docker/volumes/scratch_cache/_data", "Destination": "/cache", "RW": true }
+            ],
+            "NetworkSettings": { "Networks": {} }
+          }
+        ]"#;
+
+        let mock = MockRunner::new();
+        mock.push_response("hostname", CommandOutput::ok("node-custom\n"));
+        mock.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock.push_response(
+            "docker info --format {{.DockerRootDir}}",
+            CommandOutput::ok("/data/docker/\n"),
+        );
+        mock.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
+        mock.push_response("docker inspect cid1", CommandOutput::ok(inspect_running));
+        mock.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok(
+                "{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n{\"Driver\":\"local\",\"Name\":\"scratch_cache\"}\n",
+            ),
+        );
+        mock.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+
+        let mut cfg = sample_alpine_config();
+        cfg.backup.exclude_docker_volumes = vec!["scratch_cache".to_string()];
+
+        let manifest = collect_inventory(&mock, &cfg, TargetOs::Alpine, &meta_dir).unwrap();
+        assert_eq!(manifest.docker_root_dir, "/data/docker");
+        assert_eq!(manifest.named_volumes, vec!["pg_data".to_string()]);
+        assert_eq!(
+            manifest.excluded_docker_volumes,
+            vec!["scratch_cache".to_string()]
+        );
+        assert_eq!(
+            manifest.running_volume_containers.get("pg_data"),
+            Some(&vec!["pg-live".to_string()])
+        );
     }
 }

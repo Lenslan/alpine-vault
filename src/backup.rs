@@ -15,14 +15,17 @@ use crate::cloud_sync::{
     verify_cloud_mount_health, verify_cloud_mount_health_with_wait, verify_remote_mirror,
     DataSample, SyncStats, VerifyDiff,
 };
-use crate::config::{validate_config, BackupMode, Config, DumpTiming, StorageMode};
+use crate::config::{
+    canonicalize_best_effort, validate_config, BackupMode, Config, DumpTiming, StorageMode,
+    VerifyMode,
+};
 use crate::inventory::{collect_inventory, export_named_volumes};
 use crate::lock::{available_space_gib, FileLock, ShutdownFlag};
 use crate::platform::{
-    discover_local_linux_mounts, discover_local_linux_mounts_from_mountinfo, is_current_user_root,
-    normalize_posix_path, path_is_same_or_under, TargetOs,
+    discover_local_linux_mounts, discover_local_linux_mounts_from_mountinfo_with_docker_root,
+    is_current_user_root, normalize_posix_path, path_is_same_or_under, TargetOs,
 };
-use crate::quiesce::{run_db_dumps, ServiceGuard};
+use crate::quiesce::{recover_orphaned_quiesced_services, run_db_dumps, ServiceGuard};
 use crate::repo::{BackupRequest, ResticRepo, SnapshotInfo};
 use crate::runner::{CommandRunner, CommandSpec};
 
@@ -99,6 +102,17 @@ pub fn last_run_path(cfg: &Config) -> PathBuf {
     }
 }
 
+/// Returns the per-config persistent quiesce crash-recovery state file path:
+/// `<parent_of_meta_dir>/quiesced-services-<hash12>.json` (falling back to `<meta_dir>/...`).
+pub(crate) fn quiesced_state_path(cfg: &Config) -> PathBuf {
+    let filename = format!("quiesced-services-{}.json", local_base_hash12(cfg));
+    let meta = Path::new(&cfg.repository.meta_dir);
+    match meta.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => meta.join(filename),
+    }
+}
+
 fn optional_cache_dir(cfg: &Config) -> Option<String> {
     let trimmed = cfg.repository.cache_dir.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -147,49 +161,16 @@ pub(crate) fn resolve_host_id(
         .filter(|h| !h.is_empty() && h != "unknown")
 }
 
-/// Derives primary and fallback advisory lock file paths strictly on local storage:
-/// - Linux root (or unknown UID): `/run/alpine-vault-<sha256_prefix12>.lock` primary with
-///   `<local_base>.lock` fallback.
-/// - Linux non-root: `<XDG_RUNTIME_DIR>/alpine-vault-<sha256_prefix12>.lock` when
-///   `XDG_RUNTIME_DIR` is non-empty and exists (fallback `<local_base>.lock`), else
-///   `<local_base>.lock` for both.
-/// - macOS / Other: `<local_base>.lock` (`<local_repo>.lock` or `<meta_dir>.lock`, never
-///   inside `cloud.target_repo`).
-fn lock_paths_for_user(
-    cfg: &Config,
-    os: TargetOs,
-    is_root: Option<bool>,
-    xdg_runtime_dir: Option<&str>,
-) -> (PathBuf, PathBuf) {
+/// Derives primary and fallback advisory lock file paths strictly on local storage.
+/// Always uses unified `<local_base>.lock` (`<local_repo>.lock` in `local-mirror`,
+/// `<meta_dir>.lock` in `direct-cloud`, never inside `cloud.target_repo`) on all platforms
+/// so root cron jobs and non-root manual invocations never split-brain across `/run` and
+/// `$XDG_RUNTIME_DIR`.
+fn lock_paths(cfg: &Config, _os: TargetOs) -> (PathBuf, PathBuf) {
     let local_base = local_base_path(cfg);
     let trimmed = local_base.trim().trim_end_matches(['/', '\\']);
-    let fallback = PathBuf::from(format!("{trimmed}.lock"));
-    if os.is_linux() {
-        let hash12 = local_base_hash12(cfg);
-        if is_root == Some(false) {
-            if let Some(xdg) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
-                let xdg_path = Path::new(xdg);
-                if xdg_path.exists() {
-                    return (
-                        xdg_path.join(format!("alpine-vault-{hash12}.lock")),
-                        fallback,
-                    );
-                }
-            }
-            return (fallback.clone(), fallback);
-        }
-        (
-            PathBuf::from(format!("/run/alpine-vault-{hash12}.lock")),
-            fallback,
-        )
-    } else {
-        (fallback.clone(), fallback)
-    }
-}
-
-fn lock_paths(cfg: &Config, os: TargetOs) -> (PathBuf, PathBuf) {
-    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-    lock_paths_for_user(cfg, os, is_current_user_root(), xdg.as_deref())
+    let lock_path = PathBuf::from(format!("{trimmed}.lock"));
+    (lock_path.clone(), lock_path)
 }
 
 fn check_shutdown(flag: &ShutdownFlag, stage: &str) -> Result<()> {
@@ -217,21 +198,39 @@ where
     out
 }
 
-pub(crate) fn build_backup_paths_for_os(
+/// Ensures `/mnt`, `/media`, and `/Volumes` remain excluded during automatic mount discovery
+/// even if an explicit `backup.include_paths` entry lives under one of those roots (preventing
+/// unrelated mounts like `/mnt/usb` or `/mnt/other_hdd` from being auto-discovered).
+pub(crate) fn build_mount_discovery_excludes(excludes: &[String]) -> Vec<String> {
+    let mut out = excludes.to_vec();
+    for mount_root in ["/mnt", "/media", "/Volumes"] {
+        out.push(mount_root.to_string());
+    }
+    dedup_non_empty(out)
+}
+
+pub(crate) fn build_backup_paths_for_os_with_docker_root(
     cfg: &Config,
     os: TargetOs,
     excludes: &[String],
+    docker_root: &str,
 ) -> Vec<String> {
     let mut raw = Vec::new();
     if cfg.backup.mode == BackupMode::FullSystem {
         raw.push("/".to_string());
         if os.is_linux() && cfg.backup.auto_discover_mounts {
+            let discovery_excludes = build_mount_discovery_excludes(excludes);
             if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
-                raw.extend(discover_local_linux_mounts_from_mountinfo(
-                    &mountinfo, excludes,
+                raw.extend(discover_local_linux_mounts_from_mountinfo_with_docker_root(
+                    &mountinfo,
+                    &discovery_excludes,
+                    docker_root,
                 ));
             } else if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
-                raw.extend(discover_local_linux_mounts(&proc_mounts, excludes));
+                raw.extend(discover_local_linux_mounts(
+                    &proc_mounts,
+                    &discovery_excludes,
+                ));
             }
         }
     }
@@ -240,33 +239,57 @@ pub(crate) fn build_backup_paths_for_os(
     dedup_non_empty(raw)
 }
 
+pub(crate) fn build_backup_paths_for_os(
+    cfg: &Config,
+    os: TargetOs,
+    excludes: &[String],
+) -> Vec<String> {
+    build_backup_paths_for_os_with_docker_root(cfg, os, excludes, "/var/lib/docker")
+}
+
+pub(crate) fn build_backup_excludes_with_docker_root(
+    cfg: &Config,
+    os: TargetOs,
+    target_paths: &[String],
+    docker_root: &str,
+) -> Vec<String> {
+    let mut raw: Vec<String> = os
+        .default_excludes_with_docker_root(cfg.backup.exclude_docker_overlay2, docker_root)
+        .into_iter()
+        .filter(|ex| !target_paths.iter().any(|tp| path_is_same_or_under(tp, ex)))
+        .collect();
+    // Exclude both raw and canonicalized local paths so symlinks cannot expose repos or keys.
+    for local_candidate in [
+        &cfg.repository.local_repo,
+        &cfg.repository.cache_dir,
+        &cfg.repository.password_file,
+    ] {
+        let trimmed = local_candidate.trim();
+        if !trimmed.is_empty() {
+            raw.push(trimmed.to_string());
+            let canonical = canonicalize_best_effort(trimmed);
+            if !canonical.is_empty() {
+                raw.push(canonical);
+            }
+        }
+    }
+    // Never canonicalize CloudDrive2 FUSE mount paths to avoid blocking stat/lstat calls.
+    for cloud_candidate in [&cfg.cloud.mount_root, &cfg.cloud.target_repo] {
+        if !cloud_candidate.trim().is_empty() {
+            raw.push(cloud_candidate.clone());
+        }
+    }
+    raw.extend(cfg.backup.extra_excludes.iter().cloned());
+    dedup_non_empty(raw)
+}
+
+#[cfg(test)]
 pub(crate) fn build_backup_excludes(
     cfg: &Config,
     os: TargetOs,
     target_paths: &[String],
 ) -> Vec<String> {
-    let mut raw: Vec<String> = os
-        .default_excludes(cfg.backup.exclude_docker_overlay2)
-        .into_iter()
-        .filter(|ex| {
-            !target_paths
-                .iter()
-                .any(|tp| path_is_same_or_under(tp, ex))
-        })
-        .collect();
-    for candidate in [
-        &cfg.repository.local_repo,
-        &cfg.repository.cache_dir,
-        &cfg.cloud.mount_root,
-        &cfg.cloud.target_repo,
-        &cfg.repository.password_file,
-    ] {
-        if !candidate.trim().is_empty() {
-            raw.push(candidate.clone());
-        }
-    }
-    raw.extend(cfg.backup.extra_excludes.iter().cloned());
-    dedup_non_empty(raw)
+    build_backup_excludes_with_docker_root(cfg, os, target_paths, "/var/lib/docker")
 }
 
 fn explicit_target_paths(cfg: &Config, extra_targets: &[String]) -> Vec<String> {
@@ -687,6 +710,27 @@ fn execute_backup_stages(
                         );
                     }
                 }
+                // P1-6a: On macOS, listing `/Users/<name>` succeeds without Full Disk Access,
+                // while TCC-protected children (`Documents`, `Desktop`, `Downloads`) fail silently.
+                let norm = normalize_posix_path(trimmed);
+                let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+                if segments.len() == 2 && segments[0] == "Users" {
+                    for tcc_dir in ["Documents", "Desktop", "Downloads"] {
+                        let child = p.join(tcc_dir);
+                        if child.is_dir() {
+                            if let Err(err) = fs::read_dir(&child) {
+                                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                                    bail!(
+                                        "permission denied reading macOS TCC-protected directory '{}' (under include_paths entry '{}'): \
+                                         grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access",
+                                        child.display(),
+                                        trimmed
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -699,6 +743,30 @@ fn execute_backup_stages(
         progress.lock_acquired = true;
         Some(lock)
     };
+
+    if !dry_run {
+        let qstate = quiesced_state_path(cfg);
+        match recover_orphaned_quiesced_services(runner, &qstate, cfg.quiesce.command_timeout_secs)
+        {
+            Ok(true) => {
+                let msg = format!(
+                    "recovered orphaned quiesced services from prior interrupted run ('{}')",
+                    qstate.display()
+                );
+                warn!("{msg}");
+                progress.warnings.push(msg);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let msg = format!(
+                    "failed to recover orphaned quiesced services from '{}': {err}",
+                    qstate.display()
+                );
+                warn!("{msg}");
+                progress.warnings.push(msg);
+            }
+        }
+    }
 
     if cfg.backup.min_free_space_gib > 0 {
         let meta_avail_gib = available_space_gib(Path::new(&cfg.repository.meta_dir))?;
@@ -755,7 +823,8 @@ fn execute_backup_stages(
 
     if dry_run {
         let candidate_targets = explicit_target_paths(cfg, &[]);
-        let excludes = build_backup_excludes(cfg, os, &candidate_targets);
+        let excludes =
+            build_backup_excludes_with_docker_root(cfg, os, &candidate_targets, "/var/lib/docker");
         let paths = build_backup_paths_for_os(cfg, os, &excludes);
         let tags = build_backup_tags(cfg, os);
         info!(
@@ -851,8 +920,13 @@ fn execute_backup_stages(
     let archive_cleanup = VolumeArchiveCleanup::new(&volume_archives_dir);
 
     check_shutdown(shutdown, "stage3_service_quiesce")?;
-    let service_guard = ServiceGuard::quiesce(runner, &cfg.quiesce, os)
-        .context("stage 3 service quiesce failed")?;
+    let service_guard = ServiceGuard::quiesce_with_state_file(
+        runner,
+        &cfg.quiesce,
+        os,
+        Some(quiesced_state_path(cfg)),
+    )
+    .context("stage 3 service quiesce failed")?;
 
     let while_stopped_dumps = run_db_dumps(
         runner,
@@ -879,17 +953,6 @@ fn execute_backup_stages(
     let mut exported_volume_names: Vec<String> = Vec::new();
     if need_volume_export {
         check_shutdown(shutdown, "stage3_volume_export")?;
-        let vol_timeout = (cfg.quiesce.volume_export_timeout_secs > 0)
-            .then_some(cfg.quiesce.volume_export_timeout_secs);
-        export_named_volumes(
-            runner,
-            &manifest.named_volumes,
-            &cfg.backup.exclude_docker_volumes,
-            &volume_archives_dir,
-            &cfg.backup.docker_helper_image,
-            vol_timeout,
-        )
-        .context("Docker named volume export failed")?;
         let excluded_vols: HashSet<&str> = cfg
             .backup
             .exclude_docker_volumes
@@ -903,6 +966,45 @@ fn execute_backup_stages(
             .filter(|v| !v.is_empty() && !excluded_vols.contains(*v))
             .map(ToString::to_string)
             .collect();
+
+        // P1-2 / P1-7: Warn if an exported named volume is mounted by an active container not quiesced.
+        let quiesced_containers: HashSet<&str> = cfg
+            .quiesce
+            .stop_docker_containers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for vol in &exported_volume_names {
+            if let Some(containers) = manifest.running_volume_containers.get(vol) {
+                let unquiesced: Vec<&str> = containers
+                    .iter()
+                    .map(|c| c.as_str())
+                    .filter(|c| !quiesced_containers.contains(*c))
+                    .collect();
+                if !unquiesced.is_empty() {
+                    let warning = format!(
+                        "Docker named volume '{vol}' is mounted by running container(s) [{}] not listed in quiesce.stop_docker_containers; \
+                         live volume tar export may capture inconsistent state",
+                        unquiesced.join(", ")
+                    );
+                    warn!("{warning}");
+                    progress.warnings.push(warning);
+                }
+            }
+        }
+
+        let vol_timeout = (cfg.quiesce.volume_export_timeout_secs > 0)
+            .then_some(cfg.quiesce.volume_export_timeout_secs);
+        export_named_volumes(
+            runner,
+            &manifest.named_volumes,
+            &cfg.backup.exclude_docker_volumes,
+            &volume_archives_dir,
+            &cfg.backup.docker_helper_image,
+            vol_timeout,
+        )
+        .context("Docker named volume export failed")?;
     }
     progress
         .stages_ms
@@ -945,17 +1047,39 @@ fn execute_backup_stages(
         }
     }
 
+    let docker_root = {
+        let norm = normalize_posix_path(&manifest.docker_root_dir);
+        if norm.is_empty() || norm == "/" {
+            "/var/lib/docker".to_string()
+        } else {
+            norm
+        }
+    };
     let candidate_targets = explicit_target_paths(cfg, &auto_included_binds);
-    let mut excludes = build_backup_excludes(cfg, os, &candidate_targets);
-    // P1-5: In Linux full-system mode, avoid backing up exported Docker named volumes twice
-    // (once as tar archives in `meta_dir/docker/volume_archives` and once raw under `/var/lib/docker/volumes`).
-    if need_volume_export && os.is_linux() && cfg.backup.mode == BackupMode::FullSystem {
-        for vol in &exported_volume_names {
-            excludes.push(format!("/var/lib/docker/volumes/{vol}"));
+    let mut excludes =
+        build_backup_excludes_with_docker_root(cfg, os, &candidate_targets, &docker_root);
+    // P1-7: In Linux full-system mode, exclude both exported named volumes (avoiding double backup
+    // of tar archive + raw `{docker_root}/volumes/{vol}`) and explicitly excluded Docker volumes.
+    if os.is_linux() && cfg.backup.mode == BackupMode::FullSystem {
+        if need_volume_export {
+            for vol in &exported_volume_names {
+                excludes.push(format!("{docker_root}/volumes/{vol}"));
+            }
+        }
+        for vol in manifest
+            .excluded_docker_volumes
+            .iter()
+            .chain(cfg.backup.exclude_docker_volumes.iter())
+        {
+            let trimmed = vol.trim();
+            if !trimmed.is_empty() {
+                excludes.push(format!("{docker_root}/volumes/{trimmed}"));
+            }
         }
         excludes = dedup_non_empty(excludes);
     }
-    let mut paths = build_backup_paths_for_os(cfg, os, &excludes);
+    let mut paths =
+        build_backup_paths_for_os_with_docker_root(cfg, os, &excludes, &docker_root);
     if !auto_included_binds.is_empty() {
         paths.extend(auto_included_binds);
         paths = dedup_non_empty(paths);
@@ -1509,7 +1633,11 @@ pub fn run_verify(
         )?;
     }
 
-    let repo = active_restic_repo(runner, cfg);
+    let repo = if cfg.repository.storage_mode == StorageMode::DirectCloud {
+        active_restic_repo(runner, cfg).with_no_lock(true)
+    } else {
+        active_restic_repo(runner, cfg)
+    };
     let effective_subset = subset.unwrap_or(&cfg.repository.check_read_subset);
     let restic_check_output = repo.check(effective_subset)?;
 
@@ -1531,10 +1659,15 @@ pub fn run_verify(
         } else {
             parse_data_sample(effective_subset)
         };
+        let effective_verify_mode = if full_hash {
+            VerifyMode::Sha256
+        } else {
+            cfg.cloud.verify_mode
+        };
         Some(verify_remote_mirror(
             Path::new(&cfg.repository.local_repo),
             target_repo,
-            cfg.cloud.verify_mode,
+            effective_verify_mode,
             data_sample,
             cfg.cloud.io_timeout_secs,
         )?)
@@ -1580,6 +1713,7 @@ pub fn run_list(
             optional_cache_dir(cfg),
         )
         .with_no_cache(true)
+        .with_no_lock(true)
         .with_timeout_secs(optional_restic_timeout(cfg));
         return cloud_repo.snapshots();
     }
@@ -1594,6 +1728,9 @@ pub fn run_list(
             cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
+        return active_restic_repo(runner, cfg)
+            .with_no_lock(true)
+            .snapshots();
     }
 
     active_restic_repo(runner, cfg).snapshots()
@@ -1604,7 +1741,7 @@ mod tests {
     use super::*;
     use crate::config::{
         BackupConfig, CloudConfig, CompressionMode, DbDumpConfig, ExportVolumesMode, HooksConfig,
-        QuiesceConfig, RepositoryConfig, RetentionConfig, VerifyMode,
+        QuiesceConfig, RepositoryConfig, RetentionConfig,
     };
     use crate::inventory::Manifest;
     use crate::runner::{CommandOutput, MockRunner};
@@ -2194,7 +2331,7 @@ mod tests {
             ),
         );
         verify_mock.push_response(
-            "restic --no-cache snapshots --json",
+            "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(
                 r#"[{"id":"cccc3333","short_id":"cccc","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/etc"],"tags":["alpine-vault"]}]"#,
             ),
@@ -2218,7 +2355,10 @@ mod tests {
             "RESTIC_REPOSITORY".to_string(),
             cfg.repository.local_repo.clone()
         )));
-        assert_eq!(snap_calls[1].args, vec!["--no-cache", "snapshots", "--json"]);
+        assert_eq!(
+            snap_calls[1].args,
+            vec!["--no-cache", "--no-lock", "snapshots", "--json"]
+        );
         assert!(snap_calls[1].envs.contains(&(
             "RESTIC_REPOSITORY".to_string(),
             cfg.cloud.target_repo.clone()
@@ -2237,8 +2377,8 @@ mod tests {
         cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
         cfg.cloud.enabled = false;
 
-        // 1. Linux lock_paths hashes normalized local_base into /run/alpine-vault-<12hex>.lock (root)
-        //    or <XDG_RUNTIME_DIR>/alpine-vault-<12hex>.lock / <local_base>.lock (non-root).
+        // 1. Unified lock_paths uses `<local_base>.lock` on ALL platforms (including Linux)
+        //    so root cron jobs and non-root manual invocations share the exact same lock file.
         let mut cfg_a = cfg.clone();
         cfg_a.repository.local_repo = "/var/backups/site-a/repo".to_string();
         let mut cfg_a_slash = cfg.clone();
@@ -2246,35 +2386,16 @@ mod tests {
         let mut cfg_b = cfg.clone();
         cfg_b.repository.local_repo = "/var/backups/site-b/repo".to_string();
 
-        let (lock_a, _) = lock_paths_for_user(&cfg_a, TargetOs::Alpine, Some(true), None);
-        let (lock_a_slash, _) =
-            lock_paths_for_user(&cfg_a_slash, TargetOs::Alpine, Some(true), None);
-        let (lock_b, _) = lock_paths_for_user(&cfg_b, TargetOs::Alpine, Some(true), None);
+        let (lock_a, fallback_a) = lock_paths(&cfg_a, TargetOs::Alpine);
+        let (lock_a_slash, fallback_a_slash) = lock_paths(&cfg_a_slash, TargetOs::Alpine);
+        let (lock_b, fallback_b) = lock_paths(&cfg_b, TargetOs::Alpine);
+        assert_eq!(lock_a, PathBuf::from("/var/backups/site-a/repo.lock"));
+        assert_eq!(lock_a, fallback_a);
         assert_eq!(lock_a, lock_a_slash);
+        assert_eq!(fallback_a, fallback_a_slash);
+        assert_eq!(lock_b, PathBuf::from("/var/backups/site-b/repo.lock"));
+        assert_eq!(lock_b, fallback_b);
         assert_ne!(lock_a, lock_b);
-        let name_a = lock_a.file_name().unwrap().to_string_lossy();
-        assert!(name_a.starts_with("alpine-vault-") && name_a.ends_with(".lock"));
-        assert_eq!(name_a.len(), "alpine-vault-".len() + 12 + ".lock".len());
-
-        // Non-root Linux with existing XDG_RUNTIME_DIR uses XDG_RUNTIME_DIR primary + local_base fallback
-        let xdg_dir = tmp.path().join("xdg_run");
-        fs::create_dir_all(&xdg_dir).unwrap();
-        let xdg_str = xdg_dir.to_string_lossy().to_string();
-        let (nonroot_xdg_primary, nonroot_xdg_fallback) =
-            lock_paths_for_user(&cfg_a, TargetOs::Alpine, Some(false), Some(&xdg_str));
-        assert!(nonroot_xdg_primary.starts_with(&xdg_dir));
-        assert_eq!(
-            nonroot_xdg_fallback,
-            PathBuf::from("/var/backups/site-a/repo.lock")
-        );
-        // Non-root Linux without valid XDG_RUNTIME_DIR uses <local_base>.lock for both
-        let (nonroot_no_xdg_p, nonroot_no_xdg_f) =
-            lock_paths_for_user(&cfg_a, TargetOs::Alpine, Some(false), None);
-        assert_eq!(
-            nonroot_no_xdg_p,
-            PathBuf::from("/var/backups/site-a/repo.lock")
-        );
-        assert_eq!(nonroot_no_xdg_p, nonroot_no_xdg_f);
 
         // 2. build_backup_tags includes normalized meta_dir tag
         let tags = build_backup_tags(&cfg, TargetOs::Alpine);
@@ -2693,5 +2814,158 @@ mod tests {
         assert_eq!(after_s6.status, "partial_success");
         assert_eq!(after_s6.cloud_sync_status.as_deref(), Some("success"));
         assert!(after_s6.error.is_none());
+    }
+
+    #[test]
+    fn test_run_verify_full_hash_forces_sha256_even_when_verify_mode_is_size_and_direct_cloud_uses_no_lock()
+    {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.cloud.verify_mode = VerifyMode::Size;
+
+        // Populate remote mirror with identical file sizes, but corrupt pack1 bytes (same 18-byte length).
+        let cloud_repo = Path::new(&cfg.cloud.target_repo);
+        write_repo_file(cloud_repo, "config", b"restic-config-v2");
+        write_repo_file(cloud_repo, "keys/k1", b"key-json-data");
+        write_repo_file(cloud_repo, "data/00/pack1", b"CORRUPTED-PAYLOAD!");
+        write_repo_file(cloud_repo, "snapshots/s1", b"snapshot-json");
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response(
+            "restic check --read-data-subset=5%",
+            CommandOutput::ok("ok\n"),
+        );
+        mock.push_response(
+            "restic check --read-data-subset=5%",
+            CommandOutput::ok("ok\n"),
+        );
+
+        // Without full_hash, verify_mode = Size only checks sizes -> misses same-length corruption.
+        let size_report =
+            run_verify(&mock, &cfg, TargetOs::Other, None, false).expect("size verify");
+        assert!(size_report.mirror_diff.as_ref().unwrap().is_clean());
+
+        // With full_hash = true, VerifyMode::Sha256 is forced -> detects the bitrot!
+        let hash_report =
+            run_verify(&mock, &cfg, TargetOs::Other, None, true).expect("full-hash verify");
+        let diff = hash_report.mirror_diff.as_ref().unwrap();
+        assert!(diff.hashed_files > 0, "full_hash must hash files");
+        assert!(!diff.is_clean(), "full_hash must detect same-size corruption");
+        assert!(
+            diff.hash_mismatched.iter().any(|p| p.contains("pack1")),
+            "expected pack1 in hash_mismatched: {:?}",
+            diff.hash_mismatched
+        );
+
+        // DirectCloud run_verify passes --no-lock so read-only checks never create lock files on FUSE.
+        let mut direct_cfg = cfg.clone();
+        direct_cfg.repository.storage_mode = StorageMode::DirectCloud;
+        let direct_mock = MockRunner::new();
+        direct_mock.allow_bin("restic");
+        direct_mock.push_response(
+            "restic --no-lock check --read-data-subset=5%",
+            CommandOutput::ok("direct ok\n"),
+        );
+        let direct_report =
+            run_verify(&direct_mock, &direct_cfg, TargetOs::Other, None, false)
+                .expect("direct-cloud verify");
+        assert_eq!(direct_report.restic_check_output, "direct ok\n");
+        assert!(direct_mock.calls().iter().any(|c| {
+            c.program == "restic" && c.args.first().map(String::as_str) == Some("--no-lock")
+        }));
+    }
+
+    #[test]
+    fn test_canonical_local_excludes_and_mount_discovery_never_leaks_mnt_usb() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.backup.mode = BackupMode::FullSystem;
+        cfg.backup.include_paths = vec!["/mnt/data".to_string()];
+        cfg.repository.meta_dir = "/var/backups/meta".to_string();
+        cfg.repository.cache_dir = tmp.path().join("cache").to_string_lossy().to_string();
+        fs::create_dir_all(&cfg.repository.cache_dir).unwrap();
+
+        let targets = explicit_target_paths(&cfg, &[]);
+        let excludes = build_backup_excludes(&cfg, TargetOs::Alpine, &targets);
+
+        // Both raw and canonicalized local paths are excluded.
+        let canon_local = canonicalize_best_effort(&cfg.repository.local_repo);
+        let canon_cache = canonicalize_best_effort(&cfg.repository.cache_dir);
+        let canon_pw = canonicalize_best_effort(&cfg.repository.password_file);
+        assert!(excludes.contains(&cfg.repository.local_repo));
+        assert!(excludes.contains(&canon_local));
+        assert!(excludes.contains(&cfg.repository.cache_dir));
+        assert!(excludes.contains(&canon_cache));
+        assert!(excludes.contains(&cfg.repository.password_file));
+        assert!(excludes.contains(&canon_pw));
+
+        // `/mnt` was dropped from Restic excludes so `/mnt/data` can be backed up...
+        assert!(!excludes.contains(&"/mnt".to_string()));
+        // ...yet mount discovery MUST keep `/mnt`, `/media`, `/Volumes` excluded so `/mnt/usb` is never auto-discovered!
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+23 22 8:1 / /boot rw,relatime shared:2 - ext4 /dev/sda1 rw
+30 22 8:16 / /mnt/data rw,relatime shared:3 - ext4 /dev/sdb1 rw
+31 22 8:32 / /mnt/usb rw,relatime shared:4 - ext4 /dev/sdc1 rw
+32 22 8:48 / /media/sdcard rw,relatime shared:5 - vfat /dev/sdd1 rw
+";
+        let discovery_excludes = build_mount_discovery_excludes(&excludes);
+        let discovered = discover_local_linux_mounts_from_mountinfo_with_docker_root(
+            mountinfo,
+            &discovery_excludes,
+            "/var/lib/docker",
+        );
+        assert_eq!(discovered, vec!["/boot".to_string()]);
+        assert!(!discovered.contains(&"/mnt/usb".to_string()));
+        assert!(!discovered.contains(&"/media/sdcard".to_string()));
+    }
+
+    #[test]
+    fn test_hot_volume_export_warns_when_running_container_not_quiesced() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.quiesce.db_dumps.clear();
+        cfg.cloud.enabled = false;
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Always;
+
+        let inspect_json = r#"[{
+            "Name": "/live-postgres",
+            "State": { "Running": true, "Status": "running" },
+            "Config": { "Image": "postgres:16-alpine" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+                { "Type": "volume", "Name": "pg_data", "Source": "/var/lib/docker/volumes/pg_data/_data", "Destination": "/var/lib/postgresql/data", "RW": true }
+            ],
+            "NetworkSettings": { "Networks": {} }
+        }]"#;
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
+        mock.push_response("docker inspect cid1", CommandOutput::ok(inspect_json));
+        mock.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n"),
+        );
+        mock.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"hotvol1\"}\n"),
+        );
+
+        let report = run_backup(&mock, &cfg, TargetOs::Other, true, false)
+            .expect("backup should succeed with hot-volume warning");
+        assert!(
+            report.warnings.iter().any(|w| {
+                w.contains("pg_data")
+                    && w.contains("live-postgres")
+                    && w.contains("stop_docker_containers")
+            }),
+            "expected hot-volume warning in {:?}",
+            report.warnings
+        );
     }
 }

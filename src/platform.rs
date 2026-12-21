@@ -40,6 +40,14 @@ impl TargetOs {
     }
 
     pub fn default_excludes(&self, exclude_docker_overlay2: bool) -> Vec<String> {
+        self.default_excludes_with_docker_root(exclude_docker_overlay2, "/var/lib/docker")
+    }
+
+    pub fn default_excludes_with_docker_root(
+        &self,
+        exclude_docker_overlay2: bool,
+        docker_root: &str,
+    ) -> Vec<String> {
         let mut out = match self {
             Self::Alpine | Self::Linux => vec![
                 "/proc".to_string(),
@@ -66,8 +74,14 @@ impl TargetOs {
             Self::Other => vec![],
         };
         if exclude_docker_overlay2 && self.is_linux() {
-            out.push("/var/lib/docker/overlay2".to_string());
-            out.push("/var/lib/docker/buildkit".to_string());
+            let norm_root = normalize_posix_path(docker_root);
+            let root = if norm_root.is_empty() || norm_root == "/" {
+                "/var/lib/docker"
+            } else {
+                norm_root.as_str()
+            };
+            out.push(format!("{root}/overlay2"));
+            out.push(format!("{root}/buildkit"));
         }
         out
     }
@@ -450,6 +464,26 @@ pub fn discover_local_linux_mounts_from_mountinfo(
     mountinfo_content: &str,
     excludes: &[String],
 ) -> Vec<String> {
+    discover_local_linux_mounts_from_mountinfo_with_docker_root(
+        mountinfo_content,
+        excludes,
+        "/var/lib/docker",
+    )
+}
+
+/// Same as `discover_local_linux_mounts_from_mountinfo`, but skips internal `{docker_root}/*`
+/// mounts for a custom Docker data-root while still allowing `{docker_root}` itself if dedicated.
+pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
+    mountinfo_content: &str,
+    excludes: &[String],
+    docker_root: &str,
+) -> Vec<String> {
+    let norm_docker_root = normalize_posix_path(docker_root);
+    let docker_prefix = if norm_docker_root.is_empty() || norm_docker_root == "/" {
+        "/var/lib/docker/".to_string()
+    } else {
+        format!("{norm_docker_root}/")
+    };
     let mut mounts = BTreeSet::new();
 
     for line in mountinfo_content.lines() {
@@ -486,9 +520,9 @@ pub fn discover_local_linux_mounts_from_mountinfo(
             continue;
         }
 
-        // Skip internal Docker runtime mounts under `/var/lib/docker/...` while keeping
-        // `/var/lib/docker` itself if it is a dedicated partition.
-        if mp.starts_with("/var/lib/docker/") {
+        // Skip internal Docker runtime mounts under `{docker_root}/...` while keeping
+        // `{docker_root}` itself if it is a dedicated partition.
+        if mp.starts_with(&docker_prefix) {
             continue;
         }
 
@@ -716,6 +750,32 @@ cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
                 "/var".to_string(),
                 "/var/lib/docker".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_custom_docker_root_excludes_and_mountinfo_filtering() {
+        let custom_excludes =
+            TargetOs::Alpine.default_excludes_with_docker_root(true, "/data/docker/");
+        assert!(custom_excludes.contains(&"/data/docker/overlay2".to_string()));
+        assert!(custom_excludes.contains(&"/data/docker/buildkit".to_string()));
+        assert!(!custom_excludes.contains(&"/var/lib/docker/overlay2".to_string()));
+
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+28 22 8:16 / /data/docker rw,relatime shared:6 - ext4 /dev/sdc1 rw
+29 28 8:16 / /data/docker/plugins/xyz/rootfs rw,relatime - ext4 /dev/sdc1 rw
+30 28 8:16 / /data/docker/overlay2/abc/merged rw,relatime - ext4 /dev/sdc1 rw
+31 22 8:32 / /srv rw,relatime shared:7 - ext4 /dev/sdd1 rw
+";
+        let discovered = discover_local_linux_mounts_from_mountinfo_with_docker_root(
+            mountinfo,
+            &[],
+            "/data/docker/",
+        );
+        assert_eq!(
+            discovered,
+            vec!["/data/docker".to_string(), "/srv".to_string()]
         );
     }
 }

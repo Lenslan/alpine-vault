@@ -293,6 +293,46 @@ pub struct GeneratedDockerInventory {
     pub named_volumes: Vec<String>,
     pub compose_file_paths: Vec<String>,
     pub container_count: usize,
+    #[serde(default)]
+    pub running_volume_containers: BTreeMap<String, Vec<String>>,
+}
+
+const FILTERED_IMAGE_ENV_KEYS: &[&str] = &[
+    "HOSTNAME",
+    "PATH",
+    "HOME",
+    "JAVA_HOME",
+    "GOPATH",
+    "PYTHON_VERSION",
+    "PYTHON_PIP_VERSION",
+    "PYTHON_GET_PIP_URL",
+    "PYTHON_GET_PIP_SHA256",
+    "GPG_KEY",
+    "PG_MAJOR",
+    "PG_VERSION",
+    "NODE_VERSION",
+    "YARN_VERSION",
+    "RUBY_VERSION",
+    "GOLANG_VERSION",
+    "DEBIAN_FRONTEND",
+];
+
+fn is_builtin_image_env(entry: &str) -> bool {
+    let key = entry.split_once('=').map_or(entry, |(k, _)| k).trim();
+    FILTERED_IMAGE_ENV_KEYS.contains(&key)
+}
+
+/// Returns true if `subnet` falls inside Docker's auto-assigned default bridge pool
+/// (`172.16.0.0/12`, i.e., `172.16.*` through `172.31.*`).
+fn is_docker_default_pool_subnet(subnet: &str) -> bool {
+    let ip_part = subnet.split('/').next().unwrap_or(subnet).trim();
+    match ip_part.parse::<std::net::Ipv4Addr>() {
+        Ok(addr) => {
+            let [a, b, _, _] = addr.octets();
+            a == 172 && (16..=31).contains(&b)
+        }
+        Err(_) => false,
+    }
 }
 
 fn is_docker_socket_path(src: &str) -> bool {
@@ -458,7 +498,7 @@ fn parse_networks_inspect(networks_inspect_json: Option<&str>) -> HashMap<String
             .into_iter()
             .filter_map(|c| {
                 let subnet = c.subnet.trim();
-                if subnet.is_empty() {
+                if subnet.is_empty() || is_docker_default_pool_subnet(subnet) {
                     return None;
                 }
                 let gateway = (!c.gateway.trim().is_empty()).then(|| c.gateway.trim().to_string());
@@ -553,6 +593,7 @@ pub fn generate_compose_from_inspect_with_networks(
     let mut bind_sources = BTreeSet::new();
     let mut named_volumes = BTreeSet::new();
     let mut compose_files = BTreeSet::new();
+    let mut running_vol_containers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for (idx, c) in containers.iter().enumerate() {
         let raw_name = c.name.trim().trim_start_matches('/');
@@ -566,7 +607,7 @@ pub fn generate_compose_from_inspect_with_networks(
             .config
             .env
             .iter()
-            .filter(|e| !e.starts_with("HOSTNAME="))
+            .filter(|e| !is_builtin_image_env(e))
             .map(|e| escape_compose_dollar(e))
             .collect();
         env.sort();
@@ -602,6 +643,12 @@ pub fn generate_compose_from_inspect_with_networks(
                         let ro_suffix = if m.rw { "" } else { ":ro" };
                         service_volumes.push(format!("{vol_name}:{}{ro_suffix}", m.destination));
                         named_volumes.insert(vol_name.to_string());
+                        if c.state.running {
+                            running_vol_containers
+                                .entry(vol_name.to_string())
+                                .or_default()
+                                .insert(service_name.clone());
+                        }
                         compose
                             .volumes
                             .insert(vol_name.to_string(), ComposeVolume { external: true });
@@ -627,6 +674,12 @@ pub fn generate_compose_from_inspect_with_networks(
                         }
                     } else {
                         named_volumes.insert(src.to_string());
+                        if c.state.running {
+                            running_vol_containers
+                                .entry(src.to_string())
+                                .or_default()
+                                .insert(service_name.clone());
+                        }
                         compose
                             .volumes
                             .insert(src.to_string(), ComposeVolume { external: true });
@@ -778,12 +831,18 @@ pub fn generate_compose_from_inspect_with_networks(
     let compose_yaml =
         serde_yaml::to_string(&compose).context("failed to serialize generated compose YAML")?;
 
+    let running_volume_containers = running_vol_containers
+        .into_iter()
+        .map(|(vol, containers)| (vol, containers.into_iter().collect()))
+        .collect();
+
     Ok(GeneratedDockerInventory {
         compose_yaml,
         bind_mount_sources: bind_sources.into_iter().collect(),
         named_volumes: named_volumes.into_iter().collect(),
         compose_file_paths: compose_files.into_iter().collect(),
         container_count: containers.len(),
+        running_volume_containers,
     })
 }
 
@@ -1696,7 +1755,7 @@ mod tests {
             "Internal": true,
             "IPAM": {
               "Config": [
-                { "Subnet": "172.28.0.0/16", "Gateway": "172.28.0.1" }
+                { "Subnet": "10.99.0.0/24", "Gateway": "10.99.0.1" }
               ]
             }
           }
@@ -1755,9 +1814,146 @@ mod tests {
         assert_eq!(
             ipam.config,
             vec![ComposeNetworkIpamConfig {
-                subnet: "172.28.0.0/16".to_string(),
-                gateway: Some("172.28.0.1".to_string()),
+                subnet: "10.99.0.0/24".to_string(),
+                gateway: Some("10.99.0.1".to_string()),
             }]
+        );
+    }
+
+    #[test]
+    fn test_filters_default_pool_ipam_and_image_env_vars_and_tracks_running_volume_containers() {
+        let inspect_json = r#"[
+          {
+            "Name": "/app-db",
+            "State": { "Running": true, "Status": "running" },
+            "Config": {
+              "Image": "postgres:16-alpine",
+              "Env": [
+                "HOSTNAME=abc123",
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME=/root",
+                "JAVA_HOME=/opt/java",
+                "GOPATH=/go",
+                "PYTHON_VERSION=3.12.0",
+                "PYTHON_PIP_VERSION=24.0",
+                "PYTHON_GET_PIP_URL=https://example.com/get-pip.py",
+                "PYTHON_GET_PIP_SHA256=deadbeef",
+                "GPG_KEY=123456",
+                "PG_MAJOR=16",
+                "PG_VERSION=16.4",
+                "NODE_VERSION=20.11.0",
+                "YARN_VERSION=1.22.22",
+                "RUBY_VERSION=3.3.0",
+                "GOLANG_VERSION=1.22.5",
+                "DEBIAN_FRONTEND=noninteractive",
+                "POSTGRES_PASSWORD=supersecret",
+                "APP_PATH=/srv/app"
+              ]
+            },
+            "HostConfig": { "NetworkMode": "auto_bridge" },
+            "Mounts": [
+              {
+                "Type": "volume",
+                "Name": "pg_data",
+                "Source": "/var/lib/docker/volumes/pg_data/_data",
+                "Destination": "/var/lib/postgresql/data",
+                "RW": true
+              }
+            ],
+            "NetworkSettings": {
+              "Networks": {
+                "auto_bridge": {},
+                "custom_lan": {}
+              }
+            }
+          },
+          {
+            "Name": "/stopped-worker",
+            "State": { "Running": false, "Status": "exited" },
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": {
+              "NetworkMode": "bridge",
+              "Binds": ["pg_data:/backup", "idle_vol:/idle"]
+            },
+            "Mounts": [],
+            "NetworkSettings": { "Networks": {} }
+          },
+          {
+            "Name": "/running-reader",
+            "State": { "Running": true, "Status": "running" },
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": {
+              "NetworkMode": "bridge",
+              "Binds": ["pg_data:/ro:ro"]
+            },
+            "Mounts": [],
+            "NetworkSettings": { "Networks": {} }
+          }
+        ]"#;
+
+        let networks_inspect_json = r#"[
+          {
+            "Name": "auto_bridge",
+            "Driver": "bridge",
+            "Internal": false,
+            "IPAM": {
+              "Config": [
+                { "Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1" }
+              ]
+            }
+          },
+          {
+            "Name": "custom_lan",
+            "Driver": "bridge",
+            "Internal": true,
+            "IPAM": {
+              "Config": [
+                { "Subnet": "10.99.0.0/24", "Gateway": "10.99.0.1" },
+                { "Subnet": "172.31.255.0/24", "Gateway": "172.31.255.1" }
+              ]
+            }
+          }
+        ]"#;
+
+        let generated = generate_compose_from_inspect_with_networks(
+            inspect_json,
+            Some(networks_inspect_json),
+        )
+        .expect("generate compose");
+        let parsed: ComposeFile = serde_yaml::from_str(&generated.compose_yaml).unwrap();
+
+        // Built-in Dockerfile image env vars stripped; application vars (including APP_PATH) kept.
+        let db = parsed.services.get("app-db").unwrap();
+        assert_eq!(
+            db.environment,
+            vec!["APP_PATH=/srv/app", "POSTGRES_PASSWORD=supersecret"]
+        );
+
+        // Auto-assigned 172.16.0.0/12 subnets omitted; custom 10.99.0.0/24 preserved.
+        let auto_net = parsed.networks.get("auto_bridge").unwrap();
+        assert!(
+            auto_net.ipam.is_none(),
+            "auto-assigned 172.18.0.0/16 IPAM must be omitted: {:?}",
+            auto_net.ipam
+        );
+        let custom_net = parsed.networks.get("custom_lan").unwrap();
+        let custom_ipam = custom_net.ipam.as_ref().expect("10.99.0.0/24 must be kept");
+        assert_eq!(
+            custom_ipam.config,
+            vec![ComposeNetworkIpamConfig {
+                subnet: "10.99.0.0/24".to_string(),
+                gateway: Some("10.99.0.1".to_string()),
+            }]
+        );
+
+        // running_volume_containers records only running containers mounting named volumes.
+        assert_eq!(
+            generated.running_volume_containers.get("pg_data"),
+            Some(&vec!["app-db".to_string(), "running-reader".to_string()])
+        );
+        assert!(
+            !generated.running_volume_containers.contains_key("idle_vol"),
+            "stopped containers must not appear in running_volume_containers"
         );
     }
 }

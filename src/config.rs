@@ -607,7 +607,7 @@ fn abs_path_suggestion(raw: &str, default_hint: &str) -> String {
 
 /// Canonicalizes `path` or its nearest existing ancestor + remaining suffix components,
 /// returning a normalized POSIX path string for symlink-aware overlap detection.
-fn canonicalize_best_effort(path: &str) -> String {
+pub(crate) fn canonicalize_best_effort(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return String::new();

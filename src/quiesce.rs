@@ -1,11 +1,244 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{DbDumpConfig, DumpTiming, QuiesceConfig};
 use crate::platform::TargetOs;
 use crate::runner::{CommandRunner, CommandSpec};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuiescedState {
+    pub stopped_docker: Vec<String>,
+    pub stopped_openrc: Vec<String>,
+    pub stopped_brew: Vec<String>,
+    pub created_at: String,
+}
+
+fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> {
+    if let Some(parent) = state_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for quiesce state file '{}'",
+                state_file.display()
+            )
+        })?;
+    }
+    let json =
+        serde_json::to_string_pretty(state).context("failed to serialize QuiescedState")?;
+    let base_name = state_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("quiesced-services.json");
+    let tmp_name = format!(".{base_name}.{}.tmp", std::process::id());
+    let tmp_path = match state_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| {
+                format!(
+                    "failed to create temporary quiesce state file '{}'",
+                    tmp_path.display()
+                )
+            })?;
+        file.write_all(json.as_bytes()).with_context(|| {
+            format!(
+                "failed to write temporary quiesce state file '{}'",
+                tmp_path.display()
+            )
+        })?;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, json).with_context(|| {
+            format!(
+                "failed to write temporary quiesce state file '{}'",
+                tmp_path.display()
+            )
+        })?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, state_file) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically rename quiesce state file '{}' to '{}'",
+                tmp_path.display(),
+                state_file.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn restart_services(
+    runner: &dyn CommandRunner,
+    stopped_brew: &[String],
+    stopped_openrc: &[String],
+    stopped_docker: &[String],
+    timeout_secs: u64,
+) {
+    // Strict reverse order: brew -> openrc -> docker.
+    // All restart commands set `ignore_shutdown(true)` so SIGINT/SIGTERM during backup
+    // cannot kill service recovery (timeout_secs still protects against hangs).
+    for svc in stopped_brew.iter().rev() {
+        let start = CommandSpec::new("brew")
+            .args(["services", "start", svc])
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .timeout_secs(timeout_secs)
+            .ignore_shutdown(true);
+        match runner.run(&start) {
+            Ok(out) if out.success() => {}
+            Ok(out) => {
+                tracing::error!(
+                    service = %svc,
+                    status = out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "failed to restart brew service"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = %svc,
+                    error = %err,
+                    "failed to execute brew services start"
+                );
+            }
+        }
+    }
+
+    for svc in stopped_openrc.iter().rev() {
+        let start = CommandSpec::new("rc-service")
+            .args([svc, "start"])
+            .timeout_secs(timeout_secs)
+            .ignore_shutdown(true);
+        match runner.run(&start) {
+            Ok(out) if out.success() => {}
+            Ok(out) => {
+                tracing::error!(
+                    service = %svc,
+                    status = out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "failed to restart OpenRC service"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    service = %svc,
+                    error = %err,
+                    "failed to execute rc-service start"
+                );
+            }
+        }
+    }
+
+    for container in stopped_docker.iter().rev() {
+        let start = CommandSpec::new("docker")
+            .args(["start", container])
+            .timeout_secs(timeout_secs)
+            .ignore_shutdown(true);
+        match runner.run(&start) {
+            Ok(out) if out.success() => {}
+            Ok(out) => {
+                tracing::error!(
+                    container = %container,
+                    status = out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "failed to restart Docker container"
+                );
+            }
+            Err(err) => {
+                tracing::error!(
+                    container = %container,
+                    error = %err,
+                    "failed to execute docker start"
+                );
+            }
+        }
+    }
+}
+
+/// Checks whether an orphaned `QuiescedState` file exists from a prior process killed by
+/// `SIGKILL`/OOM/power-loss, restarts all recorded services in reverse order, removes the
+/// state file, and returns `Ok(true)` (or `Ok(false)` when no state file exists).
+pub fn recover_orphaned_quiesced_services(
+    runner: &dyn CommandRunner,
+    state_file: &Path,
+    timeout_secs: u64,
+) -> Result<bool> {
+    let raw = match std::fs::read_to_string(state_file) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to read orphaned quiesce state file '{}'",
+                    state_file.display()
+                )
+            });
+        }
+    };
+    let state: QuiescedState = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "failed to parse orphaned quiesce state file '{}'",
+            state_file.display()
+        )
+    })?;
+    tracing::warn!(
+        path = %state_file.display(),
+        created_at = %state.created_at,
+        docker = ?state.stopped_docker,
+        openrc = ?state.stopped_openrc,
+        brew = ?state.stopped_brew,
+        "recovering orphaned quiesced services from previous interrupted run"
+    );
+    restart_services(
+        runner,
+        &state.stopped_brew,
+        &state.stopped_openrc,
+        &state.stopped_docker,
+        timeout_secs,
+    );
+    if let Err(err) = std::fs::remove_file(state_file) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to remove recovered quiesce state file '{}'",
+                    state_file.display()
+                )
+            });
+        }
+    }
+    Ok(true)
+}
+
+fn is_macos_current_user_root(runner: &dyn CommandRunner) -> bool {
+    let id_cmd = CommandSpec::new("id").arg("-u").timeout_secs(10);
+    if let Ok(out) = runner.run(&id_cmd) {
+        if out.success() {
+            let uid = out.stdout.trim();
+            if !uid.is_empty() {
+                return uid == "0";
+            }
+        }
+    }
+    std::env::var("USER").as_deref() == Ok("root")
+        || crate::platform::is_current_user_root() == Some(true)
+}
 
 /// Deduplicates entries while preserving their original order and skipping empty values.
 fn dedup_preserving_order(items: &[String]) -> Vec<String> {
@@ -71,6 +304,7 @@ pub struct ServiceGuard<'a> {
     stopped_docker: Vec<String>,
     stopped_openrc: Vec<String>,
     stopped_brew: Vec<String>,
+    state_file: Option<PathBuf>,
 }
 
 impl<'a> ServiceGuard<'a> {
@@ -78,6 +312,15 @@ impl<'a> ServiceGuard<'a> {
         runner: &'a dyn CommandRunner,
         cfg: &QuiesceConfig,
         os: TargetOs,
+    ) -> Result<Self> {
+        Self::quiesce_with_state_file(runner, cfg, os, None)
+    }
+
+    pub fn quiesce_with_state_file(
+        runner: &'a dyn CommandRunner,
+        cfg: &QuiesceConfig,
+        os: TargetOs,
+        state_file: Option<PathBuf>,
     ) -> Result<Self> {
         let timeout = cfg.command_timeout_secs;
         // Initialize guard FIRST so any mid-quiesce error automatically runs Drop
@@ -88,6 +331,7 @@ impl<'a> ServiceGuard<'a> {
             stopped_docker: Vec::new(),
             stopped_openrc: Vec::new(),
             stopped_brew: Vec::new(),
+            state_file,
         };
 
         // 1. Docker containers
@@ -121,6 +365,7 @@ impl<'a> ServiceGuard<'a> {
                     );
                 }
                 guard.stopped_docker.push(container);
+                guard.persist_state();
             }
         }
 
@@ -148,18 +393,27 @@ impl<'a> ServiceGuard<'a> {
                         );
                     }
                     guard.stopped_openrc.push(svc);
+                    guard.persist_state();
                 } else {
                     let stderr_lower = status_out.stderr.to_lowercase();
                     let init_dir = Path::new("/etc/init.d");
                     let missing_init_script = init_dir.is_dir() && !init_dir.join(&svc).exists();
-                    let is_missing = status_out.status_code == 1
-                        || stderr_lower.contains("does not exist")
-                        || (status_out.status_code != 3 && missing_init_script);
+                    let is_missing = stderr_lower.contains("does not exist")
+                        || missing_init_script
+                        || (status_out.status_code == 1 && !init_dir.is_dir());
                     if is_missing {
                         bail!(
                             "configured OpenRC service '{svc}' in quiesce.stop_openrc_services does not exist or status check failed (exit {}): {}",
                             status_out.status_code,
                             status_out.stderr.trim()
+                        );
+                    }
+                    if status_out.status_code != 3 {
+                        tracing::warn!(
+                            service = %svc,
+                            status_code = status_out.status_code,
+                            stderr = %status_out.stderr.trim(),
+                            "OpenRC service is not running (e.g. crashed/inactive); skipping stop"
                         );
                     }
                     // OpenRC exit code 3 indicates the service exists and is stopped; skip cleanly.
@@ -188,15 +442,18 @@ impl<'a> ServiceGuard<'a> {
                 }
 
                 let entries = parse_brew_services_entries(&list_out.stdout);
-                let current_is_non_root = std::env::var("USER").as_deref() != Ok("root")
-                    && crate::platform::is_current_user_root() != Some(true);
+                let mut cached_is_root: Option<bool> = None;
                 for svc in brew_services {
                     match entries.get(&svc) {
                         Some(entry) if entry.status == "started" => {
-                            if entry.user.as_deref() == Some("root") && current_is_non_root {
-                                bail!(
-                                    "Homebrew service '{svc}' is running as root; a non-root user/LaunchAgent cannot stop it (remove from stop_brew_services or run with root privileges)"
-                                );
+                            if entry.user.as_deref() == Some("root") {
+                                let is_root = *cached_is_root
+                                    .get_or_insert_with(|| is_macos_current_user_root(runner));
+                                if !is_root {
+                                    bail!(
+                                        "Homebrew service '{svc}' is running as root; a non-root user/LaunchAgent cannot stop it (remove from stop_brew_services or run with root privileges)"
+                                    );
+                                }
                             }
                             let stop = CommandSpec::new("brew")
                                 .args(["services", "stop", &svc])
@@ -213,6 +470,7 @@ impl<'a> ServiceGuard<'a> {
                                 );
                             }
                             guard.stopped_brew.push(svc);
+                            guard.persist_state();
                         }
                         Some(_) => {
                             // Service exists in `brew services list` but is not started (e.g. "none"/"stopped").
@@ -230,6 +488,25 @@ impl<'a> ServiceGuard<'a> {
         Ok(guard)
     }
 
+    fn persist_state(&self) {
+        let Some(ref path) = self.state_file else {
+            return;
+        };
+        let state = QuiescedState {
+            stopped_docker: self.stopped_docker.clone(),
+            stopped_openrc: self.stopped_openrc.clone(),
+            stopped_brew: self.stopped_brew.clone(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Err(err) = write_quiesced_state(path, &state) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist quiesced service state file"
+            );
+        }
+    }
+
     pub fn stopped_docker(&self) -> &[String] {
         &self.stopped_docker
     }
@@ -245,80 +522,20 @@ impl<'a> ServiceGuard<'a> {
 
 impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
-        // Strict reverse order: brew -> openrc -> docker.
-        // All restart commands set `ignore_shutdown(true)` so SIGINT/SIGTERM during backup
-        // cannot kill service recovery (timeout_secs still protects against hangs).
-        for svc in self.stopped_brew.iter().rev() {
-            let start = CommandSpec::new("brew")
-                .args(["services", "start", svc])
-                .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                .timeout_secs(self.command_timeout_secs)
-                .ignore_shutdown(true);
-            match self.runner.run(&start) {
-                Ok(out) if out.success() => {}
-                Ok(out) => {
-                    tracing::error!(
-                        service = %svc,
-                        status = out.status_code,
-                        stderr = %out.stderr.trim(),
-                        "failed to restart brew service during ServiceGuard drop"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        service = %svc,
+        restart_services(
+            self.runner,
+            &self.stopped_brew,
+            &self.stopped_openrc,
+            &self.stopped_docker,
+            self.command_timeout_secs,
+        );
+        if let Some(ref path) = self.state_file {
+            if path.exists() {
+                if let Err(err) = std::fs::remove_file(path) {
+                    tracing::warn!(
+                        path = %path.display(),
                         error = %err,
-                        "failed to execute brew services start during ServiceGuard drop"
-                    );
-                }
-            }
-        }
-
-        for svc in self.stopped_openrc.iter().rev() {
-            let start = CommandSpec::new("rc-service")
-                .args([svc, "start"])
-                .timeout_secs(self.command_timeout_secs)
-                .ignore_shutdown(true);
-            match self.runner.run(&start) {
-                Ok(out) if out.success() => {}
-                Ok(out) => {
-                    tracing::error!(
-                        service = %svc,
-                        status = out.status_code,
-                        stderr = %out.stderr.trim(),
-                        "failed to restart OpenRC service during ServiceGuard drop"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        service = %svc,
-                        error = %err,
-                        "failed to execute rc-service start during ServiceGuard drop"
-                    );
-                }
-            }
-        }
-
-        for container in self.stopped_docker.iter().rev() {
-            let start = CommandSpec::new("docker")
-                .args(["start", container])
-                .timeout_secs(self.command_timeout_secs)
-                .ignore_shutdown(true);
-            match self.runner.run(&start) {
-                Ok(out) if out.success() => {}
-                Ok(out) => {
-                    tracing::error!(
-                        container = %container,
-                        status = out.status_code,
-                        stderr = %out.stderr.trim(),
-                        "failed to restart Docker container during ServiceGuard drop"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        container = %container,
-                        error = %err,
-                        "failed to execute docker start during ServiceGuard drop"
+                        "failed to remove quiesced service state file after restarting services"
                     );
                 }
             }
@@ -983,38 +1200,142 @@ mod tests {
             })
         );
 
-        // When running as a non-root user, attempting to quiesce a root-owned Brew service
+        // When `id -u` reports non-root (501), attempting to quiesce a root-owned Brew service
         // must fail fast with an actionable message and roll back already-stopped services.
-        if std::env::var("USER").as_deref() != Ok("root")
-            && crate::platform::is_current_user_root() != Some(true)
-        {
-            let mock = MockRunner::new();
-            mock.push_response(
+        let mock = MockRunner::new();
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n\
+                 nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
+            ),
+        );
+        mock.push_response("id -u", CommandOutput::ok("501\n"));
+        let cfg = QuiesceConfig {
+            stop_brew_services: vec!["postgresql@16".into(), "nginx".into()],
+            ..Default::default()
+        };
+        let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
+            .err()
+            .expect("root-owned brew service must fail for non-root user")
+            .to_string();
+        assert!(err.contains("nginx"));
+        assert!(err.contains("running as root"));
+        assert_eq!(
+            format_calls(&mock.calls()),
+            vec![
                 "brew services list",
-                CommandOutput::ok(
-                    "Name          Status  User  File\n\
-                     postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n\
-                     nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
-                ),
-            );
-            let cfg = QuiesceConfig {
-                stop_brew_services: vec!["postgresql@16".into(), "nginx".into()],
-                ..Default::default()
-            };
-            let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
-                .err()
-                .expect("root-owned brew service must fail for non-root user")
-                .to_string();
-            assert!(err.contains("nginx"));
-            assert!(err.contains("running as root"));
-            assert_eq!(
-                format_calls(&mock.calls()),
-                vec![
-                    "brew services list",
-                    "brew services stop postgresql@16",
-                    "brew services start postgresql@16",
-                ]
-            );
+                "brew services stop postgresql@16",
+                "id -u",
+                "brew services start postgresql@16",
+            ]
+        );
+
+        // When `id -u` reports root (0), stopping a root-owned Brew service is permitted.
+        let root_mock = MockRunner::new();
+        root_mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
+            ),
+        );
+        root_mock.push_response("id -u", CommandOutput::ok("0\n"));
+        let root_cfg = QuiesceConfig {
+            stop_brew_services: vec!["nginx".into()],
+            ..Default::default()
+        };
+        {
+            let guard = ServiceGuard::quiesce(&root_mock, &root_cfg, TargetOs::MacOs)
+                .expect("root user via id -u == 0 should be allowed to stop root brew service");
+            assert_eq!(guard.stopped_brew(), &["nginx"]);
         }
+        assert_eq!(
+            format_calls(&root_mock.calls()),
+            vec![
+                "brew services list",
+                "id -u",
+                "brew services stop nginx",
+                "brew services start nginx",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_quiesce_state_persistence_and_orphan_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("quiesced-services-test.json");
+
+        // 1. ServiceGuard::quiesce_with_state_file writes QuiescedState while stopped
+        //    and removes it upon Drop.
+        let mock = MockRunner::new();
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        mock.push_response(
+            "rc-service nginx status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db".into()],
+            stop_openrc_services: vec!["nginx".into()],
+            ..Default::default()
+        };
+        {
+            let _guard = ServiceGuard::quiesce_with_state_file(
+                &mock,
+                &cfg,
+                TargetOs::Alpine,
+                Some(state_file.clone()),
+            )
+            .expect("quiesce with state file should succeed");
+            assert!(state_file.is_file(), "state file must exist while services are quiesced");
+            let saved: QuiescedState =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            assert_eq!(saved.stopped_docker, vec!["db"]);
+            assert_eq!(saved.stopped_openrc, vec!["nginx"]);
+            assert!(saved.stopped_brew.is_empty());
+            assert!(!saved.created_at.is_empty());
+        }
+        assert!(
+            !state_file.exists(),
+            "state file must be removed after ServiceGuard drop restarts services"
+        );
+
+        // 2. recover_orphaned_quiesced_services returns Ok(false) when no state file exists.
+        let noop_mock = MockRunner::new();
+        assert!(!recover_orphaned_quiesced_services(&noop_mock, &state_file, 60).unwrap());
+        assert!(noop_mock.calls().is_empty());
+
+        // 3. Simulated SIGKILL crash leaving QuiescedState on disk: recovery restarts in
+        //    strict reverse order (brew rev -> openrc rev -> docker rev) with ignore_shutdown=true
+        //    and removes the state file.
+        let orphan_state = QuiescedState {
+            stopped_docker: vec!["redis".into(), "postgres".into()],
+            stopped_openrc: vec!["nginx".into(), "mariadb".into()],
+            stopped_brew: vec!["postgresql@16".into()],
+            created_at: "2026-12-20T03:00:00Z".into(),
+        };
+        write_quiesced_state(&state_file, &orphan_state).unwrap();
+        assert!(state_file.is_file());
+
+        let rec_mock = MockRunner::new();
+        assert!(recover_orphaned_quiesced_services(&rec_mock, &state_file, 90).unwrap());
+        assert!(!state_file.exists(), "state file must be removed after recovery");
+
+        let raw_calls = rec_mock.calls();
+        assert!(raw_calls.iter().all(|c| c.ignore_shutdown && c.timeout_secs == Some(90)));
+        assert_eq!(
+            format_calls(&raw_calls),
+            vec![
+                "brew services start postgresql@16",
+                "rc-service mariadb start",
+                "rc-service nginx start",
+                "docker start postgres",
+                "docker start redis",
+            ]
+        );
     }
 }
