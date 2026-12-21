@@ -460,6 +460,7 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
             true,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )
         .context("direct-cloud init requires a healthy CloudDrive2 mount")?;
@@ -486,10 +487,12 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
             mount_root,
             target_repo,
             true,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         ) {
             Ok(mount_token) => {
-                let mount_check = || assert_mount_still_alive(&mount_token, os);
+                let mount_check =
+                    || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
                 let stats = execute_sync_with_options(
                     Path::new(&cfg.repository.local_repo),
                     target_repo,
@@ -617,6 +620,7 @@ fn execute_backup_stages(
                 Path::new(&cfg.cloud.mount_root),
                 Path::new(&cfg.cloud.target_repo),
                 !dry_run,
+                cfg.cloud.write_probe,
                 cfg.cloud.io_timeout_secs,
             )
             .context("pre-flight CloudDrive2 mount health check failed for direct-cloud mode")?;
@@ -907,10 +911,12 @@ fn execute_backup_stages(
                 mount_root,
                 target_repo,
                 true,
+                cfg.cloud.write_probe,
                 cfg.cloud.io_timeout_secs,
             )
             .context("stage 6 CloudDrive2 mount health check failed")?;
-            let mount_check = || assert_mount_still_alive(&mount_token, os);
+            let mount_check =
+                || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
             execute_sync_with_options(
                 Path::new(&cfg.repository.local_repo),
                 target_repo,
@@ -1129,6 +1135,7 @@ pub fn run_unlock(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Res
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
             true,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )
         .context("direct-cloud unlock requires a healthy CloudDrive2 mount")?;
@@ -1174,9 +1181,10 @@ pub fn run_sync(
         mount_root,
         target_repo,
         !dry_run,
+        cfg.cloud.write_probe,
         cfg.cloud.io_timeout_secs,
     )?;
-    let mount_check = || assert_mount_still_alive(&mount_token, os);
+    let mount_check = || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
     let stats = execute_sync_with_options(
         Path::new(&cfg.repository.local_repo),
         target_repo,
@@ -1230,6 +1238,7 @@ pub fn run_verify(
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
             false,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
     }
@@ -1248,6 +1257,7 @@ pub fn run_verify(
             mount_root,
             target_repo,
             false,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
         let data_sample = if full_hash {
@@ -1260,6 +1270,7 @@ pub fn run_verify(
             target_repo,
             cfg.cloud.verify_mode,
             data_sample,
+            cfg.cloud.io_timeout_secs,
         )?)
     } else {
         None
@@ -1293,6 +1304,7 @@ pub fn run_list(
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
             false,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
         let cloud_repo = ResticRepo::new(
@@ -1313,6 +1325,7 @@ pub fn run_list(
             Path::new(&cfg.cloud.mount_root),
             Path::new(&cfg.cloud.target_repo),
             false,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
     }
@@ -1384,6 +1397,7 @@ mod tests {
                 include_anonymous_docker_volumes: false,
                 cleanup_sensitive_meta_after_backup: true,
                 max_backup_age_days: 8,
+                skip_on_battery: false,
             },
             repository: RepositoryConfig {
                 storage_mode: StorageMode::LocalMirror,
@@ -1397,6 +1411,8 @@ mod tests {
                 check_read_subset: "5%".to_string(),
                 allow_partial_backup: true,
                 auto_prune: true,
+                check_after_backup: true,
+                state_file: String::new(),
                 host_id: String::new(),
                 restic_timeout_secs: 0,
                 retention: RetentionConfig::default(),
@@ -1407,11 +1423,14 @@ mod tests {
                 target_repo: cloud_repo.to_string_lossy().to_string(),
                 verify_mode: VerifyMode::Sha256,
                 bandwidth_limit_mbps: 0,
+                bandwidth_limit_kbps: 0,
                 max_retries: 2,
                 retry_base_delay_secs: 0,
                 io_timeout_secs: 60,
                 defer_delete: false,
                 post_upload_settle_secs: 0,
+                wait_for_mount_secs: 0,
+                write_probe: true,
             },
             quiesce: QuiesceConfig {
                 stop_openrc_services: vec![],
@@ -1419,6 +1438,7 @@ mod tests {
                 stop_docker_containers: vec!["app-db".to_string()],
                 command_timeout_secs: 300,
                 docker_stop_timeout_secs: 60,
+                volume_export_timeout_secs: 1800,
                 db_dumps: vec![
                     DbDumpConfig {
                         name: "pg-before".to_string(),

@@ -53,58 +53,70 @@ fn try_acquire_at(path: &Path) -> std::result::Result<FileLock, LockAttemptError
     }
 }
 
-impl FileLock {
-    /// Acquires an exclusive lock at `primary`, falling back to `fallback` only if `primary`
-    /// cannot be created or opened due to a non-permission error (e.g. missing parent directory
-    /// or read-only filesystem) and `primary != fallback`.
-    ///
-    /// If the lock is already held by another process, or if opening `primary` fails with
-    /// `PermissionDenied` (indicating another user such as root owns the lock), returns an
-    /// error immediately without falling back to avoid split-brain concurrency.
-    pub fn acquire(primary: &Path, fallback: &Path) -> Result<Self> {
-        match try_acquire_at(primary) {
-            Ok(lock) => Ok(lock),
-            Err(LockAttemptError::Contended(p)) => {
+fn acquire_with<F>(primary: &Path, fallback: &Path, mut try_acquire: F) -> Result<FileLock>
+where
+    F: FnMut(&Path) -> std::result::Result<FileLock, LockAttemptError>,
+{
+    match try_acquire(primary) {
+        Ok(lock) => Ok(lock),
+        Err(LockAttemptError::Contended(p)) => {
+            bail!(
+                "another alpine-vault instance is already running (lock held: {})",
+                p.display()
+            );
+        }
+        Err(LockAttemptError::Io(primary_err)) => {
+            // Only refuse fallback when the primary lock file itself already exists and
+            // cannot be opened due to PermissionDenied (e.g. owned by root -> real split-brain
+            // hazard). If `!primary.exists()` (e.g. non-root user on unwritable `/run`),
+            // fall back cleanly to `fallback` when `primary != fallback`.
+            if primary_err.kind() == io::ErrorKind::PermissionDenied && primary.exists() {
                 bail!(
-                    "another alpine-vault instance is already running (lock held: {})",
-                    p.display()
+                    "cannot open primary lock '{}' (permission denied — lock file already exists and is likely owned by another user such as root; run as the same user)",
+                    primary.display()
                 );
             }
-            Err(LockAttemptError::Io(primary_err)) => {
-                if primary_err.kind() == io::ErrorKind::PermissionDenied {
+            if primary == fallback {
+                return Err(anyhow!(
+                    "failed to acquire lock at '{}': {primary_err}",
+                    primary.display()
+                ));
+            }
+            tracing::debug!(
+                primary = %primary.display(),
+                fallback = %fallback.display(),
+                error = %primary_err,
+                "failed to open primary lock path, falling back"
+            );
+            match try_acquire(fallback) {
+                Ok(lock) => Ok(lock),
+                Err(LockAttemptError::Contended(p)) => {
                     bail!(
-                        "cannot open primary lock '{}' (permission denied — likely owned by another user such as root; run as the same user)",
-                        primary.display()
+                        "another alpine-vault instance is already running (lock held: {})",
+                        p.display()
                     );
                 }
-                if primary == fallback {
-                    return Err(anyhow!(
-                        "failed to acquire lock at '{}': {primary_err}",
-                        primary.display()
-                    ));
-                }
-                tracing::debug!(
-                    primary = %primary.display(),
-                    fallback = %fallback.display(),
-                    error = %primary_err,
-                    "failed to open primary lock path, falling back"
-                );
-                match try_acquire_at(fallback) {
-                    Ok(lock) => Ok(lock),
-                    Err(LockAttemptError::Contended(p)) => {
-                        bail!(
-                            "another alpine-vault instance is already running (lock held: {})",
-                            p.display()
-                        );
-                    }
-                    Err(LockAttemptError::Io(fallback_err)) => Err(anyhow!(
-                        "failed to acquire lock at primary '{}' ({primary_err}) and fallback '{}' ({fallback_err})",
-                        primary.display(),
-                        fallback.display()
-                    )),
-                }
+                Err(LockAttemptError::Io(fallback_err)) => Err(anyhow!(
+                    "failed to acquire lock at primary '{}' ({primary_err}) and fallback '{}' ({fallback_err})",
+                    primary.display(),
+                    fallback.display()
+                )),
             }
         }
+    }
+}
+
+impl FileLock {
+    /// Acquires an exclusive lock at `primary`, falling back to `fallback` when `primary`
+    /// cannot be created (e.g. missing or unwritable parent directory such as `/run` for a
+    /// non-root user, or read-only filesystem) and `primary != fallback`.
+    ///
+    /// If the lock is already held by another process, or if `primary` already exists and
+    /// opening it fails with `PermissionDenied` (indicating another user such as root owns
+    /// the existing lock file), returns an error immediately without falling back to avoid
+    /// split-brain concurrency.
+    pub fn acquire(primary: &Path, fallback: &Path) -> Result<Self> {
+        acquire_with(primary, fallback, try_acquire_at)
     }
 
     /// Returns the filesystem path of the acquired lock file.
@@ -285,11 +297,32 @@ mod tests {
     }
 
     #[test]
-    fn test_file_lock_refuses_fallback_on_permission_denied() {
+    fn test_file_lock_refuses_fallback_on_existing_primary_permission_denied() {
         let dir = tempdir().expect("create tempdir");
         let primary = dir.path().join("root-owned.lock");
         let fallback = dir.path().join("fallback.lock");
         fs::write(&primary, b"").expect("create lock file");
+
+        // Deterministic check via acquire_with: existing primary + PermissionDenied refuses fallback.
+        let det_err = acquire_with(&primary, &fallback, |p| {
+            if p == primary {
+                Err(LockAttemptError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated root-owned lock file",
+                )))
+            } else {
+                try_acquire_at(p)
+            }
+        })
+        .expect_err("PermissionDenied on existing primary must refuse fallback");
+        assert!(
+            det_err.to_string().contains("permission denied"),
+            "unexpected error: {det_err}"
+        );
+        assert!(
+            !fallback.exists(),
+            "fallback lock must NOT be created when existing primary returns PermissionDenied"
+        );
 
         let mut perms = fs::metadata(&primary).unwrap().permissions();
         perms.set_readonly(true);
@@ -302,7 +335,7 @@ mod tests {
         );
         if probe_denied {
             let err = FileLock::acquire(&primary, &fallback)
-                .expect_err("PermissionDenied on primary must not silently fall back");
+                .expect_err("PermissionDenied on existing primary must not silently fall back");
             let msg = err.to_string();
             assert!(
                 msg.contains("permission denied"),
@@ -310,7 +343,7 @@ mod tests {
             );
             assert!(
                 !fallback.exists(),
-                "fallback lock must NOT be created on PermissionDenied"
+                "fallback lock must NOT be created on existing primary PermissionDenied"
             );
         }
 
@@ -319,6 +352,65 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         restore_perms.set_readonly(false);
         let _ = fs::set_permissions(&primary, restore_perms);
+    }
+
+    #[test]
+    fn test_file_lock_falls_back_when_nonexistent_primary_under_unwritable_dir() {
+        let dir = tempdir().expect("create tempdir");
+        let unwritable_dir = dir.path().join("unwritable_run");
+        fs::create_dir_all(&unwritable_dir).expect("create unwritable_run");
+        let primary = unwritable_dir.join("alpine-vault.lock");
+        let fallback = dir.path().join("fallback.lock");
+        assert!(!primary.exists());
+
+        // Deterministic check via acquire_with: non-existent primary + PermissionDenied falls back.
+        let lock = acquire_with(&primary, &fallback, |p| {
+            if p == primary {
+                Err(LockAttemptError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated unwritable /run directory",
+                )))
+            } else {
+                try_acquire_at(p)
+            }
+        })
+        .expect("non-existent primary under unwritable parent dir should fall back");
+        assert_eq!(lock.path(), fallback.as_path());
+        assert!(fallback.exists());
+        drop(lock);
+        let _ = fs::remove_file(&fallback);
+
+        // When primary == fallback, PermissionDenied still errors cleanly.
+        let same_err = acquire_with(&primary, &primary, |_| {
+            Err(LockAttemptError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "simulated unwritable /run directory",
+            )))
+        })
+        .expect_err("PermissionDenied must error when primary == fallback");
+        assert!(
+            same_err.to_string().contains("failed to acquire lock"),
+            "unexpected error: {same_err}"
+        );
+
+        // Real filesystem test on Unix when running as non-root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unwritable_dir, fs::Permissions::from_mode(0o555))
+                .expect("chmod 555");
+            let probe_denied = matches!(
+                OpenOptions::new().create(true).write(true).open(&primary),
+                Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+            );
+            if probe_denied {
+                let real_lock = FileLock::acquire(&primary, &fallback)
+                    .expect("non-root user should fall back when /run-like dir is unwritable");
+                assert_eq!(real_lock.path(), fallback.as_path());
+                assert!(fallback.exists());
+            }
+            let _ = fs::set_permissions(&unwritable_dir, fs::Permissions::from_mode(0o755));
+        }
     }
 
     #[test]

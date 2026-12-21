@@ -18,6 +18,7 @@ auto_include_docker_binds = false         # Set true to auto-include Docker bind
 include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
 cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
 max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
+skip_on_battery = false                   # Set true on MacBooks to skip scheduled backup while running on battery power
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -31,6 +32,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
+state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
@@ -44,12 +47,15 @@ enabled = true
 mount_root = "/Volumes/CloudDrive"
 target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
 verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
-bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
-max_retries = 3
-retry_base_delay_secs = 5
+bandwidth_limit_mbps = 0                  # Upload throttle in MiB/s (0 = unlimited; overridden by bandwidth_limit_kbps if > 0)
+bandwidth_limit_kbps = 0                  # Fine-grained upload throttle in KiB/s (0 = disabled; e.g. 500 for ~500 KiB/s)
+max_retries = 5
+retry_base_delay_secs = 10
 io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
-defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
+wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount after wake before failing (0 = fail immediately)
+write_probe = true                        # Overwrite fixed `.alpine-vault-probe` file to verify FUSE writability (set false to skip write probe)
 
 [quiesce]
 stop_openrc_services = []
@@ -57,6 +63,7 @@ stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "ngi
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
+volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]

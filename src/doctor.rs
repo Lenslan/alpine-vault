@@ -220,6 +220,7 @@ pub fn run_doctor(
                         mount_root,
                         target_repo,
                         false,
+                        cfg.cloud.write_probe,
                         cfg.cloud.io_timeout_secs,
                     )
                     .map(|_| ())
@@ -330,6 +331,7 @@ pub fn run_doctor(
             mount_root,
             target_repo,
             false,
+            cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         ) {
             Err(err) => {

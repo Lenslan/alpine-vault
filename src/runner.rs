@@ -14,6 +14,7 @@ pub struct CommandSpec {
     pub envs: Vec<(String, String)>,
     pub stdin_data: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
+    pub grace_period_secs: Option<u64>,
     pub stream_stderr: bool,
     pub ignore_shutdown: bool,
     pub max_stdout_bytes: Option<usize>,
@@ -27,6 +28,7 @@ impl CommandSpec {
             envs: Vec::new(),
             stdin_data: None,
             timeout_secs: None,
+            grace_period_secs: None,
             stream_stderr: false,
             ignore_shutdown: false,
             max_stdout_bytes: None,
@@ -59,6 +61,11 @@ impl CommandSpec {
 
     pub fn timeout_secs(mut self, secs: u64) -> Self {
         self.timeout_secs = Some(secs);
+        self
+    }
+
+    pub fn grace_period_secs(mut self, secs: u64) -> Self {
+        self.grace_period_secs = Some(secs);
         self
     }
 
@@ -207,12 +214,77 @@ fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<
     Ok(out)
 }
 
+const MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
+
+fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
+    if limit == 0 || data.is_empty() {
+        return;
+    }
+    if data.len() >= limit {
+        tail.clear();
+        tail.extend(&data[data.len() - limit..]);
+        return;
+    }
+    let overflow = (tail.len() + data.len()).saturating_sub(limit);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend(data);
+}
+
+/// Drains a stderr stream to EOF while capping retained memory to a rolling tail of `limit` bytes.
+/// When `stream_program` is `Some`, every non-empty line is still logged via `tracing::info!`.
+fn read_bounded_stderr<R: Read>(
+    reader: R,
+    limit: usize,
+    stream_program: Option<&str>,
+) -> std::io::Result<Vec<u8>> {
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    match stream_program {
+        None => {
+            let mut reader = reader;
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = reader.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                push_rolling_tail(&mut tail, &chunk[..n], limit);
+            }
+        }
+        Some(program) => {
+            let mut reader = BufReader::new(reader);
+            let mut line_buf = Vec::new();
+            loop {
+                line_buf.clear();
+                let n = reader.read_until(b'\n', &mut line_buf)?;
+                if n == 0 {
+                    break;
+                }
+                push_rolling_tail(&mut tail, &line_buf, limit);
+                let line_lossy = String::from_utf8_lossy(&line_buf);
+                let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    tracing::info!(cmd = %program, "{trimmed}");
+                }
+            }
+        }
+    }
+    Ok(Vec::from(tail))
+}
+
 fn spawn_stdout_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_stdout_bytes: Option<usize>,
 ) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
     match max_stdout_bytes {
-        None => spawn_pipe_reader(pipe, None),
+        None => pipe.map(|mut reader| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        }),
         Some(limit) => pipe.map(|reader| thread::spawn(move || read_bounded_stdout(reader, limit))),
     }
 }
@@ -223,31 +295,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
 ) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
     pipe.map(|reader| {
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            match stream_program {
-                None => {
-                    let mut reader = reader;
-                    reader.read_to_end(&mut buf)?;
-                }
-                Some(program) => {
-                    let mut reader = BufReader::new(reader);
-                    let mut line_buf = Vec::new();
-                    loop {
-                        line_buf.clear();
-                        let n = reader.read_until(b'\n', &mut line_buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&line_buf);
-                        let line_lossy = String::from_utf8_lossy(&line_buf);
-                        let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
-                        if !trimmed.is_empty() {
-                            tracing::info!(cmd = %program, "{trimmed}");
-                        }
-                    }
-                }
-            }
-            Ok(buf)
+            read_bounded_stderr(reader, MAX_STDERR_BYTES, stream_program.as_deref())
         })
     })
 }
@@ -259,7 +307,7 @@ fn join_pipe_reader(handle: Option<JoinHandle<std::io::Result<Vec<u8>>>>) -> Vec
         .unwrap_or_default()
 }
 
-fn terminate_child(child: &mut Child) {
+fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
     #[cfg(unix)]
     {
         let pgid = child.id();
@@ -271,7 +319,8 @@ fn terminate_child(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
 
-        let grace_deadline = Instant::now() + Duration::from_millis(500);
+        let grace_ms = grace_period_secs.map_or(5_000, |s| s.saturating_mul(1_000));
+        let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => return,
@@ -296,6 +345,7 @@ fn terminate_child(child: &mut Child) {
     }
     #[cfg(not(unix))]
     {
+        let _ = grace_period_secs;
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -305,6 +355,7 @@ fn wait_with_optional_timeout_with_shutdown<F>(
     child: &mut Child,
     program: &str,
     timeout_secs: Option<u64>,
+    grace_period_secs: Option<u64>,
     ignore_shutdown: bool,
     mut shutdown_requested: F,
 ) -> Result<ExitStatus>
@@ -320,12 +371,12 @@ where
             Some(status) => return Ok(status),
             None => {
                 if !ignore_shutdown && shutdown_requested() {
-                    terminate_child(child);
+                    terminate_child(child, grace_period_secs);
                     bail!("command '{program}' interrupted by termination signal");
                 }
                 if let Some((secs, dl)) = deadline {
                     if Instant::now() >= dl {
-                        terminate_child(child);
+                        terminate_child(child, grace_period_secs);
                         bail!("command '{program}' timed out after {secs}s");
                     }
                     let remaining = dl.saturating_duration_since(Instant::now());
@@ -342,12 +393,14 @@ fn wait_with_optional_timeout(
     child: &mut Child,
     program: &str,
     timeout_secs: Option<u64>,
+    grace_period_secs: Option<u64>,
     ignore_shutdown: bool,
 ) -> Result<ExitStatus> {
     wait_with_optional_timeout_with_shutdown(
         child,
         program,
         timeout_secs,
+        grace_period_secs,
         ignore_shutdown,
         crate::lock::is_shutdown_requested,
     )
@@ -387,7 +440,7 @@ impl CommandRunner for RealRunner {
             if let Some(mut stdin) = child.stdin.take() {
                 if let Err(err) = stdin.write_all(data) {
                     drop(stdin);
-                    terminate_child(&mut child);
+                    terminate_child(&mut child, spec.grace_period_secs);
                     return Err(err.into());
                 }
             }
@@ -397,6 +450,7 @@ impl CommandRunner for RealRunner {
             &mut child,
             &spec.program,
             spec.timeout_secs,
+            spec.grace_period_secs,
             spec.ignore_shutdown,
         )?;
         let stdout = join_pipe_reader(stdout_handle);
@@ -410,7 +464,17 @@ impl CommandRunner for RealRunner {
     }
 
     fn run_to_file(&self, spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
-        let file = std::fs::File::create(stdout_path).with_context(|| {
+        let file = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(stdout_path)
+        }
+        .with_context(|| {
             format!(
                 "failed to create output file `{}` for command `{}`",
                 stdout_path.display(),
@@ -459,7 +523,7 @@ impl CommandRunner for RealRunner {
             if let Some(mut stdin) = child.stdin.take() {
                 if let Err(err) = stdin.write_all(data) {
                     drop(stdin);
-                    terminate_child(&mut child);
+                    terminate_child(&mut child, spec.grace_period_secs);
                     let _ = std::fs::remove_file(stdout_path);
                     return Err(err.into());
                 }
@@ -470,6 +534,7 @@ impl CommandRunner for RealRunner {
             &mut child,
             &spec.program,
             spec.timeout_secs,
+            spec.grace_period_secs,
             spec.ignore_shutdown,
         ) {
             Ok(status) => status,
@@ -699,12 +764,15 @@ mod tests {
         let default_spec = CommandSpec::new("docker");
         assert!(!default_spec.ignore_shutdown);
         assert_eq!(default_spec.max_stdout_bytes, None);
+        assert_eq!(default_spec.grace_period_secs, None);
 
         let cleanup_spec = CommandSpec::new("docker")
             .ignore_shutdown(true)
-            .max_stdout_bytes(4096);
+            .max_stdout_bytes(4096)
+            .grace_period_secs(10);
         assert!(cleanup_spec.ignore_shutdown);
         assert_eq!(cleanup_spec.max_stdout_bytes, Some(4096));
+        assert_eq!(cleanup_spec.grace_period_secs, Some(10));
 
         let spawn_slow = || {
             if cfg!(windows) {
@@ -732,6 +800,7 @@ mod tests {
             &mut child_interrupt,
             "slow-cmd",
             Some(10),
+            None,
             false,
             || true,
         )
@@ -763,6 +832,7 @@ mod tests {
             &mut child_cleanup,
             "cleanup-cmd",
             Some(10),
+            None,
             true,
             || true,
         )
@@ -774,6 +844,7 @@ mod tests {
         let timeout_err = wait_with_optional_timeout_with_shutdown(
             &mut child_timeout,
             "hung-cleanup",
+            Some(1),
             Some(1),
             true,
             || true,
@@ -868,5 +939,50 @@ mod tests {
         let out = RealRunner.run(&spec).expect("bounded RealRunner::run");
         assert!(out.success());
         assert!(out.stdout.contains("abc123"));
+    }
+
+    #[test]
+    fn test_bounded_stderr_reader_caps_retained_rolling_tail() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        for i in 0..5000 {
+            payload.push_str(&format!("stderr-error-line-{i:05}-padding-bytes\n"));
+        }
+        assert!(
+            payload.len() > 150_000,
+            "oversized test payload expected, got {} bytes",
+            payload.len()
+        );
+
+        let limit = 1024;
+
+        // 1. Non-streamed stderr caps retained bytes to rolling tail
+        let raw_tail = read_bounded_stderr(Cursor::new(payload.as_bytes()), limit, None).unwrap();
+        assert_eq!(raw_tail.len(), limit);
+        assert_eq!(
+            raw_tail.as_slice(),
+            &payload.as_bytes()[payload.len() - limit..]
+        );
+        let raw_str = String::from_utf8_lossy(&raw_tail);
+        assert!(raw_str.contains("stderr-error-line-04999"));
+        assert!(!raw_str.contains("stderr-error-line-00000"));
+
+        // 2. Streamed stderr still drains every line while capping retained memory to rolling tail
+        let streamed_tail =
+            read_bounded_stderr(Cursor::new(payload.as_bytes()), limit, Some("restic")).unwrap();
+        assert_eq!(streamed_tail.len(), limit);
+        assert_eq!(
+            streamed_tail.as_slice(),
+            &payload.as_bytes()[payload.len() - limit..]
+        );
+
+        // 3. Single oversized chunk larger than limit keeps exact trailing `limit` bytes
+        let huge_line = vec![b'A'; 4096];
+        let capped_single = read_bounded_stderr(Cursor::new(&huge_line), limit, None).unwrap();
+        assert_eq!(capped_single.len(), limit);
+
+        // 4. Verify MAX_STDERR_BYTES constant is 4 MiB
+        assert_eq!(MAX_STDERR_BYTES, 4 * 1024 * 1024);
     }
 }

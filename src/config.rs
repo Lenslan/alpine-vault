@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::platform::{
-    is_absolute_unix_or_native, normalize_posix_path, path_is_same_or_under, TargetOs,
+    is_absolute_unix_or_native, normalize_posix_path, path_is_same_or_under, simple_glob_match,
+    TargetOs,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +87,8 @@ pub struct BackupConfig {
     pub cleanup_sensitive_meta_after_backup: bool,
     #[serde(default = "default_max_backup_age_days")]
     pub max_backup_age_days: u64,
+    #[serde(default)]
+    pub skip_on_battery: bool,
 }
 
 impl Default for BackupConfig {
@@ -104,6 +107,7 @@ impl Default for BackupConfig {
             include_anonymous_docker_volumes: false,
             cleanup_sensitive_meta_after_backup: default_true(),
             max_backup_age_days: default_max_backup_age_days(),
+            skip_on_battery: false,
         }
     }
 }
@@ -179,6 +183,10 @@ pub struct RepositoryConfig {
     pub allow_partial_backup: bool,
     #[serde(default = "default_true")]
     pub auto_prune: bool,
+    #[serde(default = "default_true")]
+    pub check_after_backup: bool,
+    #[serde(default)]
+    pub state_file: String,
     #[serde(default)]
     pub host_id: String,
     #[serde(default)]
@@ -208,6 +216,8 @@ pub struct CloudConfig {
     pub verify_mode: VerifyMode,
     #[serde(default)]
     pub bandwidth_limit_mbps: u64,
+    #[serde(default)]
+    pub bandwidth_limit_kbps: u64,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
     #[serde(default = "default_retry_base_delay_secs")]
@@ -218,6 +228,25 @@ pub struct CloudConfig {
     pub defer_delete: bool,
     #[serde(default)]
     pub post_upload_settle_secs: u64,
+    #[serde(default)]
+    pub wait_for_mount_secs: u64,
+    #[serde(default = "default_true")]
+    pub write_probe: bool,
+}
+
+impl CloudConfig {
+    /// Returns the effective upload throttle in bytes/sec.
+    /// `bandwidth_limit_kbps` takes precedence over `bandwidth_limit_mbps` when non-zero,
+    /// enabling sub-MB/s throttling (e.g. 500 KiB/s on residential uplinks).
+    pub fn effective_bandwidth_bytes_per_sec(&self) -> Option<f64> {
+        if self.bandwidth_limit_kbps > 0 {
+            Some((self.bandwidth_limit_kbps.saturating_mul(1024)) as f64)
+        } else if self.bandwidth_limit_mbps > 0 {
+            Some((self.bandwidth_limit_mbps.saturating_mul(1024 * 1024)) as f64)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for CloudConfig {
@@ -228,11 +257,14 @@ impl Default for CloudConfig {
             target_repo: String::new(),
             verify_mode: VerifyMode::default(),
             bandwidth_limit_mbps: 0,
+            bandwidth_limit_kbps: 0,
             max_retries: default_max_retries(),
             retry_base_delay_secs: default_retry_base_delay_secs(),
             io_timeout_secs: default_io_timeout_secs(),
             defer_delete: false,
             post_upload_settle_secs: 0,
+            wait_for_mount_secs: 0,
+            write_probe: default_true(),
         }
     }
 }
@@ -268,6 +300,8 @@ pub struct QuiesceConfig {
     pub command_timeout_secs: u64,
     #[serde(default = "default_docker_stop_timeout_secs")]
     pub docker_stop_timeout_secs: u64,
+    #[serde(default = "default_volume_export_timeout_secs")]
+    pub volume_export_timeout_secs: u64,
     #[serde(default)]
     pub db_dumps: Vec<DbDumpConfig>,
 }
@@ -280,6 +314,7 @@ impl Default for QuiesceConfig {
             stop_docker_containers: Vec::new(),
             command_timeout_secs: default_command_timeout_secs(),
             docker_stop_timeout_secs: default_docker_stop_timeout_secs(),
+            volume_export_timeout_secs: default_volume_export_timeout_secs(),
             db_dumps: Vec::new(),
         }
     }
@@ -347,6 +382,9 @@ fn default_command_timeout_secs() -> u64 {
 }
 fn default_docker_stop_timeout_secs() -> u64 {
     60
+}
+fn default_volume_export_timeout_secs() -> u64 {
+    1800
 }
 fn default_max_backup_age_days() -> u64 {
     8
@@ -475,7 +513,33 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
             return (None, report);
         }
     };
-    parse_and_validate_str(&raw, os, true)
+    let (cfg, mut report) = parse_and_validate_str(&raw, os, true);
+    #[cfg(unix)]
+    if let Some(ref parsed) = cfg {
+        let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
+            || !parsed.hooks.on_success_cmd.trim().is_empty()
+            || !parsed.hooks.on_failure_cmd.trim().is_empty();
+        if has_sensitive_cmds {
+            if let Ok(meta) = std::fs::metadata(path) {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode();
+                if (mode & 0o077) != 0 {
+                    report.push_warn(
+                        "config_file",
+                        format!(
+                            "config file '{}' contains db_dumps or hooks commands and has overly permissive mode {:04o}",
+                            path.display(),
+                            mode & 0o7777
+                        ),
+                        Some(format!("Run: chmod 600 {}", path.display())),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &mut report;
+    (cfg, report)
 }
 
 /// Parses a raw TOML string (Layer 1) and runs semantic & runtime validation (Layers 2 & 3).
@@ -666,6 +730,22 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    // Optional explicit state_file for last-run.json
+    let state_file_non_empty = !cfg.repository.state_file.trim().is_empty();
+    if state_file_non_empty && !is_absolute_unix_or_native(&cfg.repository.state_file) {
+        report.push_error(
+            "repository.state_file",
+            format!(
+                "must be an absolute path when non-empty (got '{}')",
+                cfg.repository.state_file
+            ),
+            Some(abs_path_suggestion(
+                &cfg.repository.state_file,
+                "Set an absolute path such as '/var/backups/alpine-vault/last-run.json' or leave 'state_file = \"\"'.",
+            )),
+        );
+    }
+
     // Cloud paths when enabled
     if cfg.cloud.enabled {
         if !is_absolute_unix_or_native(&cfg.cloud.mount_root) {
@@ -819,6 +899,40 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
     }
 }
 
+fn exclude_matches_target(target: &str, exclude: &str) -> bool {
+    let norm_target = normalize_posix_path(target);
+    let ex = exclude.trim();
+    if norm_target.is_empty() || ex.is_empty() {
+        return false;
+    }
+    if path_is_same_or_under(&norm_target, ex) {
+        return true;
+    }
+    if ex.contains('*') || ex.contains('?') {
+        let norm_ex = ex.replace('\\', "/");
+        let pat = if norm_ex == "/" {
+            "/"
+        } else {
+            norm_ex.trim_end_matches('/')
+        };
+        if simple_glob_match(pat, &norm_target) {
+            return true;
+        }
+        // Check ancestor prefixes so e.g. `/var/*` catches `/var/backups/meta`
+        let mut cur = norm_target.as_str();
+        while let Some(idx) = cur.rfind('/') {
+            if idx == 0 {
+                break;
+            }
+            cur = &cur[..idx];
+            if simple_glob_match(pat, cur) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     if cfg.backup.mode == BackupMode::Directories && cfg.backup.include_paths.is_empty() {
         report.push_error(
@@ -834,6 +948,43 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
             "backup.mode = 'full-system' is not supported on macOS due to APFS SSV/SIP protection",
             Some("Set 'backup.mode = \"directories\"' and list target paths in 'backup.include_paths'.".to_string()),
         );
+    }
+
+    // P0-1: Reject extra_excludes that match or cover any include_paths entry or meta_dir
+    for (ex_idx, ex) in cfg.backup.extra_excludes.iter().enumerate() {
+        let ex_trimmed = ex.trim();
+        if ex_trimmed.is_empty() {
+            continue;
+        }
+        for (inc_idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+            if exclude_matches_target(inc, ex_trimmed) {
+                report.push_error(
+                    format!("backup.extra_excludes[{ex_idx}]"),
+                    format!(
+                        "exclude pattern '{ex_trimmed}' matches or covers backup.include_paths[{inc_idx}] ('{inc}'), which would cause Restic to silently skip it"
+                    ),
+                    Some(
+                        "Remove or narrow this pattern in 'backup.extra_excludes' so it does not exclude configured backup sources."
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        if !cfg.repository.meta_dir.trim().is_empty()
+            && exclude_matches_target(&cfg.repository.meta_dir, ex_trimmed)
+        {
+            report.push_error(
+                format!("backup.extra_excludes[{ex_idx}]"),
+                format!(
+                    "exclude pattern '{ex_trimmed}' matches or covers repository.meta_dir ('{}'), which would cause Restic to silently skip inventory, DB dumps, and Docker metadata",
+                    cfg.repository.meta_dir
+                ),
+                Some(
+                    "Remove or narrow this pattern in 'backup.extra_excludes' so repository.meta_dir is backed up."
+                        .to_string(),
+                ),
+            );
+        }
     }
 
     for (idx, vol) in cfg.backup.exclude_docker_volumes.iter().enumerate() {
@@ -870,6 +1021,22 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
             "auto_prune = true in storage_mode = 'direct-cloud' triggers `restic prune` pack repacking over CloudDrive2 FUSE, which can be slow or fragile",
             Some(
                 "Set 'repository.auto_prune = false' (and run manual prune periodically) or use a high 'repository.prune_max_unused' such as '25%' or 'unlimited'."
+                    .to_string(),
+            ),
+        );
+    }
+
+    // P0-3: CloudDrive2 async upload queue vs synchronous remote delete race warning
+    if cfg.repository.storage_mode == StorageMode::LocalMirror
+        && cfg.cloud.enabled
+        && !cfg.cloud.defer_delete
+        && cfg.cloud.post_upload_settle_secs == 0
+    {
+        report.push_warn(
+            "cloud.defer_delete",
+            "cloud.defer_delete = false with cloud.post_upload_settle_secs = 0 risks synchronous remote deletes outrunning CloudDrive2's async upload queue after `restic prune`",
+            Some(
+                "Set 'cloud.defer_delete = true' (recommended; run 'alpine-vault sync --prune-remote' after CloudDrive2 finishes uploading) or set 'cloud.post_upload_settle_secs > 0'."
                     .to_string(),
             ),
         );
@@ -1521,6 +1688,7 @@ auto_include_docker_binds = false         # In directories mode, auto-include Do
 include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
 cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
 max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
+skip_on_battery = false                   # Set true on laptops to skip scheduled backup while running on battery power
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -1534,6 +1702,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
+state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (no whitespace)
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
@@ -1547,12 +1717,15 @@ enabled = true
 mount_root = "/mnt/clouddrive"
 target_repo = "/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
 verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
-bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
-max_retries = 3
-retry_base_delay_secs = 5
+bandwidth_limit_mbps = 0                  # Upload throttle in MiB/s (0 = unlimited; overridden by bandwidth_limit_kbps if > 0)
+bandwidth_limit_kbps = 0                  # Fine-grained upload throttle in KiB/s (0 = disabled; e.g. 500 for ~500 KiB/s)
+max_retries = 5
+retry_base_delay_secs = 10
 io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
-defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
+wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount to come online before failing (0 = fail immediately)
+write_probe = true                        # Overwrite fixed `.alpine-vault-probe` file to verify FUSE writability (set false to skip write probe)
 
 [quiesce]
 stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "nginx"]
@@ -1560,6 +1733,7 @@ stop_brew_services = []
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
+volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]
@@ -1594,6 +1768,7 @@ auto_include_docker_binds = false         # Set true to auto-include Docker bind
 include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
 cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
 max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
+skip_on_battery = false                   # Set true on MacBooks to skip scheduled backup while running on battery power
 
 [repository]
 storage_mode = "local-mirror"             # "local-mirror" | "direct-cloud"
@@ -1607,6 +1782,8 @@ prune_max_unused = "10%"                  # "unlimited", "<0..=100>%", or "<N><B
 check_read_subset = "5%"                  # "<1..=100>%", "<N>/<M>", or "<N><K|M|G|T>"
 allow_partial_backup = true               # Accept Restic exit code 3 (valid snapshot with skipped files)
 auto_prune = true                         # Set false in direct-cloud mode to defer prune repacking
+check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
+state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
@@ -1620,12 +1797,15 @@ enabled = true
 mount_root = "/Volumes/CloudDrive"
 target_repo = "/Volumes/CloudDrive/BaiduNetdisk/backups/macos-vault/repo"
 verify_mode = "size"                      # "size" recommended for CloudDrive2/BaiduNetdisk (avoids FUSE upload-cache false positives & full cloud downloads); "sha256" also available
-bandwidth_limit_mbps = 0                  # Upload throttle in MB/s (0 = unlimited)
-max_retries = 3
-retry_base_delay_secs = 5
+bandwidth_limit_mbps = 0                  # Upload throttle in MiB/s (0 = unlimited; overridden by bandwidth_limit_kbps if > 0)
+bandwidth_limit_kbps = 0                  # Fine-grained upload throttle in KiB/s (0 = disabled; e.g. 500 for ~500 KiB/s)
+max_retries = 5
+retry_base_delay_secs = 10
 io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
-defer_delete = false                      # Set true to defer remote stale-file deletion until `alpine-vault sync --prune-remote`
+defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
+wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount after wake before failing (0 = fail immediately)
+write_probe = true                        # Overwrite fixed `.alpine-vault-probe` file to verify FUSE writability (set false to skip write probe)
 
 [quiesce]
 stop_openrc_services = []
@@ -1633,6 +1813,7 @@ stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "ngi
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
+volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
 # [[quiesce.db_dumps]]
@@ -1678,25 +1859,36 @@ stop_docker_containers = ["redis"]
     #[test]
     fn test_valid_alpine_config() {
         let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
-        assert!(report.is_ok(true), "unexpected diagnostics: {}", report.format_human());
+        assert!(report.is_ok(false), "unexpected errors: {}", report.format_human());
+        // Default local-mirror with cloud.enabled=true, defer_delete=false, post_upload_settle_secs=0 emits P0-3 WARN
+        assert_eq!(report.warn_count(), 1);
+        assert_eq!(report.diagnostics[0].field, "cloud.defer_delete");
         let cfg = cfg.expect("config should parse");
         assert_eq!(cfg.backup.mode, BackupMode::FullSystem);
         assert_eq!(cfg.backup.docker_helper_image, "alpine:latest");
         assert_eq!(cfg.backup.min_free_space_gib, 20);
+        assert!(!cfg.backup.skip_on_battery);
         assert_eq!(cfg.repository.pack_size_mib, 64);
         assert_eq!(cfg.repository.compression, CompressionMode::Auto);
         assert_eq!(cfg.repository.compression.as_str(), "auto");
         assert!(cfg.repository.allow_partial_backup);
         assert!(cfg.repository.auto_prune);
+        assert!(cfg.repository.check_after_backup);
+        assert_eq!(cfg.repository.state_file, "");
         assert_eq!(cfg.repository.retention.keep_last, 4);
         assert_eq!(cfg.repository.retention.keep_weekly, 4);
         assert_eq!(cfg.repository.retention.keep_monthly, 1);
         assert_eq!(cfg.cloud.verify_mode, VerifyMode::Size);
+        assert_eq!(cfg.cloud.bandwidth_limit_kbps, 0);
+        assert_eq!(cfg.cloud.effective_bandwidth_bytes_per_sec(), None);
         assert_eq!(cfg.cloud.max_retries, 3);
         assert_eq!(cfg.cloud.io_timeout_secs, 60);
         assert!(!cfg.cloud.defer_delete);
         assert_eq!(cfg.cloud.post_upload_settle_secs, 0);
+        assert_eq!(cfg.cloud.wait_for_mount_secs, 0);
+        assert!(cfg.cloud.write_probe);
         assert_eq!(cfg.quiesce.command_timeout_secs, 300);
+        assert_eq!(cfg.quiesce.volume_export_timeout_secs, 1800);
         assert_eq!(cfg.hooks.timeout_secs, 60);
         assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");
         assert!(!cfg.should_export_docker_volumes(TargetOs::Alpine));
@@ -2384,16 +2576,20 @@ enabled = false
     fn test_new_fields_defaults_validation_pipe_warn_and_tilde_hint() {
         // 1. Defaults on base config
         let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
-        assert!(report.is_ok(true));
+        assert!(report.is_ok(false), "{}", report.format_human());
         let cfg = cfg.unwrap();
         assert!(cfg.backup.auto_discover_mounts);
         assert!(!cfg.backup.auto_include_docker_binds);
         assert!(!cfg.backup.include_anonymous_docker_volumes);
         assert!(cfg.backup.cleanup_sensitive_meta_after_backup);
         assert_eq!(cfg.backup.max_backup_age_days, 8);
+        assert!(!cfg.backup.skip_on_battery);
+        assert!(cfg.repository.check_after_backup);
+        assert_eq!(cfg.repository.state_file, "");
         assert_eq!(cfg.repository.host_id, "");
         assert_eq!(cfg.repository.restic_timeout_secs, 0);
         assert_eq!(cfg.quiesce.docker_stop_timeout_secs, 60);
+        assert_eq!(cfg.quiesce.volume_export_timeout_secs, 1800);
 
         // 2. Invalid new numeric / format fields + tilde hint
         let bad_toml = r#"
@@ -2541,5 +2737,152 @@ enabled = false
             "expected include_paths overlap error, got: {}",
             report.format_human()
         );
+    }
+
+    #[test]
+    fn test_round3_extra_excludes_conflict_defer_delete_warn_and_state_file() {
+        // 1. P0-1: extra_excludes covering include_paths (ancestor & glob) and meta_dir -> ERROR;
+        //    non-overlapping sub-path exclude and extension glob (*.tmp) -> OK
+        let bad_excludes_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/mnt/data/nextcloud", "/Users/admin/Projects"]
+extra_excludes = [
+    "/mnt/data",
+    "/Users/*",
+    "**/meta",
+    "/mnt/data/nextcloud/cache",
+    "*.tmp",
+]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+state_file = "relative/last-run.json"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+defer_delete = false
+post_upload_settle_secs = 0
+"#;
+        let (_, report) = parse_and_validate_str(bad_excludes_toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.field == "backup.extra_excludes[0]"
+                && d.message.contains("include_paths[0]")
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.field == "backup.extra_excludes[1]"
+                && d.message.contains("include_paths[1]")
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.field == "backup.extra_excludes[2]"
+                && d.message.contains("meta_dir")
+        }));
+        // Sub-path exclude and `*.tmp` must NOT trigger false positives
+        assert!(!report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "backup.extra_excludes[3]" || d.field == "backup.extra_excludes[4]"));
+        // Relative state_file -> ERROR
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error && d.field == "repository.state_file"
+        }));
+        // P0-3: defer_delete=false & post_upload_settle_secs=0 -> WARN
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warn && d.field == "cloud.defer_delete"
+        }));
+
+        // 2. Setting post_upload_settle_secs > 0 OR defer_delete = true clears the P0-3 warning
+        let settle_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+state_file = "/var/backups/custom-state.json"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+defer_delete = false
+post_upload_settle_secs = 30
+bandwidth_limit_kbps = 500
+wait_for_mount_secs = 60
+write_probe = false
+"#;
+        let (cfg, settle_report) = parse_and_validate_str(settle_toml, TargetOs::Alpine, false);
+        assert!(
+            settle_report.is_ok(true),
+            "unexpected diagnostics: {}",
+            settle_report.format_human()
+        );
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.repository.state_file, "/var/backups/custom-state.json");
+        assert_eq!(cfg.cloud.effective_bandwidth_bytes_per_sec(), Some(500.0 * 1024.0));
+        assert_eq!(cfg.cloud.wait_for_mount_secs, 60);
+        assert!(!cfg.cloud.write_probe);
+
+        // 3. P2-2: Unix config.toml permission warning when db_dumps or hooks are configured
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut pw = NamedTempFile::new().unwrap();
+            writeln!(pw, "secret-key").unwrap();
+            pw.flush().unwrap();
+            std::fs::set_permissions(pw.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let mut cfg_file = NamedTempFile::new().unwrap();
+            write!(
+                cfg_file,
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "{}"
+
+[cloud]
+enabled = false
+
+[hooks]
+on_failure_cmd = "curl -X POST https://example.com/hook?token=secret"
+"#,
+                pw.path().to_string_lossy()
+            )
+            .unwrap();
+            cfg_file.flush().unwrap();
+
+            std::fs::set_permissions(cfg_file.path(), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let (_, perm_warn_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+            assert!(perm_warn_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Warn
+                    && d.field == "config_file"
+                    && d.suggestion
+                        .as_deref()
+                        .is_some_and(|s| s.contains("chmod 600"))
+            }));
+
+            std::fs::set_permissions(cfg_file.path(), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let (_, clean_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+            assert!(
+                clean_report.is_ok(true),
+                "chmod 600 config should have 0 warnings: {}",
+                clean_report.format_human()
+            );
+        }
     }
 }
