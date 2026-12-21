@@ -185,6 +185,14 @@ pub enum Commands {
         force: bool,
     },
 
+    /// Restart any orphaned quiesced services left stopped after an interrupted backup
+    #[command(name = "recover-services")]
+    RecoverServices {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+
     /// List snapshots in the active repository or remote CloudDrive2 mirror
     List {
         /// Path to configuration TOML file
@@ -249,6 +257,14 @@ pub enum Commands {
         /// Comment out unmatched real disk/swap block-device entries in restored /etc/fstab
         #[arg(long)]
         comment_unmatched_fstab: bool,
+
+        /// Replacement LUKS container UUID for `cryptroot=UUID=...` kernel boot parameters
+        #[arg(long)]
+        cryptroot_uuid: Option<String>,
+
+        /// Replacement swap UUID for `resume=UUID=...` kernel boot parameters
+        #[arg(long)]
+        resume_uuid: Option<String>,
 
         /// Verify snapshot metadata and target mounts without modifying the target disk
         #[arg(long)]
@@ -471,6 +487,18 @@ pub(crate) fn execute_with_io(
             Ok(())
         }
 
+        Commands::RecoverServices { config } => {
+            let path = resolve_config_path(config.as_ref(), os);
+            let cfg = load_validated_config(&path, os)?;
+            let recovered = backup::run_recover_services(runner, &cfg, os)?;
+            if recovered {
+                println!("Successfully restarted all orphaned quiesced services.");
+            } else {
+                println!("No orphaned quiesced services found.");
+            }
+            Ok(())
+        }
+
         Commands::List { config, cloud } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
@@ -510,6 +538,8 @@ pub(crate) fn execute_with_io(
             efi_dir,
             skip_bootloader,
             comment_unmatched_fstab,
+            cryptroot_uuid,
+            resume_uuid,
             dry_run,
             yes,
         } => {
@@ -524,6 +554,8 @@ pub(crate) fn execute_with_io(
                 efi_dir,
                 skip_bootloader,
                 comment_unmatched_fstab,
+                cryptroot_uuid,
+                resume_uuid,
                 dry_run,
                 yes,
             };
@@ -1208,6 +1240,16 @@ mod tests {
             _ => panic!("expected Unlock"),
         }
 
+        // 6b. recover-services
+        let cli =
+            Cli::try_parse_from(["alpine-vault", "recover-services", "-c", "/tmp/r.toml"]).unwrap();
+        match cli.command {
+            Commands::RecoverServices { config } => {
+                assert_eq!(config, Some(PathBuf::from("/tmp/r.toml")));
+            }
+            _ => panic!("expected RecoverServices"),
+        }
+
         // 7. list
         let cli = Cli::try_parse_from(["alpine-vault", "list", "--cloud"]).unwrap();
         match cli.command {
@@ -1250,6 +1292,10 @@ mod tests {
             "/mnt/target/boot/efi",
             "--skip-bootloader",
             "--comment-unmatched-fstab",
+            "--cryptroot-uuid",
+            "luks-1111",
+            "--resume-uuid",
+            "swap-2222",
             "--dry-run",
             "--yes",
         ])
@@ -1266,6 +1312,8 @@ mod tests {
                 efi_dir,
                 skip_bootloader,
                 comment_unmatched_fstab,
+                cryptroot_uuid,
+                resume_uuid,
                 dry_run,
                 yes,
             } => {
@@ -1279,6 +1327,8 @@ mod tests {
                 assert_eq!(efi_dir, Some(PathBuf::from("/mnt/target/boot/efi")));
                 assert!(skip_bootloader);
                 assert!(comment_unmatched_fstab);
+                assert_eq!(cryptroot_uuid.as_deref(), Some("luks-1111"));
+                assert_eq!(resume_uuid.as_deref(), Some("swap-2222"));
                 assert!(dry_run);
                 assert!(yes);
             }
@@ -1423,6 +1473,7 @@ mod tests {
             source_os: TargetOs::Alpine,
             storage_mode: StorageMode::LocalMirror,
             status: "success".into(),
+            partial_backup: false,
             snapshot_id: Some("abc12345".into()),
             cloud_sync_status: Some("success".into()),
             synced_at: Some("2026-12-20T03:05:00Z".into()),
@@ -1598,6 +1649,8 @@ enabled = false
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: false,
         };

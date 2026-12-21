@@ -26,6 +26,8 @@ pub struct AlpineRestoreOptions {
     pub efi_dir: Option<PathBuf>,
     pub skip_bootloader: bool,
     pub comment_unmatched_fstab: bool,
+    pub cryptroot_uuid: Option<String>,
+    pub resume_uuid: Option<String>,
     pub dry_run: bool,
     pub yes: bool,
 }
@@ -655,6 +657,124 @@ pub fn rewrite_default_grub_fstype(conf: &str, new_root_fstype: &str) -> String 
     }
 
     output
+}
+
+fn replace_key_uuid_tokens_in_line(
+    line: &str,
+    key_prefix: &str,
+    new_uuid: Option<&str>,
+) -> (String, bool, bool) {
+    let mut rewritten = String::with_capacity(line.len() + new_uuid.map_or(0, str::len) + 8);
+    let mut cursor = 0usize;
+    let bytes = line.as_bytes();
+    let mut found = false;
+    let mut replaced = false;
+
+    while let Some(rel_idx) = line[cursor..].find(key_prefix) {
+        let abs_idx = cursor + rel_idx;
+        let valid_boundary = abs_idx == 0
+            || bytes[abs_idx - 1].is_ascii_whitespace()
+            || matches!(bytes[abs_idx - 1], b'"' | b'\'' | b'=');
+        let val_start = abs_idx + key_prefix.len();
+
+        if !valid_boundary {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let rest = &line[val_start..];
+        let val_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .map(|off| val_start + off)
+            .unwrap_or(line.len());
+        let val = &line[val_start..val_end];
+
+        if !val.is_empty() {
+            found = true;
+            if let Some(replacement) = new_uuid {
+                rewritten.push_str(&line[cursor..val_start]);
+                rewritten.push_str(replacement);
+                cursor = val_end;
+                replaced = true;
+                continue;
+            }
+        }
+        rewritten.push_str(&line[cursor..val_end]);
+        cursor = val_end;
+    }
+
+    rewritten.push_str(&line[cursor..]);
+    (rewritten, found, replaced)
+}
+
+/// Rewrites `cryptroot=UUID=<old>` and `resume=UUID=<old>` tokens on non-comment lines of
+/// bootloader configs (`/etc/default/grub`, `/etc/update-extlinux.conf`, `/boot/extlinux.conf`).
+/// When a replacement UUID is omitted while the token is present, emits an actionable warning note.
+pub fn rewrite_boot_cmdline_extra_uuids(
+    conf: &str,
+    cryptroot_uuid: Option<&str>,
+    resume_uuid: Option<&str>,
+) -> (String, Vec<String>) {
+    let crypt_opt = cryptroot_uuid.map(str::trim).filter(|s| !s.is_empty());
+    let resume_opt = resume_uuid.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut output = String::with_capacity(conf.len() + 64);
+    let mut found_crypt = false;
+    let mut replaced_crypt = false;
+    let mut found_resume = false;
+    let mut replaced_resume = false;
+
+    for raw_line in conf.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            output.push_str(raw_line);
+            continue;
+        }
+
+        let (after_crypt, fc, rc) =
+            replace_key_uuid_tokens_in_line(line, "cryptroot=UUID=", crypt_opt);
+        found_crypt |= fc;
+        replaced_crypt |= rc;
+
+        let (after_resume, fr, rr) =
+            replace_key_uuid_tokens_in_line(&after_crypt, "resume=UUID=", resume_opt);
+        found_resume |= fr;
+        replaced_resume |= rr;
+
+        output.push_str(&after_resume);
+        output.push_str(ending);
+    }
+
+    let mut notes = Vec::new();
+    if replaced_crypt {
+        if let Some(new_uuid) = crypt_opt {
+            notes.push(format!(
+                "updated boot config cryptroot=UUID=... -> cryptroot=UUID={new_uuid}"
+            ));
+        }
+    } else if found_crypt {
+        notes.push(
+            "boot config contains cryptroot=UUID=...; pass --cryptroot-uuid <LUKS_UUID> or verify manually before reboot"
+                .to_string(),
+        );
+    }
+
+    if replaced_resume {
+        if let Some(new_uuid) = resume_opt {
+            notes.push(format!(
+                "updated boot config resume=UUID=... -> resume=UUID={new_uuid}"
+            ));
+        }
+    } else if found_resume {
+        notes.push(
+            "boot config contains resume=UUID=...; pass --resume-uuid <SWAP_UUID> or verify manually"
+                .to_string(),
+        );
+    }
+
+    (output, notes)
 }
 
 /// Pure-Rust GPT partition table header detection checking LBA 1 bytes `512..520` (512n/512e)
@@ -1439,6 +1559,7 @@ fn infer_mkinitfs_features(
     mount_fstypes: &HashMap<String, String>,
     sys_block_names: &[String],
     crypttab_content: Option<&str>,
+    boot_configs: &[&str],
 ) -> Vec<&'static str> {
     let mut required_features: Vec<&'static str> = Vec::new();
 
@@ -1460,7 +1581,7 @@ fn infer_mkinitfs_features(
         if root_dev.starts_with("/dev/mapper/") {
             push_unique_feature(&mut required_features, "lvm");
             let lower = root_dev.to_ascii_lowercase();
-            if lower.contains("crypt") || lower.contains("luks") {
+            if lower == "/dev/mapper/root" || lower.contains("crypt") || lower.contains("luks") {
                 push_unique_feature(&mut required_features, "cryptsetup");
             }
         }
@@ -1476,6 +1597,16 @@ fn infer_mkinitfs_features(
         if has_active_crypttab {
             push_unique_feature(&mut required_features, "cryptsetup");
         }
+    }
+    let has_crypt_boot_param = boot_configs.iter().any(|conf| {
+        conf.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && (trimmed.contains("cryptroot=") || trimmed.contains("cryptdm="))
+        })
+    });
+    if has_crypt_boot_param {
+        push_unique_feature(&mut required_features, "cryptsetup");
     }
 
     // Root filesystem feature.
@@ -1504,26 +1635,45 @@ fn verify_grub_target_dir(target: &Path, grub_target: &str) -> Result<()> {
     Ok(())
 }
 
-fn update_default_grub_for_root_fstype(
+fn push_unique_notes(dest: &mut Vec<String>, notes: Vec<String>) {
+    for note in notes {
+        if !dest.contains(&note) {
+            dest.push(note);
+        }
+    }
+}
+
+fn update_default_grub_for_target(
     target: &Path,
     mount_fstypes: &HashMap<String, String>,
+    cryptroot_uuid: Option<&str>,
+    resume_uuid: Option<&str>,
     fstab_notes: &mut Vec<String>,
 ) -> Result<()> {
+    let default_grub_path = target.join("etc").join("default").join("grub");
+    if !default_grub_path.is_file() {
+        return Ok(());
+    }
+    let original = fs::read_to_string(&default_grub_path)
+        .with_context(|| format!("failed to read '{}'", default_grub_path.display()))?;
+    let mut updated = original.clone();
     if let Some(root_fs) = mount_fstypes.get("/") {
-        let default_grub_path = target.join("etc").join("default").join("grub");
-        if default_grub_path.is_file() {
-            let original = fs::read_to_string(&default_grub_path)
-                .with_context(|| format!("failed to read '{}'", default_grub_path.display()))?;
-            let updated = rewrite_default_grub_fstype(&original, root_fs);
-            if updated != original {
-                fs::write(&default_grub_path, updated).with_context(|| {
-                    format!("failed to write '{}'", default_grub_path.display())
-                })?;
-                fstab_notes.push(format!(
-                    "updated /etc/default/grub for root filesystem '{root_fs}'"
-                ));
-            }
+        let after_fs = rewrite_default_grub_fstype(&updated, root_fs);
+        if after_fs != updated {
+            updated = after_fs;
+            fstab_notes.push(format!(
+                "updated /etc/default/grub for root filesystem '{root_fs}'"
+            ));
         }
+    }
+    let (after_extra, extra_notes) =
+        rewrite_boot_cmdline_extra_uuids(&updated, cryptroot_uuid, resume_uuid);
+    updated = after_extra;
+    push_unique_notes(fstab_notes, extra_notes);
+
+    if updated != original {
+        fs::write(&default_grub_path, updated)
+            .with_context(|| format!("failed to write '{}'", default_grub_path.display()))?;
     }
     Ok(())
 }
@@ -1862,11 +2012,22 @@ pub fn run_restore_alpine(
             };
             let crypttab_content =
                 fs::read_to_string(canonical_target.join("etc").join("crypttab")).ok();
+            let boot_config_strings: Vec<String> = [
+                canonical_target.join("etc").join("default").join("grub"),
+                canonical_target.join("etc").join("update-extlinux.conf"),
+                canonical_target.join("boot").join("extlinux.conf"),
+            ]
+            .into_iter()
+            .filter_map(|p| fs::read_to_string(p).ok())
+            .collect();
+            let boot_config_refs: Vec<&str> =
+                boot_config_strings.iter().map(String::as_str).collect();
             let required_features = infer_mkinitfs_features(
                 &mount_sources,
                 &mount_fstypes,
                 &sys_block_names,
                 crypttab_content.as_deref(),
+                &boot_config_refs,
             );
             if !required_features.is_empty() {
                 let original_conf = fs::read_to_string(&mkinitfs_conf_path).with_context(|| {
@@ -1956,9 +2117,11 @@ pub fn run_restore_alpine(
                     );
                 }
 
-                update_default_grub_for_root_fstype(
+                update_default_grub_for_target(
                     &canonical_target,
                     &mount_fstypes,
+                    opts.cryptroot_uuid.as_deref(),
+                    opts.resume_uuid.as_deref(),
                     &mut fstab_notes,
                 )?;
 
@@ -2000,9 +2163,11 @@ pub fn run_restore_alpine(
                     &canonical_target,
                     &["grub-install", "--target=i386-pc", boot_disk],
                 )?;
-                update_default_grub_for_root_fstype(
+                update_default_grub_for_target(
                     &canonical_target,
                     &mount_fstypes,
+                    opts.cryptroot_uuid.as_deref(),
+                    opts.resume_uuid.as_deref(),
                     &mut fstab_notes,
                 )?;
                 run_checked_chroot(
@@ -2024,11 +2189,17 @@ pub fn run_restore_alpine(
                             fs::read_to_string(&update_extlinux_conf).with_context(|| {
                                 format!("failed to read '{}'", update_extlinux_conf.display())
                             })?;
-                        let updated = rewrite_update_extlinux_conf_root_and_fstype(
+                        let after_root = rewrite_update_extlinux_conf_root_and_fstype(
                             &original,
                             root_uuid,
                             root_fstype,
                         );
+                        let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
+                            &after_root,
+                            opts.cryptroot_uuid.as_deref(),
+                            opts.resume_uuid.as_deref(),
+                        );
+                        push_unique_notes(&mut fstab_notes, extra_notes);
                         fs::write(&update_extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", update_extlinux_conf.display())
                         })?;
@@ -2037,8 +2208,14 @@ pub fn run_restore_alpine(
                         let original = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let updated =
+                        let after_root =
                             rewrite_extlinux_root_and_fstype(&original, root_uuid, root_fstype);
+                        let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
+                            &after_root,
+                            opts.cryptroot_uuid.as_deref(),
+                            opts.resume_uuid.as_deref(),
+                        );
+                        push_unique_notes(&mut fstab_notes, extra_notes);
                         fs::write(&extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", extlinux_conf.display())
                         })?;
@@ -2050,14 +2227,21 @@ pub fn run_restore_alpine(
                 }
 
                 // Defense-in-depth: `update-extlinux` inside chroot may inspect the Live ISO's
-                // `/proc/mounts` and emit an incorrect root device. Re-apply `root=UUID=<new>`.
+                // `/proc/mounts` and emit an incorrect root device. Re-apply `root=UUID=<new>`
+                // and any `cryptroot=UUID=` / `resume=UUID=` overrides.
                 if let Some(root_uuid) = mount_uuids.get("/") {
                     if extlinux_conf.is_file() {
                         let regenerated = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let updated =
+                        let after_root =
                             rewrite_extlinux_root_and_fstype(&regenerated, root_uuid, root_fstype);
+                        let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
+                            &after_root,
+                            opts.cryptroot_uuid.as_deref(),
+                            opts.resume_uuid.as_deref(),
+                        );
+                        push_unique_notes(&mut fstab_notes, extra_notes);
                         fs::write(&extlinux_conf, updated).with_context(|| {
                             format!("failed to write '{}'", extlinux_conf.display())
                         })?;
@@ -2529,6 +2713,8 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: true,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -2560,6 +2746,8 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: true,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -2777,6 +2965,8 @@ root=\"/dev/sda3\"
             efi_dir: Some(uefi_target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -2902,6 +3092,8 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -3004,6 +3196,8 @@ root=\"/dev/sda3\"
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -3267,6 +3461,8 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -3349,6 +3545,8 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
             dry_run: false,
             yes: true,
         };
@@ -3451,6 +3649,7 @@ tmpfs /tmp tmpfs nosuid,nodev 0 0
             &fstypes,
             &sys_blocks,
             Some("# comment\ncryptdata UUID=1234 none luks\n"),
+            &[],
         );
         for expected in ["nvme", "virtio", "lvm", "cryptsetup", "btrfs"] {
             assert!(
@@ -3467,6 +3666,7 @@ tmpfs /tmp tmpfs nosuid,nodev 0 0
             &HashMap::new(),
             &["sda".to_string()],
             Some("luks_root UUID=abcd none luks\n"),
+            &[],
         );
         for expected in ["scsi", "raid", "cryptsetup"] {
             assert!(
@@ -3474,6 +3674,89 @@ tmpfs /tmp tmpfs nosuid,nodev 0 0
                 "expected '{expected}' in {raid_features:?}"
             );
         }
+
+        // N6: Alpine native LUKS `/dev/mapper/root` (without `crypt`/`luks` in name or /etc/crypttab)
+        let mut native_luks_sources = HashMap::new();
+        native_luks_sources.insert("/".to_string(), "/dev/mapper/root".to_string());
+        let native_luks_features = infer_mkinitfs_features(
+            &native_luks_sources,
+            &HashMap::new(),
+            &["nvme0n1".to_string()],
+            None,
+            &[],
+        );
+        assert!(
+            native_luks_features.contains(&"cryptsetup"),
+            "Alpine /dev/mapper/root must infer cryptsetup: {native_luks_features:?}"
+        );
+
+        // N6: Boot config containing `cryptroot=` or `cryptdm=` triggers `cryptsetup` even on non-crypt dev name
+        let mut plain_sources = HashMap::new();
+        plain_sources.insert("/".to_string(), "/dev/sda2".to_string());
+        let boot_cfg = "GRUB_CMDLINE_LINUX_DEFAULT=\"cryptroot=UUID=old-luks cryptdm=root quiet\"\n";
+        let boot_cfg_features = infer_mkinitfs_features(
+            &plain_sources,
+            &HashMap::new(),
+            &[],
+            None,
+            &[boot_cfg],
+        );
+        assert!(
+            boot_cfg_features.contains(&"cryptsetup"),
+            "boot config with cryptroot= must infer cryptsetup: {boot_cfg_features:?}"
+        );
+
+        // Commented cryptroot= line must NOT false-trigger cryptsetup
+        let commented_cfg = "# GRUB_CMDLINE_LINUX_DEFAULT=\"cryptroot=UUID=example\"\n";
+        let commented_features = infer_mkinitfs_features(
+            &plain_sources,
+            &HashMap::new(),
+            &[],
+            None,
+            &[commented_cfg],
+        );
+        assert!(!commented_features.contains(&"cryptsetup"));
+    }
+
+    #[test]
+    fn test_rewrite_boot_cmdline_extra_uuids_rewrites_when_provided_and_warns_when_omitted() {
+        let grub_conf = "\
+# /etc/default/grub
+# GRUB_CMDLINE_LINUX_DEFAULT=\"cryptroot=UUID=comment-luks resume=UUID=comment-swap\"
+GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,ext4 cryptroot=UUID=old-luks-1111 cryptdm=root resume=UUID=old-swap-2222 quiet\"
+";
+        // 1. Both UUIDs provided -> rewrites non-comment line only and emits update notes
+        let (rewritten, notes) = rewrite_boot_cmdline_extra_uuids(
+            grub_conf,
+            Some("new-luks-aaaa"),
+            Some("new-swap-bbbb"),
+        );
+        assert!(rewritten.contains(
+            "# GRUB_CMDLINE_LINUX_DEFAULT=\"cryptroot=UUID=comment-luks resume=UUID=comment-swap\"\n"
+        ));
+        assert!(rewritten.contains(
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,ext4 cryptroot=UUID=new-luks-aaaa cryptdm=root resume=UUID=new-swap-bbbb quiet\"\n"
+        ));
+        assert!(!rewritten.contains("old-luks-1111"));
+        assert!(!rewritten.contains("old-swap-2222"));
+        assert!(notes.iter().any(|n| n.contains("cryptroot=UUID=new-luks-aaaa")));
+        assert!(notes.iter().any(|n| n.contains("resume=UUID=new-swap-bbbb")));
+
+        // 2. Both UUIDs omitted -> preserves file verbatim and emits actionable warning notes
+        let (unchanged, warn_notes) = rewrite_boot_cmdline_extra_uuids(grub_conf, None, None);
+        assert_eq!(unchanged, grub_conf);
+        assert!(
+            warn_notes
+                .iter()
+                .any(|n| n.contains("cryptroot=UUID=...") && n.contains("--cryptroot-uuid")),
+            "expected cryptroot warning in {warn_notes:?}"
+        );
+        assert!(
+            warn_notes
+                .iter()
+                .any(|n| n.contains("resume=UUID=...") && n.contains("--resume-uuid")),
+            "expected resume warning in {warn_notes:?}"
+        );
     }
 
     #[test]

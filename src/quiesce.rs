@@ -17,6 +17,14 @@ pub struct QuiescedState {
     pub created_at: String,
 }
 
+impl QuiescedState {
+    pub fn is_empty(&self) -> bool {
+        self.stopped_docker.is_empty()
+            && self.stopped_openrc.is_empty()
+            && self.stopped_brew.is_empty()
+    }
+}
+
 fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> {
     if let Some(parent) = state_file.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {
@@ -91,7 +99,11 @@ fn restart_services(
     stopped_openrc: &[String],
     stopped_docker: &[String],
     timeout_secs: u64,
-) {
+) -> QuiescedState {
+    let mut failed_brew = Vec::new();
+    let mut failed_openrc = Vec::new();
+    let mut failed_docker = Vec::new();
+
     // Strict reverse order: brew -> openrc -> docker.
     // All restart commands set `ignore_shutdown(true)` so SIGINT/SIGTERM during backup
     // cannot kill service recovery (timeout_secs still protects against hangs).
@@ -110,6 +122,7 @@ fn restart_services(
                     stderr = %out.stderr.trim(),
                     "failed to restart brew service"
                 );
+                failed_brew.push(svc.clone());
             }
             Err(err) => {
                 tracing::error!(
@@ -117,6 +130,7 @@ fn restart_services(
                     error = %err,
                     "failed to execute brew services start"
                 );
+                failed_brew.push(svc.clone());
             }
         }
     }
@@ -135,6 +149,7 @@ fn restart_services(
                     stderr = %out.stderr.trim(),
                     "failed to restart OpenRC service"
                 );
+                failed_openrc.push(svc.clone());
             }
             Err(err) => {
                 tracing::error!(
@@ -142,6 +157,7 @@ fn restart_services(
                     error = %err,
                     "failed to execute rc-service start"
                 );
+                failed_openrc.push(svc.clone());
             }
         }
     }
@@ -160,6 +176,7 @@ fn restart_services(
                     stderr = %out.stderr.trim(),
                     "failed to restart Docker container"
                 );
+                failed_docker.push(container.clone());
             }
             Err(err) => {
                 tracing::error!(
@@ -167,14 +184,29 @@ fn restart_services(
                     error = %err,
                     "failed to execute docker start"
                 );
+                failed_docker.push(container.clone());
             }
         }
+    }
+
+    // Restore original stop order so any subsequent retry restarts them in reverse order again.
+    failed_brew.reverse();
+    failed_openrc.reverse();
+    failed_docker.reverse();
+
+    QuiescedState {
+        stopped_docker: failed_docker,
+        stopped_openrc: failed_openrc,
+        stopped_brew: failed_brew,
+        created_at: Utc::now().to_rfc3339(),
     }
 }
 
 /// Checks whether an orphaned `QuiescedState` file exists from a prior process killed by
 /// `SIGKILL`/OOM/power-loss, restarts all recorded services in reverse order, removes the
-/// state file, and returns `Ok(true)` (or `Ok(false)` when no state file exists).
+/// state file on full success and returns `Ok(true)` (or `Ok(false)` when no state file exists).
+/// If any service fails to restart, rewrites the state file with ONLY the still-stopped services
+/// and returns `Err(...)` so `doctor` stays `[FAIL]` and future retries target only failed services.
 pub fn recover_orphaned_quiesced_services(
     runner: &dyn CommandRunner,
     state_file: &Path,
@@ -206,24 +238,42 @@ pub fn recover_orphaned_quiesced_services(
         brew = ?state.stopped_brew,
         "recovering orphaned quiesced services from previous interrupted run"
     );
-    restart_services(
+    let mut remaining = restart_services(
         runner,
         &state.stopped_brew,
         &state.stopped_openrc,
         &state.stopped_docker,
         timeout_secs,
     );
-    if let Err(err) = std::fs::remove_file(state_file) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to remove recovered quiesce state file '{}'",
-                    state_file.display()
-                )
-            });
+    if remaining.is_empty() {
+        if let Err(err) = std::fs::remove_file(state_file) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to remove recovered quiesce state file '{}'",
+                        state_file.display()
+                    )
+                });
+            }
         }
+        Ok(true)
+    } else {
+        remaining.created_at = state.created_at;
+        if let Err(err) = write_quiesced_state(state_file, &remaining) {
+            tracing::error!(
+                path = %state_file.display(),
+                error = %err,
+                "failed to rewrite quiesce state file with remaining failed services"
+            );
+        }
+        bail!(
+            "failed to restart orphaned quiesced service(s); state retained at '{}': docker={:?} openrc={:?} brew={:?}",
+            state_file.display(),
+            remaining.stopped_docker,
+            remaining.stopped_openrc,
+            remaining.stopped_brew,
+        );
     }
-    Ok(true)
 }
 
 fn is_macos_current_user_root(runner: &dyn CommandRunner) -> bool {
@@ -522,7 +572,7 @@ impl<'a> ServiceGuard<'a> {
 
 impl Drop for ServiceGuard<'_> {
     fn drop(&mut self) {
-        restart_services(
+        let remaining = restart_services(
             self.runner,
             &self.stopped_brew,
             &self.stopped_openrc,
@@ -530,12 +580,29 @@ impl Drop for ServiceGuard<'_> {
             self.command_timeout_secs,
         );
         if let Some(ref path) = self.state_file {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(path) {
-                    tracing::warn!(
+            if remaining.is_empty() {
+                if path.exists() {
+                    if let Err(err) = std::fs::remove_file(path) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "failed to remove quiesced service state file after restarting services"
+                        );
+                    }
+                }
+            } else {
+                tracing::error!(
+                    path = %path.display(),
+                    docker = ?remaining.stopped_docker,
+                    openrc = ?remaining.stopped_openrc,
+                    brew = ?remaining.stopped_brew,
+                    "failed to restart one or more quiesced services; retaining state file for 'alpine-vault recover-services'"
+                );
+                if let Err(err) = write_quiesced_state(path, &remaining) {
+                    tracing::error!(
                         path = %path.display(),
                         error = %err,
-                        "failed to remove quiesced service state file after restarting services"
+                        "failed to update quiesced service state file with remaining failed services"
                     );
                 }
             }
@@ -1336,6 +1403,98 @@ mod tests {
                 "docker start postgres",
                 "docker start redis",
             ]
+        );
+    }
+
+    #[test]
+    fn test_quiesce_partial_restart_failure_retains_only_failed_services_until_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("quiesced-partial-fail.json");
+
+        // 1. ServiceGuard::drop: `nginx` restarts cleanly, `db` fails to restart -> state file is
+        //    RETAINED containing ONLY `db`.
+        let drop_mock = MockRunner::new();
+        drop_mock.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        drop_mock.push_response(
+            "rc-service nginx status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        drop_mock.push_response(
+            "docker start db",
+            CommandOutput::err(1, "docker daemon not ready"),
+        );
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db".into()],
+            stop_openrc_services: vec!["nginx".into()],
+            ..Default::default()
+        };
+        {
+            let _guard = ServiceGuard::quiesce_with_state_file(
+                &drop_mock,
+                &cfg,
+                TargetOs::Alpine,
+                Some(state_file.clone()),
+            )
+            .unwrap();
+        }
+        assert!(
+            state_file.is_file(),
+            "state file must NOT be deleted when a service fails to restart"
+        );
+        let retained_after_drop: QuiescedState =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(retained_after_drop.stopped_docker, vec!["db"]);
+        assert!(retained_after_drop.stopped_openrc.is_empty());
+        assert!(retained_after_drop.stopped_brew.is_empty());
+
+        // 2. recover_orphaned_quiesced_services with partial failure: `nginx` succeeds, `postgres`
+        //    fails -> returns Err and rewrites state file containing ONLY `postgres`!
+        let partial_state = QuiescedState {
+            stopped_docker: vec!["redis".into(), "postgres".into()],
+            stopped_openrc: vec!["nginx".into()],
+            stopped_brew: vec![],
+            created_at: "2026-12-21T03:00:00Z".into(),
+        };
+        write_quiesced_state(&state_file, &partial_state).unwrap();
+
+        let rec_fail_mock = MockRunner::new();
+        rec_fail_mock.push_response("rc-service nginx start", CommandOutput::ok("started\n"));
+        rec_fail_mock.push_response(
+            "docker start postgres",
+            CommandOutput::err(1, "cannot connect to docker daemon"),
+        );
+        rec_fail_mock.push_response("docker start redis", CommandOutput::ok("redis\n"));
+
+        let err = recover_orphaned_quiesced_services(&rec_fail_mock, &state_file, 60)
+            .expect_err("partial restart failure must return Err");
+        assert!(
+            err.to_string().contains("failed to restart orphaned quiesced service(s)"),
+            "unexpected error: {err}"
+        );
+        assert!(err.to_string().contains("postgres"));
+        assert!(state_file.is_file(), "state file must be retained on failure");
+
+        let remaining: QuiescedState =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(remaining.stopped_docker, vec!["postgres"]);
+        assert!(remaining.stopped_openrc.is_empty());
+        assert!(remaining.stopped_brew.is_empty());
+        assert_eq!(remaining.created_at, "2026-12-21T03:00:00Z");
+
+        // 3. Subsequent retry restarts ONLY `postgres` and removes the state file!
+        let retry_mock = MockRunner::new();
+        retry_mock.push_response("docker start postgres", CommandOutput::ok("postgres\n"));
+        assert!(recover_orphaned_quiesced_services(&retry_mock, &state_file, 60).unwrap());
+        assert!(
+            !state_file.exists(),
+            "state file must be removed once all remaining services restart cleanly"
+        );
+        assert_eq!(
+            format_calls(&retry_mock.calls()),
+            vec!["docker start postgres"]
         );
     }
 }

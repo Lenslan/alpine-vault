@@ -20,6 +20,7 @@ use crate::runner::{CommandRunner, CommandSpec};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const PROBE_PREFIX: &str = ".alpine-vault-probe";
+const MIRROR_OWNER_FILE: &str = ".alpine-vault-mirror-owner";
 const PHASE_STREAMING: u8 = 0;
 const PHASE_FLUSH_CLOSE: u8 = 1;
 
@@ -200,8 +201,44 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
 /// Returns a deterministic per-host fixed probe filename `.alpine-vault-probe-<host_hash8>`
 /// so multiple hosts sharing a cloud drive do not collide on the same filename, while each host
 /// still overwrites one fixed file (zero recycle-bin churn).
+///
+/// Hashes OS-level host identifiers (`/proc/sys/kernel/hostname`, `/etc/hostname`, `/etc/machine-id`,
+/// and macOS `LocalHostName`) in addition to `HOSTNAME`/`COMPUTERNAME`/`USER`/`USERNAME` env vars
+/// so headless `crond`/`launchd` jobs on different hosts still produce distinct probe filenames.
 fn host_probe_filename() -> String {
     let mut hasher = Sha256::new();
+    for path in [
+        "/proc/sys/kernel/hostname",
+        "/etc/hostname",
+        "/etc/machine-id",
+    ] {
+        if let Ok(content) = fs::read_to_string(path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                hasher.update(path.as_bytes());
+                hasher.update(b"=");
+                hasher.update(trimmed.as_bytes());
+                hasher.update(b"\n");
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "LocalHostName"])
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout);
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    hasher.update(b"macos_local_hostname=");
+                    hasher.update(trimmed.as_bytes());
+                    hasher.update(b"\n");
+                }
+            }
+        }
+    }
     for key in ["HOSTNAME", "COMPUTERNAME", "USER", "USERNAME"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -220,6 +257,77 @@ fn host_probe_filename() -> String {
         let _ = write!(&mut hash8, "{b:02x}");
     }
     format!("{PROBE_PREFIX}-{hash8}")
+}
+
+/// Computes a deterministic SHA-256 hex owner identifier from `host_id` and normalized `local_repo`
+/// for guarding `local-mirror` cloud targets against accidental cross-host sharing.
+pub fn compute_mirror_owner_id(host_id: &str, local_repo: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"alpine-vault-mirror-owner-v1\n");
+    hasher.update(host_id.trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(normalize_posix_path(local_repo).as_bytes());
+    finalize_sha256_hex(hasher)
+}
+
+/// Verifies (or initializes when absent) `.alpine-vault-mirror-owner` inside `remote_repo`
+/// under a FUSE watchdog timeout so two different `local-mirror` hosts/repos can never sync onto
+/// the same cloud directory and delete each other's snapshots.
+pub fn check_or_write_mirror_owner(
+    remote_repo: &Path,
+    expected_owner: &str,
+    io_timeout_secs: u64,
+    dry_run: bool,
+) -> Result<()> {
+    let expected = expected_owner.trim().to_string();
+    if expected.is_empty() {
+        bail!("mirror owner identifier must not be empty");
+    }
+    let remote_owned = remote_repo.to_path_buf();
+    let marker_owned = remote_repo.join(MIRROR_OWNER_FILE);
+
+    run_with_timeout(
+        io_timeout_secs.max(1),
+        "CloudDrive2 mirror owner marker check",
+        move || {
+            match fs::read_to_string(&marker_owned) {
+                Ok(existing_raw) => {
+                    let existing = existing_raw.trim();
+                    if !existing.is_empty() && existing != expected {
+                        bail!(
+                            "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch); refusing to sync to prevent two local-mirror hosts from deleting each other's snapshots",
+                            remote_owned.display()
+                        );
+                    }
+                    if existing.is_empty() && !dry_run {
+                        fs::write(&marker_owned, format!("{expected}\n")).with_context(|| {
+                            format!(
+                                "failed to write mirror owner marker '{}'",
+                                marker_owned.display()
+                            )
+                        })?;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if !dry_run && remote_owned.exists() {
+                        fs::write(&marker_owned, format!("{expected}\n")).with_context(|| {
+                            format!(
+                                "failed to write mirror owner marker '{}'",
+                                marker_owned.display()
+                            )
+                        })?;
+                    }
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "failed to read mirror owner marker '{}'",
+                        marker_owned.display()
+                    )));
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Checks whether a mount-table matcher accepts either the raw `mount_root` path OR its
@@ -629,7 +737,9 @@ fn is_ignored_rel_path(rel: &str) -> bool {
         return true;
     }
     let file_name = rel.rsplit('/').next().unwrap_or(rel);
-    file_name.starts_with(PROBE_PREFIX) || is_os_junk_name(file_name)
+    file_name.starts_with(PROBE_PREFIX)
+        || file_name == MIRROR_OWNER_FILE
+        || is_os_junk_name(file_name)
 }
 
 fn is_protected_repo_file(rel: &str) -> bool {
@@ -726,7 +836,10 @@ fn scan_repo_files_recursive_with_progress(
             if depth == 0 && name == "locks" {
                 continue;
             }
-            if name.starts_with(PROBE_PREFIX) || is_os_junk_name(&name) {
+            if name.starts_with(PROBE_PREFIX)
+                || name == MIRROR_OWNER_FILE
+                || is_os_junk_name(&name)
+            {
                 continue;
             }
             let path = entry.path();
@@ -818,7 +931,10 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
         if entry.depth() == 1 && name == "locks" {
             return false;
         }
-        if name.starts_with(PROBE_PREFIX) || is_os_junk_name(&name) {
+        if name.starts_with(PROBE_PREFIX)
+            || name == MIRROR_OWNER_FILE
+            || is_os_junk_name(&name)
+        {
             return false;
         }
         true
@@ -3054,5 +3170,62 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             effective_flush_timeout_secs(60, 4096, Some(100.0 * 1024.0)),
             60
         );
+    }
+
+    #[test]
+    fn test_check_or_write_mirror_owner_blocks_different_host_and_allows_same_owner() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        let owner_a = compute_mirror_owner_id("alpine-nas-01", "/var/backups/alpine-vault/repo/");
+        let owner_a_same =
+            compute_mirror_owner_id("alpine-nas-01", "/var/backups/alpine-vault/repo");
+        let owner_b = compute_mirror_owner_id("macbook-pro", "/var/backups/alpine-vault/repo");
+        let owner_a_other_repo =
+            compute_mirror_owner_id("alpine-nas-01", "/var/backups/media-vault/repo");
+
+        assert_eq!(owner_a, owner_a_same);
+        assert_ne!(owner_a, owner_b);
+        assert_ne!(owner_a, owner_a_other_repo);
+
+        // dry_run does not write the owner marker when absent
+        check_or_write_mirror_owner(remote.path(), &owner_a, 10, true).unwrap();
+        assert!(!remote.path().join(MIRROR_OWNER_FILE).exists());
+
+        // Real run writes the marker and succeeds on repeat calls with the same owner
+        check_or_write_mirror_owner(remote.path(), &owner_a, 10, false).unwrap();
+        assert!(remote.path().join(MIRROR_OWNER_FILE).is_file());
+        check_or_write_mirror_owner(remote.path(), &owner_a_same, 10, false).unwrap();
+
+        // Different host or different local_repo is blocked (both real and dry_run)
+        let err_b = check_or_write_mirror_owner(remote.path(), &owner_b, 10, false).unwrap_err();
+        assert!(
+            err_b.to_string().contains("owner mismatch")
+                && err_b.to_string().contains("deleting each other's snapshots"),
+            "unexpected error: {err_b}"
+        );
+        assert!(check_or_write_mirror_owner(remote.path(), &owner_b, 10, true).is_err());
+        assert!(check_or_write_mirror_owner(remote.path(), &owner_a_other_repo, 10, false).is_err());
+
+        // Marker file is ignored by repo scanning and verify_remote_mirror
+        write_file(local.path(), "config", b"same-cfg");
+        write_file(remote.path(), "config", b"same-cfg");
+        assert!(scan_repo_files(remote.path())
+            .unwrap()
+            .keys()
+            .all(|k| k != MIRROR_OWNER_FILE));
+        assert!(scan_repo_files_with_heartbeat(remote.path(), 10)
+            .unwrap()
+            .keys()
+            .all(|k| k != MIRROR_OWNER_FILE));
+        let diff = verify_remote_mirror(
+            local.path(),
+            remote.path(),
+            VerifyMode::Size,
+            DataSample::All,
+            10,
+        )
+        .unwrap();
+        assert!(diff.is_clean(), "owner marker must not show up as extra_on_remote: {diff:?}");
     }
 }

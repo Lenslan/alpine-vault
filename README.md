@@ -121,6 +121,9 @@ alpine-vault sync --verify-existing
 alpine-vault unlock
 alpine-vault unlock --force
 
+# 独立拉起上次异常中断后遗留的静默停止服务（不触发完整备份）
+alpine-vault recover-services
+
 # 7 项系统、空间、配置一致性、云端快照对齐与 last-run 新鲜度健康检查（支持 --json）
 alpine-vault doctor
 
@@ -142,7 +145,7 @@ alpine-vault verify --full-hash
 > **重要警告（多机 `local-mirror` 路径隔离）**：在 `storage_mode = "local-mirror"` 模式下，**每一台主机必须使用各自独立的 `cloud.target_repo` 子目录**（例如 `.../backups/alpine-nas/repo` 与 `.../backups/macbook-pro/repo`），**严禁**让多台 `local-mirror` 主机共享同一个 `cloud.target_repo`！因为镜像同步会将远端目录与本机仓库对齐（清理远端多出的旧 pack/快照文件），共享目录会导致主机之间互相删除彼此的备份数据。如需多主机写入同一个 Restic 仓库，仅可使用 `direct-cloud` 模式并配合各机独立的 `repository.host_id` / `repository.retention_tag`。
 
 - **`cloud.verify_mode`（默认 `"size"`）**：在 CloudDrive2 / 百度网盘 FUSE 挂载场景下，写入后立即读回可能命中 CloudDrive2 本地上传缓存而非真正从云端回读，且日常对全量 pack 做 SHA-256 校验会触发网盘大量下载流量与限速。因此推荐日常同步使用 `verify_mode = "size"`，定期巡检时再结合 `alpine-vault verify --subset 1/20`（轮换桶抽样）或 `alpine-vault verify --full-hash` / `alpine-vault sync --verify-existing` 做深度完整性核查与修复。
-- **`cloud.defer_delete = true`（默认 `false`）**：开启后常规同步仅做增量上传，跳过 Batch 3/4 远端清理；待确认 CloudDrive2 后台上传队列完全清空后再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
+- **`cloud.defer_delete`（默认 `true`）**：默认开启，常规同步仅做增量上传，跳过 Batch 3/4 远端清理；待确认 CloudDrive2 后台上传队列完全清空后再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
 - **`cloud.wait_for_mount_secs`**：在系统刚开机或 macOS 刚唤醒时自动轮询等待 CloudDrive2 FUSE 挂载点就绪的超时秒数，避免定时备份在网盘重连前过早失败。
 - **`backup.skip_on_battery`**：macOS 笔记本使用电池供电时自动跳过常规备份（避免耗电或中途合盖休眠），接通电源后再执行。**注意（周调度提醒）**：若配合每周一次（如周日 03:00）的 `launchd` 定时任务，触发时恰好处于电池供电会导致当周备份被跳过、需等到下一周；如笔记本夜间常不插电，建议改为更频繁的定时（如每日）或插电后手动执行 `alpine-vault backup`。
 - **`backup.export_docker_volumes`**：计划执行 **Alpine → macOS 跨平台迁移** 时，建议将 Alpine 配置改为 `export_docker_volumes = "always"`，通过未压缩 `.tar` 归档完整保留 Linux 卷内 UID/GID 属主与大小写敏感文件名。

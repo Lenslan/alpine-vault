@@ -89,6 +89,8 @@ fn should_inject_platform(existing: Option<&Value>) -> bool {
 /// Remaps a generated `docker-compose.yml` for macOS Docker Desktop/OrbStack:
 /// - Rewrites short-syntax (`src:dst[:mode]`) and long-syntax (`{ type: bind, source, target }`)
 ///   absolute host bind mounts to `<fs_root><original_path>` (keeping Docker socket paths untouched).
+/// - Converts any top-level `volumes:` entry listed in `excluded_volumes` from `external: true`
+///   to a Compose-managed empty named volume (`{ name: <vol> }`) so `docker compose up -d` succeeds.
 /// - Emits warnings for `/dev/...` bind mounts, Linux host `devices`, and `network_mode: host`.
 /// - Optionally injects `platform: linux/amd64` when `platform` is absent, null, or empty.
 /// - Preserves all other YAML fields losslessly via `serde_yaml::Value`.
@@ -96,6 +98,7 @@ pub fn remap_compose_for_macos(
     compose_yaml: &str,
     fs_root: &Path,
     inject_amd64: bool,
+    excluded_volumes: &[String],
 ) -> Result<(String, Vec<String>)> {
     let mut doc: Value = serde_yaml::from_str(compose_yaml)
         .context("failed to parse docker-compose YAML for macOS remapping")?;
@@ -212,6 +215,41 @@ pub fn remap_compose_for_macos(
                         Value::String("linux/amd64".to_string()),
                     );
                 }
+            }
+        }
+    }
+
+    // Convert excluded Docker volumes from `external: true` to Compose-managed empty volumes
+    // so `docker compose up -d` creates them automatically instead of failing with volume-not-found.
+    let excluded_set: HashSet<&str> = excluded_volumes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !excluded_set.is_empty() {
+        if let Some(top_volumes) = doc
+            .as_mapping_mut()
+            .and_then(|m| m.get_mut(&volumes_key))
+            .and_then(Value::as_mapping_mut)
+        {
+            let name_key = Value::String("name".to_string());
+            let mut converted_excluded = Vec::new();
+            for (vol_key, vol_val) in top_volumes.iter_mut() {
+                let Some(vol_name) = vol_key.as_str() else {
+                    continue;
+                };
+                if excluded_set.contains(vol_name.trim()) {
+                    let mut managed = serde_yaml::Mapping::new();
+                    managed.insert(name_key.clone(), Value::String(vol_name.to_string()));
+                    *vol_val = Value::Mapping(managed);
+                    converted_excluded.push(vol_name.to_string());
+                }
+            }
+            if !converted_excluded.is_empty() {
+                warnings.push(format!(
+                    "excluded Docker volume(s) [{}] were converted from `external: true` to Compose-managed empty volumes so `docker compose up -d` creates them automatically",
+                    converted_excluded.join(", ")
+                ));
             }
         }
     }
@@ -1462,8 +1500,12 @@ pub fn run_restore_macos(
     let report_path = dest.join("MIGRATION_REPORT.md");
 
     let remapped_compose = if let Some(ref raw_yaml) = compose_src {
-        let (yaml, mut warnings) =
-            remap_compose_for_macos(raw_yaml, &fs_root, opts.force_amd64)?;
+        let (yaml, mut warnings) = remap_compose_for_macos(
+            raw_yaml,
+            &fs_root,
+            opts.force_amd64,
+            &manifest.excluded_docker_volumes,
+        )?;
         compose_warnings.append(&mut warnings);
         Some(yaml)
     } else {
@@ -1749,7 +1791,7 @@ volumes:
 
         let fs_root = Path::new("/Users/alice/alpine-restore/fs");
         let (remapped, warnings) =
-            remap_compose_for_macos(input, fs_root, true).expect("remap compose");
+            remap_compose_for_macos(input, fs_root, true, &[]).expect("remap compose");
 
         let parsed: Value = serde_yaml::from_str(&remapped).expect("parse remapped yaml");
         let web = &parsed["services"]["web"];
@@ -3004,7 +3046,7 @@ networks:
     driver: bridge
 "#;
         let (_remapped, warnings) =
-            remap_compose_for_macos(yaml, Path::new("/Users/alice/restore/fs"), false)
+            remap_compose_for_macos(yaml, Path::new("/Users/alice/restore/fs"), false, &[])
                 .expect("remap should succeed");
         assert!(
             warnings
@@ -3165,6 +3207,49 @@ networks:
                     && c.args.first().map(String::as_str) == Some("volume")
                     && c.args.get(1).map(String::as_str) == Some("rm"))),
             "pre-existing volume must NOT be removed on overwrite error"
+        );
+    }
+
+    #[test]
+    fn test_remap_compose_converts_excluded_volumes_from_external_to_managed() {
+        let yaml = r#"
+services:
+  app:
+    image: nginx:alpine
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - scratch_cache:/cache
+volumes:
+  pg_data:
+    external: true
+  scratch_cache:
+    external: true
+"#;
+        let excluded = vec!["scratch_cache".to_string()];
+        let (remapped, warnings) = remap_compose_for_macos(
+            yaml,
+            Path::new("/Users/alice/restore/fs"),
+            false,
+            &excluded,
+        )
+        .expect("remap should succeed");
+
+        let parsed: Value = serde_yaml::from_str(&remapped).expect("parse remapped yaml");
+        // Non-excluded volume keeps external: true
+        assert_eq!(parsed["volumes"]["pg_data"]["external"].as_bool(), Some(true));
+        // Excluded volume loses external: true and becomes Compose-managed { name: scratch_cache }
+        assert!(parsed["volumes"]["scratch_cache"]["external"].is_null());
+        assert_eq!(
+            parsed["volumes"]["scratch_cache"]["name"].as_str(),
+            Some("scratch_cache")
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains("scratch_cache")
+                    && w.contains("external: true")
+                    && w.contains("Compose-managed empty volumes")
+            }),
+            "expected excluded volume conversion note in {warnings:?}"
         );
     }
 }

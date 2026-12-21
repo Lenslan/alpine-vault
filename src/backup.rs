@@ -11,9 +11,9 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::cloud_sync::{
-    assert_mount_still_alive, execute_sync_with_options, parse_data_sample,
-    verify_cloud_mount_health, verify_cloud_mount_health_with_wait, verify_remote_mirror,
-    DataSample, SyncStats, VerifyDiff,
+    assert_mount_still_alive, check_or_write_mirror_owner, compute_mirror_owner_id,
+    execute_sync_with_options, parse_data_sample, verify_cloud_mount_health,
+    verify_cloud_mount_health_with_wait, verify_remote_mirror, DataSample, SyncStats, VerifyDiff,
 };
 use crate::config::{
     canonicalize_best_effort, validate_config, BackupMode, Config, DumpTiming, StorageMode,
@@ -36,6 +36,8 @@ pub struct LastRunReport {
     pub source_os: TargetOs,
     pub storage_mode: StorageMode,
     pub status: String,
+    #[serde(default)]
+    pub partial_backup: bool,
     pub snapshot_id: Option<String>,
     #[serde(default)]
     pub cloud_sync_status: Option<String>,
@@ -317,15 +319,19 @@ pub(crate) fn build_backup_tags(cfg: &Config, os: TargetOs) -> Vec<String> {
         BackupMode::FullSystem => "full-system",
         BackupMode::Directories => "directories",
     };
+    let effective_retention_tag = {
+        let t = cfg.repository.retention_tag.trim();
+        if t.is_empty() {
+            "alpine-vault"
+        } else {
+            t
+        }
+    };
     let mut tags = vec![
-        "alpine-vault".to_string(),
+        effective_retention_tag.to_string(),
         os.as_str().to_string(),
         mode_str.to_string(),
     ];
-    let custom_retention_tag = cfg.repository.retention_tag.trim();
-    if !custom_retention_tag.is_empty() && custom_retention_tag != "alpine-vault" {
-        tags.push(custom_retention_tag.to_string());
-    }
     let norm_meta = normalize_posix_path(&cfg.repository.meta_dir);
     if !norm_meta.is_empty() {
         tags.push(format!("meta_dir:{norm_meta}"));
@@ -614,6 +620,15 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
             cfg.cloud.io_timeout_secs,
         ) {
             Ok(mount_token) => {
+                let owner_host =
+                    resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
+                let owner_id = compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
+                check_or_write_mirror_owner(
+                    target_repo,
+                    &owner_id,
+                    cfg.cloud.io_timeout_secs,
+                    false,
+                )?;
                 let mount_check =
                     || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
                 let stats = execute_sync_with_options(
@@ -1184,6 +1199,10 @@ fn execute_backup_stages(
                 cfg.cloud.wait_for_mount_secs,
             )
             .context("stage 6 CloudDrive2 mount health check failed")?;
+            let owner_host = host_id.as_deref().unwrap_or("unknown-host");
+            let owner_id = compute_mirror_owner_id(owner_host, &cfg.repository.local_repo);
+            check_or_write_mirror_owner(target_repo, &owner_id, cfg.cloud.io_timeout_secs, false)
+                .context("stage 6 CloudDrive2 mirror owner check failed")?;
             let mount_check =
                 || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
             execute_sync_with_options(
@@ -1301,6 +1320,7 @@ pub fn run_backup_with_options(
                     source_os: os,
                     storage_mode: cfg.repository.storage_mode,
                     status: "skipped-battery".to_string(),
+                    partial_backup: false,
                     snapshot_id: None,
                     cloud_sync_status: Some("skipped".to_string()),
                     synced_at: None,
@@ -1339,6 +1359,7 @@ pub fn run_backup_with_options(
             source_os: os,
             storage_mode: cfg.repository.storage_mode,
             status: "dry-run".to_string(),
+            partial_backup: false,
             snapshot_id: None,
             cloud_sync_status: None,
             synced_at: None,
@@ -1364,6 +1385,7 @@ pub fn run_backup_with_options(
                 source_os: os,
                 storage_mode: cfg.repository.storage_mode,
                 status,
+                partial_backup: progress.partial_backup,
                 snapshot_id: progress.snapshot_id,
                 cloud_sync_status: progress.cloud_sync_status,
                 synced_at: progress.synced_at,
@@ -1392,6 +1414,7 @@ pub fn run_backup_with_options(
                 source_os: os,
                 storage_mode: cfg.repository.storage_mode,
                 status: "failure".to_string(),
+                partial_backup: progress.partial_backup,
                 snapshot_id: progress.snapshot_id,
                 cloud_sync_status: progress.cloud_sync_status,
                 synced_at: progress.synced_at,
@@ -1456,6 +1479,21 @@ pub fn run_unlock(
     active_restic_repo(runner, cfg).unlock()
 }
 
+/// Standalone recovery for orphaned quiesced services recorded after an interrupted backup
+/// (e.g. SIGKILL / OOM / power loss) or after a partial service restart failure.
+/// Acquires the local exclusive `FileLock` and restarts recorded services in strict reverse order.
+/// Returns `Ok(true)` if orphaned services were recovered, or `Ok(false)` if no state file existed.
+pub fn run_recover_services(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+) -> Result<bool> {
+    let (primary, fallback) = lock_paths(cfg, os);
+    let _file_lock = FileLock::acquire(&primary, &fallback)?;
+    let qstate = quiesced_state_path(cfg);
+    recover_orphaned_quiesced_services(runner, &qstate, cfg.quiesce.command_timeout_secs)
+}
+
 /// Runs standalone CloudDrive2 incremental sync (`local-mirror` mode only).
 /// Acquires the exclusive `FileLock` and macOS caffeinate guard when `!dry_run` so manual
 /// `sync` cannot race with a concurrent `backup`/`prune`.
@@ -1489,6 +1527,9 @@ pub fn run_sync(
 
     let mount_root = Path::new(&cfg.cloud.mount_root);
     let target_repo = Path::new(&cfg.cloud.target_repo);
+    let owner_host =
+        resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
+    let owner_id = compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
     let sync_res: Result<SyncStats> = (|| {
         let mount_token = verify_cloud_mount_health_with_wait(
             runner,
@@ -1500,6 +1541,7 @@ pub fn run_sync(
             cfg.cloud.io_timeout_secs,
             cfg.cloud.wait_for_mount_secs,
         )?;
+        check_or_write_mirror_owner(target_repo, &owner_id, cfg.cloud.io_timeout_secs, dry_run)?;
         let mount_check = || assert_mount_still_alive(&mount_token, os, cfg.cloud.io_timeout_secs);
         execute_sync_with_options(
             Path::new(&cfg.repository.local_repo),
@@ -1529,10 +1571,10 @@ pub fn run_sync(
                             Some("failure") | Some("skipped")
                         );
                         if can_update {
-                            existing.status = if existing.warnings.is_empty() {
-                                "success".to_string()
-                            } else {
+                            existing.status = if existing.partial_backup {
                                 "partial_success".to_string()
+                            } else {
+                                "success".to_string()
                             };
                             existing.cloud_sync_status = Some("success".to_string());
                             existing.synced_at = Some(now.clone());
@@ -1551,6 +1593,7 @@ pub fn run_sync(
                     source_os: os,
                     storage_mode: cfg.repository.storage_mode,
                     status: "success".to_string(),
+                    partial_backup: false,
                     snapshot_id: None,
                     cloud_sync_status: Some("success".to_string()),
                     synced_at: Some(now),
@@ -1580,6 +1623,7 @@ pub fn run_sync(
                     source_os: os,
                     storage_mode: cfg.repository.storage_mode,
                     status: "failure".to_string(),
+                    partial_backup: false,
                     snapshot_id: None,
                     cloud_sync_status: Some("failure".to_string()),
                     synced_at: None,
@@ -1693,6 +1737,12 @@ pub fn run_list(
         bail!("restic binary not found in PATH");
     }
 
+    let cloud_timeout = if cfg.repository.restic_timeout_secs > 0 {
+        cfg.repository.restic_timeout_secs
+    } else {
+        cfg.cloud.io_timeout_secs.max(120)
+    };
+
     if cloud {
         if !cfg.cloud.enabled {
             bail!("cannot list cloud snapshots because cloud.enabled = false");
@@ -1714,7 +1764,7 @@ pub fn run_list(
         )
         .with_no_cache(true)
         .with_no_lock(true)
-        .with_timeout_secs(optional_restic_timeout(cfg));
+        .with_timeout_secs(Some(cloud_timeout));
         return cloud_repo.snapshots();
     }
 
@@ -1730,6 +1780,7 @@ pub fn run_list(
         )?;
         return active_restic_repo(runner, cfg)
             .with_no_lock(true)
+            .with_timeout_secs(Some(cloud_timeout))
             .snapshots();
     }
 
@@ -2771,6 +2822,7 @@ mod tests {
             source_os: TargetOs::Other,
             storage_mode: StorageMode::LocalMirror,
             status: "failure".into(),
+            partial_backup: false,
             snapshot_id: Some("snap_s5".into()),
             cloud_sync_status: None,
             synced_at: None,
@@ -2800,10 +2852,11 @@ mod tests {
                     .contains(&("ALPINE_VAULT_COMMAND".to_string(), "sync".to_string()))
         }));
 
-        // Recovering a Stage 6 failure that had Stage 4 warnings sets status = "partial_success"
+        // Recovering a Stage 6 failure that had Stage 4 partial backup (exit 3) sets status = "partial_success"
         let s6_partial_fail = LastRunReport {
+            partial_backup: true,
             cloud_sync_status: Some("failure".into()),
-            warnings: vec!["skipped socket".into()],
+            warnings: vec!["restic backup exited with code 3: skipped socket".into()],
             ..stage5_fail_report
         };
         write_last_run_report(&sync_cfg, &s6_partial_fail);
@@ -2967,5 +3020,178 @@ mod tests {
             "expected hot-volume warning in {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn test_retention_tag_isolation_sync_status_and_cloud_list_fallback_timeout() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. N2: build_backup_tags with custom retention_tag = "media" MUST NOT emit "alpine-vault",
+        //    whereas empty retention_tag emits "alpine-vault".
+        let mut cfg_default = build_local_mirror_config(&tmp);
+        cfg_default.repository.retention_tag = String::new();
+        let default_tags = build_backup_tags(&cfg_default, TargetOs::Alpine);
+        assert!(default_tags.contains(&"alpine-vault".to_string()));
+
+        let mut cfg_media = cfg_default.clone();
+        cfg_media.repository.retention_tag = "media".to_string();
+        let media_tags = build_backup_tags(&cfg_media, TargetOs::Alpine);
+        assert!(media_tags.contains(&"media".to_string()));
+        assert!(
+            !media_tags.contains(&"alpine-vault".to_string()),
+            "custom retention_tag must not also emit 'alpine-vault': {media_tags:?}"
+        );
+
+        // 2. N3: Clean exit-0 backup with informational warnings that fails Stage 6 and later
+        //    recovers via run_sync gets status == "success" (and doctor last_run check ok == true),
+        //    while an actual exit-3 partial backup stays status == "partial_success".
+        let mut cfg_info = build_local_mirror_config(&tmp);
+        cfg_info.quiesce.stop_docker_containers.clear();
+        cfg_info.quiesce.db_dumps.clear();
+        cfg_info.backup.export_docker_volumes = ExportVolumesMode::Never;
+        let saved_mount = cfg_info.cloud.mount_root.clone();
+        let saved_target = cfg_info.cloud.target_repo.clone();
+        // Force Stage 6 failure via offline mount
+        cfg_info.cloud.mount_root = tmp.path().join("offline_n3").to_string_lossy().to_string();
+        cfg_info.cloud.target_repo = tmp
+            .path()
+            .join("offline_n3")
+            .join("repo")
+            .to_string_lossy()
+            .to_string();
+
+        let inspect_json = r#"[{
+            "Name": "/web",
+            "Config": { "Image": "nginx:alpine" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+                { "Type": "bind", "Source": "/srv/uncovered_n3", "Destination": "/data", "RW": true }
+            ],
+            "NetworkSettings": { "Networks": {} }
+        }]"#;
+        let mock_info = MockRunner::new();
+        mock_info.allow_bin("restic");
+        mock_info.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_info.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock_info.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
+        mock_info.push_response("docker inspect cid1", CommandOutput::ok(inspect_json));
+        mock_info.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"clean_warn_01\"}\n"),
+        );
+        assert!(run_backup(&mock_info, &cfg_info, TargetOs::Other, false, false).is_err());
+
+        let lr_failed: LastRunReport =
+            serde_json::from_str(&fs::read_to_string(last_run_path(&cfg_info)).unwrap()).unwrap();
+        assert_eq!(lr_failed.status, "failure");
+        assert!(!lr_failed.partial_backup, "exit-0 backup must have partial_backup == false");
+        assert!(
+            lr_failed.warnings.iter().any(|w| w.contains("/srv/uncovered_n3")),
+            "informational warning should be recorded"
+        );
+
+        // Recover via run_sync -> status MUST become "success", NOT "partial_success"!
+        cfg_info.cloud.mount_root = saved_mount.clone();
+        cfg_info.cloud.target_repo = saved_target.clone();
+        run_sync(&mock_info, &cfg_info, TargetOs::Other, false, false, false)
+            .expect("run_sync recovery should succeed");
+        let lr_synced: LastRunReport =
+            serde_json::from_str(&fs::read_to_string(last_run_path(&cfg_info)).unwrap()).unwrap();
+        assert_eq!(
+            lr_synced.status, "success",
+            "informational warnings on an exit-0 backup must NOT turn run_sync into partial_success"
+        );
+        assert!(!lr_synced.partial_backup);
+        assert!(!lr_synced.warnings.is_empty());
+
+        // Verify doctor reports last_run ok == true for this recovered report!
+        let cfg_file = tmp.path().join("n3_doctor.toml");
+        let toml_path = |s: &str| s.replace('\\', "/");
+        fs::write(
+            &cfg_file,
+            format!(
+                r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+                toml_path(&cfg_info.backup.include_paths[0]),
+                toml_path(&cfg_info.repository.local_repo),
+                toml_path(&cfg_info.repository.meta_dir),
+                toml_path(&cfg_info.repository.password_file),
+            ),
+        )
+        .unwrap();
+        let doc_mock = MockRunner::new();
+        doc_mock.allow_bin("restic");
+        doc_mock.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+        doc_mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        doc_mock.push_response("restic snapshots --json", CommandOutput::ok("[]"));
+        let doc_checks = crate::doctor::run_doctor(&doc_mock, &cfg_file, TargetOs::Other);
+        let lr_check = doc_checks.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(
+            lr_check.ok,
+            "doctor last_run check must pass after recovering clean exit-0 backup with informational warnings: {}",
+            lr_check.detail
+        );
+
+        // Actual exit-3 partial backup failing Stage 6 and recovering via run_sync stays partial_success
+        cfg_info.cloud.mount_root = tmp.path().join("offline_n3b").to_string_lossy().to_string();
+        cfg_info.cloud.target_repo = tmp
+            .path()
+            .join("offline_n3b")
+            .join("repo")
+            .to_string_lossy()
+            .to_string();
+        let mock_partial = MockRunner::new();
+        mock_partial.allow_bin("restic");
+        mock_partial.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_partial.push_response("docker info", CommandOutput::err(1, "no docker"));
+        mock_partial.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: r#"{"message_type":"summary","snapshot_id":"part_s6_01"}"#.to_string(),
+                stderr: "unreadable file".to_string(),
+            },
+        );
+        assert!(run_backup(&mock_partial, &cfg_info, TargetOs::Other, false, false).is_err());
+        cfg_info.cloud.mount_root = saved_mount;
+        cfg_info.cloud.target_repo = saved_target;
+        run_sync(&mock_partial, &cfg_info, TargetOs::Other, false, false, false)
+            .expect("run_sync recovery for exit-3 backup should succeed");
+        let lr_partial_synced: LastRunReport =
+            serde_json::from_str(&fs::read_to_string(last_run_path(&cfg_info)).unwrap()).unwrap();
+        assert_eq!(lr_partial_synced.status, "partial_success");
+        assert!(lr_partial_synced.partial_backup);
+
+        // 3. N7: run_list --cloud and DirectCloud apply fallback timeout io_timeout_secs.max(120)
+        //    when restic_timeout_secs == 0.
+        let mut list_cfg = build_local_mirror_config(&tmp);
+        list_cfg.repository.restic_timeout_secs = 0;
+        list_cfg.cloud.io_timeout_secs = 60;
+        let list_mock = MockRunner::new();
+        list_mock.allow_bin("restic");
+        list_mock.push_response(
+            "restic --no-cache --no-lock snapshots --json",
+            CommandOutput::ok("[]\n"),
+        );
+        run_list(&list_mock, &list_cfg, TargetOs::Other, true).unwrap();
+        assert_eq!(list_mock.calls()[0].timeout_secs, Some(120));
+
+        list_cfg.repository.storage_mode = StorageMode::DirectCloud;
+        list_mock.push_response("restic --no-lock snapshots --json", CommandOutput::ok("[]\n"));
+        run_list(&list_mock, &list_cfg, TargetOs::Other, false).unwrap();
+        assert_eq!(list_mock.calls()[1].timeout_secs, Some(120));
     }
 }

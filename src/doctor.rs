@@ -711,7 +711,7 @@ pub fn run_doctor(
         if let Some(last_check) = checks.last_mut() {
             last_check.ok = false;
             last_check.detail = format!(
-                "{}; ORPHANED QUIESCED SERVICES DETECTED at '{}': a prior run was killed while services were stopped (run 'alpine-vault backup' to auto-recover or restart services manually)",
+                "{}; ORPHANED QUIESCED SERVICES DETECTED at '{}': a prior run was killed while services were stopped (run 'alpine-vault recover-services' to auto-recover or restart services manually)",
                 last_check.detail,
                 qstate_path.display()
             );
@@ -1030,6 +1030,7 @@ enabled = false
             source_os: TargetOs::Other,
             storage_mode: StorageMode::LocalMirror,
             status: status.to_string(),
+            partial_backup: status == "partial_success",
             snapshot_id: Some("abcd1234".to_string()),
             cloud_sync_status: Some("skipped".to_string()),
             synced_at: None,
@@ -1320,5 +1321,6 @@ defer_delete = true
             last_run_check.detail
         );
         assert!(last_run_check.detail.contains("ORPHANED QUIESCED SERVICES"));
+        assert!(last_run_check.detail.contains("alpine-vault recover-services"));
     }
 }
