@@ -299,6 +299,10 @@ pub(crate) fn build_backup_tags(cfg: &Config, os: TargetOs) -> Vec<String> {
         os.as_str().to_string(),
         mode_str.to_string(),
     ];
+    let custom_retention_tag = cfg.repository.retention_tag.trim();
+    if !custom_retention_tag.is_empty() && custom_retention_tag != "alpine-vault" {
+        tags.push(custom_retention_tag.to_string());
+    }
     let norm_meta = normalize_posix_path(&cfg.repository.meta_dir);
     if !norm_meta.is_empty() {
         tags.push(format!("meta_dir:{norm_meta}"));
@@ -791,7 +795,7 @@ fn execute_backup_stages(
         &cfg.quiesce.db_dumps,
         DumpTiming::BeforeStop,
         &db_dumps_dir,
-        cfg.quiesce.command_timeout_secs,
+        cfg.quiesce.dump_timeout_secs,
     )
     .context("before_stop db_dumps failed")?;
     tighten_meta_permissions(meta_dir);
@@ -855,7 +859,7 @@ fn execute_backup_stages(
         &cfg.quiesce.db_dumps,
         DumpTiming::WhileStopped,
         &db_dumps_dir,
-        cfg.quiesce.command_timeout_secs,
+        cfg.quiesce.dump_timeout_secs,
     )
     .context("while_stopped db_dumps failed")?;
     dump_files.extend(while_stopped_dumps);
@@ -1009,10 +1013,15 @@ fn execute_backup_stages(
             "skipping restic forget --prune in Stage 5"
         );
     } else {
+        let retention_tag = {
+            let trimmed = cfg.repository.retention_tag.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
         repo.forget_and_prune(
             &cfg.repository.retention,
             &cfg.repository.prune_max_unused,
             host_id.as_deref(),
+            retention_tag,
         )
         .context("stage 5 (restic forget --prune) failed")?;
     }
@@ -1671,6 +1680,7 @@ mod tests {
                 check_after_backup: true,
                 state_file: String::new(),
                 host_id: String::new(),
+                retention_tag: String::new(),
                 restic_timeout_secs: 0,
                 retention: RetentionConfig::default(),
             },
@@ -1694,6 +1704,7 @@ mod tests {
                 stop_brew_services: vec![],
                 stop_docker_containers: vec!["app-db".to_string()],
                 command_timeout_secs: 300,
+                dump_timeout_secs: 1800,
                 docker_stop_timeout_secs: 60,
                 volume_export_timeout_secs: 1800,
                 db_dumps: vec![

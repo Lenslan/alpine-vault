@@ -99,10 +99,14 @@ pub struct VerifyDiff {
 
 impl VerifyDiff {
     pub fn is_clean(&self) -> bool {
+        self.is_clean_with_defer_delete(false)
+    }
+
+    pub fn is_clean_with_defer_delete(&self, defer_delete: bool) -> bool {
         self.missing_on_remote.is_empty()
             && self.size_mismatched.is_empty()
             && self.hash_mismatched.is_empty()
-            && self.extra_on_remote.is_empty()
+            && (defer_delete || self.extra_on_remote.is_empty())
     }
 }
 
@@ -193,6 +197,56 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
     false
 }
 
+/// Returns a deterministic per-host fixed probe filename `.alpine-vault-probe-<host_hash8>`
+/// so multiple hosts sharing a cloud drive do not collide on the same filename, while each host
+/// still overwrites one fixed file (zero recycle-bin churn).
+fn host_probe_filename() -> String {
+    let mut hasher = Sha256::new();
+    for key in ["HOSTNAME", "COMPUTERNAME", "USER", "USERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                hasher.update(key.as_bytes());
+                hasher.update(b"=");
+                hasher.update(trimmed.as_bytes());
+                hasher.update(b"\n");
+            }
+        }
+    }
+    hasher.update(b"alpine-vault-host-probe-v1");
+    let digest = hasher.finalize();
+    let mut hash8 = String::with_capacity(8);
+    for b in &digest[..4] {
+        let _ = write!(&mut hash8, "{b:02x}");
+    }
+    format!("{PROBE_PREFIX}-{hash8}")
+}
+
+/// Checks whether a mount-table matcher accepts either the raw `mount_root` path OR its
+/// canonicalized target (computed inside a watchdog timeout so symlinked mountpoints such as
+/// macOS `/tmp/...` -> `/private/tmp/...` match without risking an unbounded FUSE hang).
+fn mount_table_matches_path<F>(mount_root: &Path, timeout_secs: u64, mut matcher: F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    let raw_str = mount_root.to_string_lossy();
+    if matcher(&raw_str) {
+        return true;
+    }
+    let owned = mount_root.to_path_buf();
+    if let Ok(canon) = run_with_timeout(
+        timeout_secs,
+        "CloudDrive2 mount_root canonicalization",
+        move || fs::canonicalize(&owned).map_err(anyhow::Error::new),
+    ) {
+        let canon_str = canon.to_string_lossy();
+        if canon_str != raw_str && matcher(&canon_str) {
+            return true;
+        }
+    }
+    false
+}
+
 fn probe_cloud_mount_io(
     mount_root: &Path,
     target_repo: &Path,
@@ -266,10 +320,11 @@ fn probe_cloud_mount_io(
         return Ok(token);
     }
 
-    // P2-2: Overwrite a single fixed probe file `.alpine-vault-probe` (without deleting it
-    // every run) so CloudDrive2/BaiduNetdisk recycle bins are never spammed and transient
-    // FUSE unlink EBUSY errors are avoided. `.alpine-vault-probe*` is ignored during scans.
-    let probe_path = target_repo.join(PROBE_PREFIX);
+    // P1-1b / P2-2: Overwrite a single per-host fixed probe file `.alpine-vault-probe-<hash8>`
+    // (without deleting it every run) so multiple hosts do not collide, CloudDrive2/BaiduNetdisk
+    // recycle bins are never spammed, and transient FUSE unlink EBUSY errors are avoided.
+    // `.alpine-vault-probe*` is ignored during scans.
+    let probe_path = target_repo.join(host_probe_filename());
     let pid = std::process::id();
     let payload = format!("alpine-vault-probe-pid-{pid}\n");
 
@@ -349,11 +404,12 @@ pub fn verify_cloud_mount_health(
     io_timeout_secs: u64,
 ) -> Result<MountToken> {
     let timeout_secs = io_timeout_secs.max(1);
-    let mount_root_str = mount_root.to_string_lossy();
     if os.is_linux() {
         let content = fs::read_to_string("/proc/mounts")
             .context("failed to read /proc/mounts while verifying CloudDrive2 mount")?;
-        if !is_mounted_in_proc_mounts(&content, &mount_root_str) {
+        if !mount_table_matches_path(mount_root, timeout_secs, |p| {
+            is_mounted_in_proc_mounts(&content, p)
+        }) {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in /proc/mounts); refusing to access local root disk",
                 mount_root.display()
@@ -370,7 +426,9 @@ pub fn verify_cloud_mount_health(
                 out.stderr.trim()
             );
         }
-        if !is_mounted_in_macos_mount_output(&out.stdout, &mount_root_str) {
+        if !mount_table_matches_path(mount_root, timeout_secs, |p| {
+            is_mounted_in_macos_mount_output(&out.stdout, p)
+        }) {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in `mount` output); refusing to access local root disk",
                 mount_root.display()
@@ -521,8 +579,9 @@ pub fn assert_mount_still_alive(
         let content = fs::read_to_string("/proc/mounts").context(
             "failed to read /proc/mounts while verifying CloudDrive2 mount is still alive",
         )?;
-        let mount_root_str = token.mount_root.to_string_lossy();
-        if !is_mounted_in_proc_mounts(&content, &mount_root_str) {
+        if !mount_table_matches_path(&token.mount_root, io_timeout_secs.max(1), |p| {
+            is_mounted_in_proc_mounts(&content, p)
+        }) {
             bail!(
                 "CloudDrive2 mount at '{}' disappeared from /proc/mounts mid-sync; aborting immediately to protect local disk",
                 token.mount_root.display()
@@ -577,13 +636,18 @@ fn is_protected_repo_file(rel: &str) -> bool {
     rel == "config" || rel.starts_with("keys/")
 }
 
-fn read_dir_with_retry(dir: &Path) -> Result<Vec<fs::DirEntry>> {
-    const MAX_ATTEMPTS: u32 = 3;
+fn read_dir_with_retry(
+    dir: &Path,
+    progress: &AtomicU64,
+    started: Instant,
+) -> Result<Vec<fs::DirEntry>> {
+    const MAX_ATTEMPTS: u32 = 5;
     let mut last_err = None;
     for attempt in 1..=MAX_ATTEMPTS {
         if crate::lock::is_shutdown_requested() {
             bail!("repository scan interrupted by termination signal");
         }
+        progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         match fs::read_dir(dir) {
             Ok(iter) => {
                 let mut entries = Vec::new();
@@ -623,7 +687,17 @@ fn read_dir_with_retry(dir: &Path) -> Result<Vec<fs::DirEntry>> {
             }
         }
         if attempt < MAX_ATTEMPTS {
-            std::thread::sleep(Duration::from_millis(250 * (1u64 << (attempt - 1))));
+            // Exponential backoff: 500ms, 1000ms, 2000ms, 4000ms, keeping heartbeat fresh.
+            let mut wait = Duration::from_millis(500u64 << (attempt - 1));
+            while !wait.is_zero() {
+                if crate::lock::is_shutdown_requested() {
+                    bail!("repository scan interrupted by termination signal");
+                }
+                let step = wait.min(Duration::from_millis(250));
+                std::thread::sleep(step);
+                progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                wait = wait.saturating_sub(step);
+            }
         }
     }
     let err = last_err.unwrap_or_else(|| io::Error::other("unknown read_dir failure"));
@@ -643,7 +717,7 @@ fn scan_repo_files_recursive_with_progress(
         if crate::lock::is_shutdown_requested() {
             bail!("repository scan interrupted by termination signal");
         }
-        let entries = read_dir_with_retry(&dir)?;
+        let entries = read_dir_with_retry(&dir, progress, started)?;
         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         for entry in entries {
@@ -833,6 +907,21 @@ fn plan_sync_internal(
         }
     }
 
+    // P1-1a: Guard against accidentally wiping all cloud snapshots when `local_repo/snapshots/`
+    // is empty (e.g. accidental deletion of local snapshots while `config` remained intact).
+    let local_has_snapshots = local_files.keys().any(|k| k.starts_with("snapshots/"));
+    let remote_snapshot_count = remote_files
+        .keys()
+        .filter(|k| k.starts_with("snapshots/"))
+        .count();
+    if !local_has_snapshots && remote_snapshot_count > 0 {
+        bail!(
+            "refusing to sync local repository '{}' (0 snapshots) onto remote repository '{}' ({remote_snapshot_count} snapshot(s)): refusing to delete all cloud snapshots",
+            local_repo.display(),
+            remote_repo.display()
+        );
+    }
+
     let mut plan = SyncPlan::default();
 
     for (rel, &local_size) in &local_files {
@@ -845,12 +934,14 @@ fn plan_sync_internal(
                     let local_path = join_rel_posix(local_repo, rel);
                     let remote_path = join_rel_posix(remote_repo, rel);
                     let local_digest = sha256_file(&local_path)?;
+                    // P0-5: Use progress-heartbeat watchdog instead of fixed total timeout so
+                    // slow 64–128 MiB packs on throttled BaiduNetdisk never falsely time out
+                    // while actively making read progress.
                     let remote_digest = if let Some(timeout_secs) = io_timeout_secs {
-                        let remote_path_owned = remote_path.clone();
-                        run_with_timeout(
+                        sha256_file_with_watchdog(
+                            &remote_path,
                             timeout_secs,
                             &format!("FUSE remote SHA-256 verification '{rel}'"),
-                            move || sha256_file(&remote_path_owned),
                         )?
                     } else {
                         sha256_file(&remote_path)?
@@ -1176,12 +1267,22 @@ where
 }
 
 /// Computes the effective flush/sync/close watchdog timeout for a file of `expected_len` bytes,
-/// allowing at least `expected_len / 256 KiB` seconds (and at least `io_timeout_secs`) so slow
-/// 1–2 MB/s residential uplinks flushing 64–128 MiB packs are not falsely aborted during
-/// `sync_all()` / `close()`.
-fn effective_flush_timeout_secs(io_timeout_secs: u64, expected_len: u64) -> u64 {
+/// using a worst-case flush rate of `min(bandwidth_bytes_per_sec, 256 KiB/s)` (or `256 KiB/s`
+/// when unthrottled) and at least `io_timeout_secs`, so slow uplinks or low sub-256 KiB/s
+/// `bandwidth_limit_kbps` settings flushing 64–128 MiB packs do not trigger false `FatalStall`
+/// aborts during `sync_all()` / `close()`.
+fn effective_flush_timeout_secs(
+    io_timeout_secs: u64,
+    expected_len: u64,
+    bandwidth_bytes_per_sec: Option<f64>,
+) -> u64 {
     let base = io_timeout_secs.max(1);
-    let size_secs = expected_len / (256 * 1024);
+    let default_rate = 256.0 * 1024.0;
+    let worst_case_rate = bandwidth_bytes_per_sec
+        .filter(|&r| r > 0.0)
+        .map(|r| r.min(default_rate))
+        .unwrap_or(default_rate);
+    let size_secs = ((expected_len as f64) / worst_case_rate).ceil() as u64;
     base.max(size_secs)
 }
 
@@ -1199,7 +1300,8 @@ fn copy_and_verify_file_with_watchdog(
 ) -> std::result::Result<u64, UploadErr> {
     let expected_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
     let stream_timeout_secs = io_timeout_secs.max(1);
-    let flush_timeout_secs = effective_flush_timeout_secs(stream_timeout_secs, expected_len);
+    let flush_timeout_secs =
+        effective_flush_timeout_secs(stream_timeout_secs, expected_len, bandwidth_bytes_per_sec);
     let start = Instant::now();
     let last_progress_ms = Arc::new(AtomicU64::new(0));
     let progress_worker = Arc::clone(&last_progress_ms);
@@ -1525,7 +1627,17 @@ where
                         deleted = true;
                         break;
                     }
+                    Err(err) if err.to_string().contains("timed out") => {
+                        // P2-2c: Treat FUSE delete timeout as a FatalStall — abort immediately
+                        // instead of spawning `max_retries` hung kernel threads.
+                        return Err(err.context(format!(
+                            "fatal FUSE stall while deleting stale remote file '{rel}'; aborting sync immediately to avoid stacking hung FUSE delete threads"
+                        )));
+                    }
                     Err(err) => {
+                        if crate::lock::is_shutdown_requested() {
+                            return Err(err);
+                        }
                         warn!(
                             file = %rel,
                             attempt,
@@ -1834,6 +1946,7 @@ mod tests {
             bandwidth_limit_mbps: 0,
             max_retries: 3,
             retry_base_delay_secs: 1,
+            defer_delete: false,
             ..Default::default()
         };
 
@@ -1886,7 +1999,10 @@ mod tests {
         write_file(remote.path(), "config", b"same");
         write_file(remote.path(), "snapshots/stale", b"old");
 
-        let cfg = CloudConfig::default();
+        let cfg = CloudConfig {
+            defer_delete: false,
+            ..Default::default()
+        };
         let stats = execute_sync(local.path(), remote.path(), &cfg, true).unwrap();
 
         assert_eq!(stats.uploaded_files, 2);
@@ -1928,6 +2044,7 @@ mod tests {
             bandwidth_limit_mbps: 0,
             max_retries: 3,
             retry_base_delay_secs: 5,
+            defer_delete: false,
             ..Default::default()
         };
 
@@ -2145,13 +2262,15 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         .unwrap();
         assert!(target_repo.is_dir());
 
-        // Single fixed probe file exists (not PID-suffixed churn) and is ignored by repo scans
+        // Single per-host fixed probe file exists (not PID-suffixed churn) and is ignored by repo scans
+        let expected_probe = host_probe_filename();
+        assert!(expected_probe.starts_with(".alpine-vault-probe-"));
         let remaining: Vec<_> = fs::read_dir(&target_repo)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(remaining, vec![PROBE_PREFIX.to_string()]);
+        assert_eq!(remaining, vec![expected_probe]);
         assert!(scan_repo_files(&target_repo).unwrap().is_empty());
 
         // Unmounted mount_root must fail
@@ -2199,6 +2318,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
 
         // Also verify non-restic files at remote root are never scheduled in Batch 4
         write_file(local.path(), "config", b"remote-config");
+        write_file(local.path(), "snapshots/snap-2", b"new-snap-data");
         write_file(remote.path(), "README.txt", b"do-not-delete");
         let plan = plan_sync(local.path(), remote.path()).unwrap();
         assert!(!plan.batch4_delete.contains(&"README.txt".to_string()));
@@ -2528,6 +2648,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             verify_mode: VerifyMode::Size,
             max_retries: 3,
             retry_base_delay_secs: 0,
+            defer_delete: false,
             ..Default::default()
         };
 
@@ -2738,8 +2859,8 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         );
 
         // Verify flush timeout scales up dynamically for large packs (e.g. 64 MiB -> 256s > 60s)
-        assert_eq!(effective_flush_timeout_secs(60, 1024), 60);
-        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024), 256);
+        assert_eq!(effective_flush_timeout_secs(60, 1024, None), 60);
+        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024, None), 256);
     }
 
     #[test]
@@ -2814,10 +2935,13 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        let expected_probe = host_probe_filename();
+        assert!(expected_probe.starts_with(".alpine-vault-probe-"));
+        assert_eq!(expected_probe.len(), PROBE_PREFIX.len() + 1 + 8);
         assert_eq!(
             entries,
-            vec![".alpine-vault-probe".to_string()],
-            "write probe must overwrite single fixed file '.alpine-vault-probe'"
+            vec![expected_probe.clone()],
+            "write probe must overwrite single per-host fixed file '{expected_probe}'"
         );
         // Probe file is ignored by repo scanning and sync planning
         assert!(scan_repo_files(&target_repo).unwrap().is_empty());
@@ -2836,5 +2960,99 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         .unwrap();
         assert!(target_repo_no_probe.is_dir());
         assert_eq!(fs::read_dir(&target_repo_no_probe).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_plan_sync_refuses_to_wipe_cloud_snapshots_when_local_snapshots_empty() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        // Local repo still has matching `config` & `keys/` but ZERO snapshots (e.g. accidental local wipe)
+        write_file(local.path(), "config", b"same-repo-config-v2");
+        write_file(local.path(), "keys/k1", b"key-json");
+
+        // Remote repo has the same `config` plus historical snapshots
+        write_file(remote.path(), "config", b"same-repo-config-v2");
+        write_file(remote.path(), "keys/k1", b"key-json");
+        write_file(remote.path(), "snapshots/snap-historical-1", b"snap-1");
+        write_file(remote.path(), "snapshots/snap-historical-2", b"snap-2");
+        write_file(remote.path(), "data/00/pack-1", b"pack-1");
+
+        let err = plan_sync(local.path(), remote.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("0 snapshots") && msg.contains("2 snapshot(s)"),
+            "expected snapshot-wipe guard error, got: {msg}"
+        );
+
+        let cfg = CloudConfig {
+            defer_delete: false,
+            ..Default::default()
+        };
+        let sync_err = execute_sync(local.path(), remote.path(), &cfg, false).unwrap_err();
+        assert!(sync_err.to_string().contains("0 snapshots"));
+
+        // Historical remote snapshots must remain untouched
+        assert!(join_rel_posix(remote.path(), "snapshots/snap-historical-1").exists());
+        assert!(join_rel_posix(remote.path(), "snapshots/snap-historical-2").exists());
+        assert!(join_rel_posix(remote.path(), "data/00/pack-1").exists());
+    }
+
+    #[test]
+    fn test_verify_diff_is_clean_with_defer_delete() {
+        let clean = VerifyDiff::default();
+        assert!(clean.is_clean());
+        assert!(clean.is_clean_with_defer_delete(false));
+        assert!(clean.is_clean_with_defer_delete(true));
+
+        // Only extra_on_remote present -> dirty when defer_delete=false, clean when defer_delete=true
+        let deferred_only = VerifyDiff {
+            extra_on_remote: vec!["snapshots/old-snap".to_string(), "data/ff/old-pack".to_string()],
+            ..VerifyDiff::default()
+        };
+        assert!(!deferred_only.is_clean());
+        assert!(!deferred_only.is_clean_with_defer_delete(false));
+        assert!(deferred_only.is_clean_with_defer_delete(true));
+
+        // Any missing, size mismatch, or hash mismatch MUST be dirty even when defer_delete=true
+        let missing = VerifyDiff {
+            missing_on_remote: vec!["snapshots/s1".to_string()],
+            ..VerifyDiff::default()
+        };
+        assert!(!missing.is_clean_with_defer_delete(true));
+
+        let size_bad = VerifyDiff {
+            size_mismatched: vec!["data/00/pack1".to_string()],
+            ..VerifyDiff::default()
+        };
+        assert!(!size_bad.is_clean_with_defer_delete(true));
+
+        let hash_bad = VerifyDiff {
+            hash_mismatched: vec!["data/00/pack1".to_string()],
+            ..VerifyDiff::default()
+        };
+        assert!(!hash_bad.is_clean_with_defer_delete(true));
+    }
+
+    #[test]
+    fn test_effective_flush_timeout_scales_with_low_bandwidth_limit() {
+        let pack_64_mib = 64 * 1024 * 1024;
+        // Unthrottled uses 256 KiB/s floor -> 256s
+        assert_eq!(effective_flush_timeout_secs(60, pack_64_mib, None), 256);
+        // Fast throttle (> 256 KiB/s, e.g. 10 MiB/s) still uses conservative 256 KiB/s floor -> 256s
+        assert_eq!(
+            effective_flush_timeout_secs(60, pack_64_mib, Some(10.0 * 1024.0 * 1024.0)),
+            256
+        );
+        // Low throttle (e.g. bandwidth_limit_kbps = 100 -> 100 KiB/s) scales proportionally -> ceil(65536 / 100) = 656s
+        assert_eq!(
+            effective_flush_timeout_secs(60, pack_64_mib, Some(100.0 * 1024.0)),
+            656
+        );
+        // Very small file never drops below io_timeout_secs
+        assert_eq!(
+            effective_flush_timeout_secs(60, 4096, Some(100.0 * 1024.0)),
+            60
+        );
     }
 }

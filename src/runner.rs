@@ -3,8 +3,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,23 +143,38 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct RealRunner;
 
-fn is_priority_json_line(line: &[u8]) -> bool {
+fn is_summary_json_line(line: &[u8]) -> bool {
     let s = String::from_utf8_lossy(line);
-    s.contains("\"message_type\":\"summary\"")
-        || s.contains("\"message_type\":\"error\"")
-        || s.contains("\"message_type\": \"summary\"")
-        || s.contains("\"message_type\": \"error\"")
+    s.contains("\"message_type\":\"summary\"") || s.contains("\"message_type\": \"summary\"")
+}
+
+fn is_error_json_line(line: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(line);
+    s.contains("\"message_type\":\"error\"") || s.contains("\"message_type\": \"error\"")
+}
+
+fn append_bounded(buf: &mut Vec<u8>, line: &[u8], limit: usize) {
+    if buf.len() < limit {
+        let remaining = limit - buf.len();
+        if line.len() <= remaining {
+            buf.extend_from_slice(line);
+        } else {
+            buf.extend_from_slice(&line[..remaining]);
+        }
+    }
 }
 
 /// Reads stdout line-by-line while capping RAM usage:
-/// - Retains ALL lines containing `"message_type":"summary"` or `"message_type":"error"`
-///   up to `limit` bytes total.
+/// - Retains `"message_type":"summary"` lines in their own dedicated buffer up to `limit` bytes
+///   so even massive floods of `"message_type":"error"` lines can never evict or drop the summary.
+/// - Retains `"message_type":"error"` lines in a separate buffer up to `limit` bytes.
 /// - Retains a rolling tail buffer of recent non-priority lines capped at `limit` bytes.
 /// - Always drains the underlying reader to EOF so child processes never stall on a full pipe.
 fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut buf_reader = BufReader::new(reader);
     let mut line_buf = Vec::new();
-    let mut priority = Vec::new();
+    let mut summary = Vec::new();
+    let mut errors = Vec::new();
     let mut tail: VecDeque<Vec<u8>> = VecDeque::new();
     let mut tail_bytes: usize = 0;
 
@@ -173,15 +188,10 @@ fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<
             continue;
         }
 
-        if is_priority_json_line(&line_buf) {
-            if priority.len() < limit {
-                let remaining = limit - priority.len();
-                if line_buf.len() <= remaining {
-                    priority.extend_from_slice(&line_buf);
-                } else {
-                    priority.extend_from_slice(&line_buf[..remaining]);
-                }
-            }
+        if is_summary_json_line(&line_buf) {
+            append_bounded(&mut summary, &line_buf, limit);
+        } else if is_error_json_line(&line_buf) {
+            append_bounded(&mut errors, &line_buf, limit);
         } else if line_buf.len() >= limit {
             tail.clear();
             let start = line_buf.len() - limit;
@@ -201,15 +211,21 @@ fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<
         }
     }
 
-    let mut out = Vec::with_capacity(tail_bytes + priority.len() + 1);
+    let mut out = Vec::with_capacity(tail_bytes + errors.len() + summary.len() + 2);
     for chunk in tail {
         out.extend_from_slice(&chunk);
     }
-    if !priority.is_empty() {
+    if !errors.is_empty() {
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
         }
-        out.extend_from_slice(&priority);
+        out.extend_from_slice(&errors);
+    }
+    if !summary.is_empty() {
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&summary);
     }
     Ok(out)
 }
@@ -273,38 +289,64 @@ fn read_bounded_stderr<R: Read>(
     Ok(Vec::from(tail))
 }
 
+const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn spawn_stdout_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_stdout_bytes: Option<usize>,
-) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
-    match max_stdout_bytes {
-        None => pipe.map(|mut reader| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                reader.read_to_end(&mut buf)?;
-                Ok(buf)
-            })
-        }),
-        Some(limit) => pipe.map(|reader| thread::spawn(move || read_bounded_stdout(reader, limit))),
-    }
+) -> Option<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    pipe.map(|reader| {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = match max_stdout_bytes {
+                None => {
+                    let mut reader = reader;
+                    let mut buf = Vec::new();
+                    reader.read_to_end(&mut buf).map(|_| buf)
+                }
+                Some(limit) => read_bounded_stdout(reader, limit),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    })
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     stream_program: Option<String>,
-) -> Option<JoinHandle<std::io::Result<Vec<u8>>>> {
+) -> Option<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
     pipe.map(|reader| {
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            read_bounded_stderr(reader, MAX_STDERR_BYTES, stream_program.as_deref())
-        })
+            let res = read_bounded_stderr(reader, MAX_STDERR_BYTES, stream_program.as_deref());
+            let _ = tx.send(res);
+        });
+        rx
     })
 }
 
-fn join_pipe_reader(handle: Option<JoinHandle<std::io::Result<Vec<u8>>>>) -> Vec<u8> {
-    handle
-        .and_then(|h| h.join().ok())
-        .and_then(std::result::Result::ok)
-        .unwrap_or_default()
+fn join_pipe_reader(
+    rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    program: &str,
+    stream_name: &str,
+) -> Vec<u8> {
+    let Some(rx) = rx else {
+        return Vec::new();
+    };
+    match rx.recv_timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(
+                cmd = %program,
+                stream = %stream_name,
+                timeout_secs = POST_EXIT_PIPE_DRAIN_TIMEOUT.as_secs(),
+                "child exited but pipe reader did not reach EOF within post-exit drain timeout (a background grandchild may have inherited stdout/stderr); detaching reader"
+            );
+            Vec::new()
+        }
+    }
 }
 
 fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
@@ -453,8 +495,8 @@ impl CommandRunner for RealRunner {
             spec.grace_period_secs,
             spec.ignore_shutdown,
         )?;
-        let stdout = join_pipe_reader(stdout_handle);
-        let stderr = join_pipe_reader(stderr_handle);
+        let stdout = join_pipe_reader(stdout_handle, &spec.program, "stdout");
+        let stderr = join_pipe_reader(stderr_handle, &spec.program, "stderr");
 
         Ok(CommandOutput {
             status_code: status.code().unwrap_or(-1),
@@ -544,7 +586,7 @@ impl CommandRunner for RealRunner {
             }
         };
 
-        let stderr = join_pipe_reader(stderr_handle);
+        let stderr = join_pipe_reader(stderr_handle, &spec.program, "stderr");
         let status_code = status.code().unwrap_or(-1);
         if status_code != 0 {
             let _ = std::fs::remove_file(stdout_path);
@@ -895,9 +937,9 @@ mod tests {
         let captured = read_bounded_stdout(Cursor::new(payload.as_bytes()), limit).unwrap();
         let captured_str = String::from_utf8(captured).unwrap();
 
-        // Memory strictly bounded (at most limit for tail + limit for priority + 1 newline)
+        // Memory strictly bounded (at most limit for tail + limit for errors + limit for summary + 2 newlines)
         assert!(
-            captured_str.len() <= limit * 2 + 1,
+            captured_str.len() <= limit * 3 + 2,
             "captured stdout ({} bytes) exceeded bounded cap",
             captured_str.len()
         );
@@ -984,5 +1026,44 @@ mod tests {
 
         // 4. Verify MAX_STDERR_BYTES constant is 4 MiB
         assert_eq!(MAX_STDERR_BYTES, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_bounded_stdout_never_drops_summary_behind_massive_errors() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        for i in 0..1000 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"error\",\"during\":\"archival\",\"item\":\"/protected/dir/file-{i:05}\",\"error\":\"operation not permitted\"}}\n"
+            ));
+        }
+        assert!(
+            payload.len() > 64 * 1024,
+            "expected > 64 KiB of error lines, got {} bytes",
+            payload.len()
+        );
+        let summary_line =
+            r#"{"message_type":"summary","total_files_processed":42,"snapshot_id":"survives12345678"}"#;
+        payload.push_str(summary_line);
+        payload.push('\n');
+
+        let limit = 1024;
+        let captured = read_bounded_stdout(Cursor::new(payload.as_bytes()), limit).unwrap();
+        let captured_str = String::from_utf8(captured).unwrap();
+
+        assert!(
+            captured_str.contains(summary_line),
+            "summary line must NEVER be dropped or evicted behind massive error lines"
+        );
+        assert!(
+            captured_str.trim_end().ends_with(summary_line),
+            "summary line should be appended at the very end of bounded stdout"
+        );
+        assert!(
+            captured_str.len() <= limit * 3 + 2,
+            "total bounded stdout ({} bytes) exceeded cap",
+            captured_str.len()
+        );
     }
 }

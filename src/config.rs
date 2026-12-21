@@ -190,6 +190,8 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub host_id: String,
     #[serde(default)]
+    pub retention_tag: String,
+    #[serde(default)]
     pub restic_timeout_secs: u64,
     #[serde(default)]
     pub retention: RetentionConfig,
@@ -224,7 +226,7 @@ pub struct CloudConfig {
     pub retry_base_delay_secs: u64,
     #[serde(default = "default_io_timeout_secs")]
     pub io_timeout_secs: u64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub defer_delete: bool,
     #[serde(default)]
     pub post_upload_settle_secs: u64,
@@ -261,7 +263,7 @@ impl Default for CloudConfig {
             max_retries: default_max_retries(),
             retry_base_delay_secs: default_retry_base_delay_secs(),
             io_timeout_secs: default_io_timeout_secs(),
-            defer_delete: false,
+            defer_delete: default_true(),
             post_upload_settle_secs: 0,
             wait_for_mount_secs: 0,
             write_probe: default_true(),
@@ -298,6 +300,8 @@ pub struct QuiesceConfig {
     pub stop_docker_containers: Vec<String>,
     #[serde(default = "default_command_timeout_secs")]
     pub command_timeout_secs: u64,
+    #[serde(default = "default_dump_timeout_secs")]
+    pub dump_timeout_secs: u64,
     #[serde(default = "default_docker_stop_timeout_secs")]
     pub docker_stop_timeout_secs: u64,
     #[serde(default = "default_volume_export_timeout_secs")]
@@ -313,6 +317,7 @@ impl Default for QuiesceConfig {
             stop_brew_services: Vec::new(),
             stop_docker_containers: Vec::new(),
             command_timeout_secs: default_command_timeout_secs(),
+            dump_timeout_secs: default_dump_timeout_secs(),
             docker_stop_timeout_secs: default_docker_stop_timeout_secs(),
             volume_export_timeout_secs: default_volume_export_timeout_secs(),
             db_dumps: Vec::new(),
@@ -379,6 +384,9 @@ fn default_io_timeout_secs() -> u64 {
 }
 fn default_command_timeout_secs() -> u64 {
     300
+}
+fn default_dump_timeout_secs() -> u64 {
+    1800
 }
 fn default_docker_stop_timeout_secs() -> u64 {
     60
@@ -1106,6 +1114,23 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    if !cfg.repository.retention_tag.is_empty()
+        && cfg
+            .repository
+            .retention_tag
+            .chars()
+            .any(char::is_whitespace)
+    {
+        report.push_error(
+            "repository.retention_tag",
+            format!(
+                "must not contain whitespace when specified (got '{}')",
+                cfg.repository.retention_tag
+            ),
+            Some("Use a single-token tag such as 'alpine-prod-db' or leave empty for default 'alpine-vault'.".to_string()),
+        );
+    }
+
     if cfg.repository.restic_timeout_secs > 0 && cfg.repository.restic_timeout_secs < 60 {
         report.push_error(
             "repository.restic_timeout_secs",
@@ -1125,6 +1150,17 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
                 cfg.quiesce.command_timeout_secs
             ),
             Some("Set 'quiesce.command_timeout_secs' to at least 10 (default: 300).".to_string()),
+        );
+    }
+
+    if cfg.quiesce.dump_timeout_secs < 10 {
+        report.push_error(
+            "quiesce.dump_timeout_secs",
+            format!(
+                "must be >= 10 seconds (got {})",
+                cfg.quiesce.dump_timeout_secs
+            ),
+            Some("Set 'quiesce.dump_timeout_secs' to at least 10 (default: 1800).".to_string()),
         );
     }
 
@@ -1440,18 +1476,11 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
         }
     }
 
-    if cfg.cloud.enabled {
-        let mount = cfg.cloud.mount_root.trim();
-        if !mount.is_empty() && !Path::new(mount).exists() {
-            report.push_warn(
-                "cloud.mount_root",
-                format!("cloud mount root '{mount}' does not currently exist"),
-                Some("Ensure CloudDrive2 is mounted before running cloud sync.".to_string()),
-            );
-        }
-    }
-
-    // P3-1: Symlink-aware canonicalized overlap checks (e.g. macOS `/var` vs `/private/var`).
+    // P0-2: Intentionally do NOT call `exists()` or `canonicalize()` on `cloud.mount_root` or
+    // `cloud.target_repo` synchronously on the main thread here: a hung CloudDrive2 FUSE mount
+    // blocks `stat()`/`lstat()` indefinitely and would bypass all FUSE watchdogs before any
+    // subcommand can even start. Cloud mount health is verified under a timeout watchdog in
+    // `cloud_sync::verify_cloud_mount_health`.
     validate_canonical_path_overlaps(cfg, report);
 }
 
@@ -1459,14 +1488,15 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
     let raw_meta = cfg.repository.meta_dir.trim();
     let raw_local = cfg.repository.local_repo.trim();
     let raw_cache = cfg.repository.cache_dir.trim();
-    let raw_mount = cfg.cloud.mount_root.trim();
     let raw_target = cfg.cloud.target_repo.trim();
 
+    // Only canonicalize LOCAL paths — never touch CloudDrive2 FUSE paths (`cloud.mount_root`,
+    // `cloud.target_repo`) here; cloud path overlaps remain checked lexically in
+    // `validate_paths_and_storage`.
     let canon_meta = canonicalize_best_effort(raw_meta);
     let canon_local = canonicalize_best_effort(raw_local);
     let canon_cache = canonicalize_best_effort(raw_cache);
-    let canon_mount = canonicalize_best_effort(raw_mount);
-    let canon_target = canonicalize_best_effort(raw_target);
+    let norm_target = normalize_posix_path(raw_target);
 
     if !raw_meta.is_empty()
         && !raw_local.is_empty()
@@ -1509,63 +1539,6 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
         }
     }
 
-    if cfg.cloud.enabled {
-        if !raw_mount.is_empty() && !raw_target.is_empty() {
-            let lexically_strictly_under = path_is_same_or_under(raw_target, raw_mount)
-                && normalize_posix_path(raw_target) != normalize_posix_path(raw_mount);
-            let canon_strictly_under =
-                path_is_same_or_under(&canon_target, &canon_mount) && canon_target != canon_mount;
-            if lexically_strictly_under && !canon_strictly_under {
-                report.push_error(
-                    "cloud.target_repo",
-                    format!(
-                        "canonicalized target_repo '{canon_target}' resolves outside canonicalized mount_root '{canon_mount}' via symlink"
-                    ),
-                    Some("Ensure 'cloud.target_repo' does not traverse symlinks escaping 'cloud.mount_root'.".to_string()),
-                );
-            }
-        }
-        if !raw_target.is_empty()
-            && !raw_local.is_empty()
-            && !paths_overlap(raw_target, raw_local)
-            && paths_overlap(&canon_target, &canon_local)
-        {
-            report.push_error(
-                "cloud.target_repo",
-                format!(
-                    "canonicalized target_repo '{canon_target}' overlaps with canonicalized local_repo '{canon_local}' via symlink"
-                ),
-                Some("Keep local and cloud repository directories completely separate.".to_string()),
-            );
-        }
-        if !raw_target.is_empty()
-            && !raw_meta.is_empty()
-            && !paths_overlap(raw_target, raw_meta)
-            && paths_overlap(&canon_target, &canon_meta)
-        {
-            report.push_error(
-                "cloud.target_repo",
-                format!(
-                    "canonicalized target_repo '{canon_target}' overlaps with canonicalized meta_dir '{canon_meta}' via symlink"
-                ),
-                Some("Keep cloud repository and metadata directories separate.".to_string()),
-            );
-        }
-        if !raw_target.is_empty()
-            && !raw_cache.is_empty()
-            && !paths_overlap(raw_cache, raw_target)
-            && paths_overlap(&canon_cache, &canon_target)
-        {
-            report.push_error(
-                "repository.cache_dir",
-                format!(
-                    "canonicalized cache_dir '{canon_cache}' overlaps with canonicalized cloud.target_repo '{canon_target}' via symlink"
-                ),
-                Some("Use a separate local directory for 'cache_dir'.".to_string()),
-            );
-        }
-    }
-
     // Check backup.include_paths against repo / cache / cloud target for symlink alias overlaps
     // (which would bypass Restic's lexical `--exclude` rules and risk recursive backup loops).
     for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
@@ -1580,7 +1553,7 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
             (
                 "cloud.target_repo",
                 if cfg.cloud.enabled { raw_target } else { "" },
-                canon_target.as_str(),
+                norm_target.as_str(),
             ),
         ];
         for (target_field, raw_t, canon_t) in check_targets {
@@ -1705,6 +1678,7 @@ auto_prune = true                         # Set false in direct-cloud mode to de
 check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
 state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (no whitespace)
+retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
@@ -1732,6 +1706,7 @@ stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "ngin
 stop_brew_services = []
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+dump_timeout_secs = 1800                  # Timeout for logical [[quiesce.db_dumps]] commands (seconds, >= 10)
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
@@ -1785,6 +1760,7 @@ auto_prune = true                         # Set false in direct-cloud mode to de
 check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
 state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
+retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
@@ -1812,6 +1788,7 @@ stop_openrc_services = []
 stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+dump_timeout_secs = 1800                  # Timeout for logical [[quiesce.db_dumps]] commands (seconds, >= 10)
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
@@ -1859,10 +1836,7 @@ stop_docker_containers = ["redis"]
     #[test]
     fn test_valid_alpine_config() {
         let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
-        assert!(report.is_ok(false), "unexpected errors: {}", report.format_human());
-        // Default local-mirror with cloud.enabled=true, defer_delete=false, post_upload_settle_secs=0 emits P0-3 WARN
-        assert_eq!(report.warn_count(), 1);
-        assert_eq!(report.diagnostics[0].field, "cloud.defer_delete");
+        assert!(report.is_ok(true), "unexpected diagnostics: {}", report.format_human());
         let cfg = cfg.expect("config should parse");
         assert_eq!(cfg.backup.mode, BackupMode::FullSystem);
         assert_eq!(cfg.backup.docker_helper_image, "alpine:latest");
@@ -1875,6 +1849,7 @@ stop_docker_containers = ["redis"]
         assert!(cfg.repository.auto_prune);
         assert!(cfg.repository.check_after_backup);
         assert_eq!(cfg.repository.state_file, "");
+        assert_eq!(cfg.repository.retention_tag, "");
         assert_eq!(cfg.repository.retention.keep_last, 4);
         assert_eq!(cfg.repository.retention.keep_weekly, 4);
         assert_eq!(cfg.repository.retention.keep_monthly, 1);
@@ -1883,11 +1858,12 @@ stop_docker_containers = ["redis"]
         assert_eq!(cfg.cloud.effective_bandwidth_bytes_per_sec(), None);
         assert_eq!(cfg.cloud.max_retries, 3);
         assert_eq!(cfg.cloud.io_timeout_secs, 60);
-        assert!(!cfg.cloud.defer_delete);
+        assert!(cfg.cloud.defer_delete);
         assert_eq!(cfg.cloud.post_upload_settle_secs, 0);
         assert_eq!(cfg.cloud.wait_for_mount_secs, 0);
         assert!(cfg.cloud.write_probe);
         assert_eq!(cfg.quiesce.command_timeout_secs, 300);
+        assert_eq!(cfg.quiesce.dump_timeout_secs, 1800);
         assert_eq!(cfg.quiesce.volume_export_timeout_secs, 1800);
         assert_eq!(cfg.hooks.timeout_secs, 60);
         assert_eq!(cfg.active_repo_path(), "/var/backups/alpine-vault/repo");
@@ -2268,10 +2244,11 @@ target_repo = "/nonexistent_alpine_vault_mount_xyz/repo"
             .diagnostics
             .iter()
             .any(|d| d.field == "backup.include_paths[0]" && d.severity == Severity::Warn));
-        assert!(report
+        // P0-2: validate_filesystem must NOT touch cloud.mount_root synchronously on the main thread
+        assert!(!report
             .diagnostics
             .iter()
-            .any(|d| d.field == "cloud.mount_root" && d.severity == Severity::Warn));
+            .any(|d| d.field == "cloud.mount_root"));
 
         // 2. Empty password file -> ERROR
         let empty_pw = NamedTempFile::new().expect("create temp file");
@@ -2587,7 +2564,9 @@ enabled = false
         assert!(cfg.repository.check_after_backup);
         assert_eq!(cfg.repository.state_file, "");
         assert_eq!(cfg.repository.host_id, "");
+        assert_eq!(cfg.repository.retention_tag, "");
         assert_eq!(cfg.repository.restic_timeout_secs, 0);
+        assert_eq!(cfg.quiesce.dump_timeout_secs, 1800);
         assert_eq!(cfg.quiesce.docker_stop_timeout_secs, 60);
         assert_eq!(cfg.quiesce.volume_export_timeout_secs, 1800);
 
@@ -2603,12 +2582,14 @@ local_repo = "/var/backups/repo"
 meta_dir = "~/meta"
 password_file = "~/.config/alpine-vault/restic.key"
 host_id = "bad host"
+retention_tag = "bad tag"
 restic_timeout_secs = 30
 
 [cloud]
 enabled = false
 
 [quiesce]
+dump_timeout_secs = 5
 docker_stop_timeout_secs = 3
 "#;
         let (_, bad_report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
@@ -2620,7 +2601,9 @@ docker_stop_timeout_secs = 3
             .collect();
         assert!(err_fields.contains("backup.max_backup_age_days"));
         assert!(err_fields.contains("repository.host_id"));
+        assert!(err_fields.contains("repository.retention_tag"));
         assert!(err_fields.contains("repository.restic_timeout_secs"));
+        assert!(err_fields.contains("quiesce.dump_timeout_secs"));
         assert!(err_fields.contains("quiesce.docker_stop_timeout_secs"));
 
         // Tilde suggestions on ~/... paths

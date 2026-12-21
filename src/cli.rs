@@ -440,8 +440,12 @@ pub(crate) fn execute_with_io(
                 }
             }
             let report = backup::run_verify(runner, &cfg, os, subset.as_deref(), full_hash)?;
-            println!("{}", format_verify_report(&report));
-            if report.mirror_diff.as_ref().is_some_and(|d| !d.is_clean()) {
+            println!("{}", format_verify_report(&report, cfg.cloud.defer_delete));
+            if report
+                .mirror_diff
+                .as_ref()
+                .is_some_and(|d| !d.is_clean_with_defer_delete(cfg.cloud.defer_delete))
+            {
                 return Err(CliError::CheckFailed {
                     message: "cloud mirror verification detected discrepancies".to_string(),
                     already_printed: true,
@@ -767,7 +771,7 @@ fn format_sync_summary(stats: &SyncStats, dry_run: bool) -> String {
     )
 }
 
-fn format_verify_report(report: &VerifyReport) -> String {
+fn format_verify_report(report: &VerifyReport, defer_delete: bool) -> String {
     let mut lines = Vec::new();
     let check_out = report.restic_check_output.trim();
     if check_out.is_empty() {
@@ -780,7 +784,7 @@ fn format_verify_report(report: &VerifyReport) -> String {
         Some(diff) => {
             lines.push(format!(
                 "Cloud mirror verification: {} ({} file(s) checked, {} SHA-256 hashed)",
-                if diff.is_clean() {
+                if diff.is_clean_with_defer_delete(defer_delete) {
                     "CLEAN"
                 } else {
                     "DISCREPANCIES FOUND"
@@ -1387,7 +1391,7 @@ mod tests {
                 ..VerifyDiff::default()
             }),
         };
-        let rendered_verify = format_verify_report(&verify_report);
+        let rendered_verify = format_verify_report(&verify_report, false);
         assert!(rendered_verify.contains("42 file(s) checked"));
         assert!(rendered_verify.contains("6 SHA-256 hashed"));
     }

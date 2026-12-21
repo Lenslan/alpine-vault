@@ -126,7 +126,29 @@ pub struct ResticRepo<'a> {
     password_file: String,
     cache_dir: Option<String>,
     no_cache: bool,
+    no_lock: bool,
     timeout_secs: Option<u64>,
+}
+
+/// Parses the semantic version `(major, minor, patch)` from `restic version` output,
+/// e.g. `"restic 0.17.3 compiled with go1.22..."` -> `Some((0, 17, 3))`.
+pub fn parse_restic_version(output: &str) -> Option<(u32, u32, u32)> {
+    let mut tokens = output.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case("restic") {
+            let ver_tok = tokens.next()?.trim_start_matches('v');
+            let core = ver_tok.split(['-', '+']).next().unwrap_or(ver_tok);
+            let mut parts = core.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            let minor = parts.next()?.parse::<u32>().ok()?;
+            let patch = match parts.next() {
+                Some(p) => p.parse::<u32>().ok()?,
+                None => 0,
+            };
+            return Some((major, minor, patch));
+        }
+    }
+    None
 }
 
 /// Returns true if `repo` looks like a remote Restic backend URI (e.g. `s3:`, `sftp:`, `rest:`, `rclone:`).
@@ -160,12 +182,18 @@ impl<'a> ResticRepo<'a> {
             password_file: password_file.into(),
             cache_dir: normalized_cache,
             no_cache: false,
+            no_lock: false,
             timeout_secs: None,
         }
     }
 
     pub fn with_no_cache(mut self, no_cache: bool) -> Self {
         self.no_cache = no_cache;
+        self
+    }
+
+    pub fn with_no_lock(mut self, no_lock: bool) -> Self {
+        self.no_lock = no_lock;
         self
     }
 
@@ -183,6 +211,9 @@ impl<'a> ResticRepo<'a> {
             cmd = cmd.arg("--no-cache");
         } else if let Some(ref dir) = self.cache_dir {
             cmd = cmd.args(["--cache-dir", dir]);
+        }
+        if self.no_lock {
+            cmd = cmd.arg("--no-lock");
         }
         if let Some(secs) = self.timeout_secs {
             cmd = cmd.timeout_secs(secs);
@@ -266,6 +297,8 @@ impl<'a> ResticRepo<'a> {
             .args([
                 "backup",
                 "--json",
+                "--group-by",
+                "host",
                 "--compression",
                 req.compression.as_str(),
                 "--pack-size",
@@ -356,10 +389,16 @@ impl<'a> ResticRepo<'a> {
         retention: &RetentionConfig,
         max_unused: &str,
         hostname: Option<&str>,
+        retention_tag: Option<&str>,
     ) -> Result<String> {
         if retention.keep_last == 0 && retention.keep_weekly == 0 && retention.keep_monthly == 0 {
             bail!("restic forget --prune refused: retention policy must keep at least 1 snapshot");
         }
+
+        let effective_tag = retention_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("alpine-vault");
 
         let mut cmd = self.base_cmd().stream_stderr(true).args([
             "forget",
@@ -367,7 +406,7 @@ impl<'a> ResticRepo<'a> {
             "--group-by",
             "host",
             "--tag",
-            "alpine-vault",
+            effective_tag,
         ]);
         if let Some(host) = hostname.map(str::trim).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--host", host]);
@@ -719,6 +758,8 @@ mod tests {
             vec![
                 "backup",
                 "--json",
+                "--group-by",
+                "host",
                 "--compression",
                 "max",
                 "--pack-size",
@@ -880,7 +921,7 @@ mod tests {
             keep_monthly: 1,
         };
         let out = repo
-            .forget_and_prune(&retention, "10%", Some("alpine-node-01"))
+            .forget_and_prune(&retention, "10%", Some("alpine-node-01"), None)
             .unwrap();
         assert_eq!(out, "pruned\n");
 
@@ -908,13 +949,13 @@ mod tests {
             ]
         );
 
-        // Zero retention values and None hostname are omitted
+        // Zero retention values and None hostname are omitted; whitespace retention_tag falls back to "alpine-vault"
         let partial_retention = RetentionConfig {
             keep_last: 2,
             keep_weekly: 0,
             keep_monthly: 0,
         };
-        repo.forget_and_prune(&partial_retention, "unlimited", None)
+        repo.forget_and_prune(&partial_retention, "unlimited", None, Some("   "))
             .unwrap();
         assert_eq!(
             mock.calls()[1].args,
@@ -932,14 +973,37 @@ mod tests {
             ]
         );
 
+        // Custom retention_tag isolates retention for multi-config setups sharing a repository
+        repo.forget_and_prune(&partial_retention, "10%", Some("alpine-node-01"), Some("db-tier"))
+            .unwrap();
+        assert_eq!(
+            mock.calls()[2].args,
+            vec![
+                "forget",
+                "--prune",
+                "--group-by",
+                "host",
+                "--tag",
+                "db-tier",
+                "--host",
+                "alpine-node-01",
+                "--max-unused",
+                "10%",
+                "--keep-last",
+                "2",
+            ]
+        );
+
         // All-zero retention is refused before invoking restic
         let zero_retention = RetentionConfig {
             keep_last: 0,
             keep_weekly: 0,
             keep_monthly: 0,
         };
-        assert!(repo.forget_and_prune(&zero_retention, "10%", None).is_err());
-        assert_eq!(mock.calls().len(), 2);
+        assert!(repo
+            .forget_and_prune(&zero_retention, "10%", None, None)
+            .is_err());
+        assert_eq!(mock.calls().len(), 3);
 
         // Stale lock hint on forget_and_prune failure
         mock.push_response(
@@ -947,7 +1011,7 @@ mod tests {
             CommandOutput::err(1, "repository is already locked by PID 42"),
         );
         let err = repo
-            .forget_and_prune(&partial_retention, "10%", Some("alpine-node-01"))
+            .forget_and_prune(&partial_retention, "10%", Some("alpine-node-01"), None)
             .unwrap_err();
         assert!(err.to_string().contains("alpine-vault unlock"));
     }
@@ -1251,5 +1315,61 @@ mod tests {
         for call in mock.calls() {
             assert_eq!(call.grace_period_secs, Some(10));
         }
+    }
+
+    #[test]
+    fn test_restic_with_no_lock_appends_flag_for_read_only_repos() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic --no-cache --no-lock snapshots --json",
+            CommandOutput::ok("[]\n"),
+        );
+        mock.push_response(
+            "restic --no-cache --no-lock restore --target /mnt/target -- latest",
+            CommandOutput::ok(""),
+        );
+
+        let repo = ResticRepo::new(&mock, "/mnt/ro-usb/repo", "/etc/alpine-vault/restic.key", None)
+            .with_no_cache(true)
+            .with_no_lock(true);
+
+        assert!(repo.snapshots().unwrap().is_empty());
+        repo.restore("latest", Path::new("/mnt/target"), &[])
+            .unwrap();
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].args,
+            vec!["--no-cache", "--no-lock", "snapshots", "--json"]
+        );
+        assert_eq!(
+            calls[1].args,
+            vec![
+                "--no-cache",
+                "--no-lock",
+                "restore",
+                "--target",
+                "/mnt/target",
+                "--",
+                "latest"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_restic_version() {
+        assert_eq!(
+            parse_restic_version("restic 0.17.3 compiled with go1.22.5 on linux/amd64\n"),
+            Some((0, 17, 3))
+        );
+        assert_eq!(parse_restic_version("restic 0.16.4"), Some((0, 16, 4)));
+        assert_eq!(
+            parse_restic_version("restic v0.18.0-dev compiled with go1.23"),
+            Some((0, 18, 0))
+        );
+        assert_eq!(parse_restic_version("restic 1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_restic_version("restic unknown"), None);
+        assert_eq!(parse_restic_version(""), None);
     }
 }

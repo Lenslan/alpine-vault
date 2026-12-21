@@ -32,6 +32,7 @@ auto_prune = true                         # Set false in direct-cloud mode to de
 check_after_backup = true                 # Run `restic check` in Stage 5 after backup (set false to rely on periodic `verify`)
 state_file = ""                           # Optional explicit absolute path for last-run.json (empty = auto per-config path)
 host_id = ""                              # Optional stable Restic --host identifier (no whitespace)
+retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 
 [repository.retention]
@@ -59,6 +60,7 @@ stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "ngin
 stop_brew_services = []
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
+dump_timeout_secs = 1800                  # Timeout for logical [[quiesce.db_dumps]] commands (seconds, >= 10)
 docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker stop -t <secs>` (>= 5)
 volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
