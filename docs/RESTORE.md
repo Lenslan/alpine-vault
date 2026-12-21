@@ -51,9 +51,11 @@ mkdir -p /mnt/target/boot/efi
 mount /dev/sda1 /mnt/target/boot/efi
 ```
 
-> 安全提示：
-> - `restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`。
+> 安全与引导兼容性提示：
+> - `restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`；且 `--boot-disk` 必须为整盘块设备（如 `/dev/sda`，拒绝分区路径与 `--repo` 所在磁盘）。
 > - UEFI 模式下必须提前挂载 FAT32 EFI 系统分区（ESP，如 `/mnt/target/boot/efi`）；若 ESP 未实际挂载，`restore-alpine` 会直接中止，防止将 GRUB 误装进根文件系统。
+> - **BIOS + `extlinux` 兼容性**：较新的 `e2fsprogs` 默认为 `ext4` 开启 `64bit`、`orphan_file`、`metadata_csum_seed` 特性，部分 syslinux/extlinux 版本无法直接引导。若使用 BIOS `extlinux`，建议使用 `mkfs.ext4 -O ^64bit,^orphan_file,^metadata_csum_seed -F /dev/sdaX` 格式化 `/boot`（或 `/`）。
+> - **BIOS + GPT + GRUB**：在传统 BIOS 固件下使用 GPT 分区表安装 GRUB（`--target=i386-pc`）时，必须额外预留一个 **1 MiB** 的 `bios_grub` 分区（例如 `parted -s /dev/sda mkpart primary 1MiB 2MiB set 1 bios_grub on`），供 GRUB 写入 `core.img`。
 
 ### 1.3 挂载 Restic 仓库（CloudDrive2 或 U 盘）
 
@@ -110,7 +112,8 @@ mount -o ro /dev/sdb1 /mnt/usb
 > - 全程以 `--no-lock` 只读方式访问 Restic 仓库（支持 `mount -o ro` 只读 U 盘/移动硬盘），并在预检阶段仅提取 KB 级 `system.json` / `manifest.json` / `disks.json` 元数据，绝不把数 GB 的 `volume_archives` 或 `db_dumps` 解压进 Live ISO 内存 `/tmp`；
 > - 在目标磁盘上创建临时 Restic 缓存目录（`<target>/.alpine-vault-restic-cache`，恢复结束后自动清理），避免在大容量还原时将索引缓存写入 Live ISO 内存 `tmpfs` 导致 RAM OOM；
 > - 全盘文件还原，并重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`；
-> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 与文件系统类型重写 `/mnt/target/etc/fstab`（配合 `--comment-unmatched-fstab` 可自动注释未匹配的旧盘/swap）；
+> - 自动检测并解压 Docker 命名卷 `.tar` 归档：若备份时启用了 `export_docker_volumes = "always"` 导致 `<docker_root>/volumes/<vol>/_data` 缺失或为空，会自动将 `<meta_dir>/docker/volume_archives/<vol>.tar` 提取回对应的 `_data` 目录（任一归档解压失败将立即中止，避免数据库以空卷启动）；
+> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID（含 `/proc/swaps` 活动 swap 分区与 Btrfs `[subvol]` 去除）与文件系统类型重写 `/mnt/target/etc/fstab`（配合 `--comment-unmatched-fstab` 可自动注释未匹配的旧盘/swap）；
 > - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下会强制验证 ESP 已挂载，除写入常规 NVRAM 引导项外还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），BIOS GRUB 模式下显式传入 `--target=i386-pc` 防止在 UEFI Live ISO 环境下误判引导目标。
 
 ### 1.5 重启前检查与网卡核对

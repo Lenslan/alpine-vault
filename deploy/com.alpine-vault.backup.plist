@@ -15,10 +15,15 @@
        to /usr/local/bin/alpine-vault in System Settings -> Privacy & Security -> Full Disk Access.
        After recompiling/replacing an unsigned local binary, its ad-hoc CDHash changes and you must
        re-grant (remove and re-add or toggle off/on) Full Disk Access in System Settings.
-    2. Headless Mac mini servers (LaunchDaemon): a user LaunchAgent only fires while a GUI session is
-       logged in. For headless Mac mini servers without auto-login, install this plist into
-       /Library/LaunchDaemons/com.alpine-vault.backup.plist with <key>UserName</key><string>YOUR_USERNAME</string>
-       and bootstrap it via `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist`.
+    2. Headless Mac mini servers (LaunchDaemon vs `brew services` GUI domain): a user LaunchAgent only
+       fires while a GUI session is logged in. For headless Mac mini servers without auto-login, install
+       this plist into /Library/LaunchDaemons/com.alpine-vault.backup.plist with
+       <key>UserName</key><string>YOUR_USERNAME</string> and bootstrap it via
+       `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist`.
+       Caveat: `brew services` normally manages user-domain services inside `gui/$(id -u)` which are
+       unreachable from a system `LaunchDaemon` when no GUI session is active; if you rely on
+       `quiesce.stop_brew_services` for user-domain Homebrew services, keep using a `LaunchAgent`
+       (or run headless server daemons as system LaunchDaemons / Docker containers instead).
     3. Sleep & CloudDrive2 reconnect: alpine-vault spawns `/usr/bin/caffeinate -i -w <pid>`
        internally during backups to prevent idle sleep (note: closing a MacBook lid on battery
        still sleeps the system). If the Mac wakes right at backup time before CloudDrive2 reconnects,
@@ -57,6 +62,12 @@
         <key>Minute</key>
         <integer>0</integer>
     </dict>
+
+    <key>LowPriorityIO</key>
+    <true/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
 
     <key>StandardOutPath</key>
     <string>/Users/YOUR_USERNAME/Library/Logs/alpine-vault.log</string>

@@ -5,5 +5,5 @@
 # Ensure crond is enabled and reloads /etc/crontabs/root (restart handles already-running BusyBox crond):
 #   rc-update add crond default && rc-service crond restart
 
-# Run every Sunday at 03:00 (PATH inlined for maximum BusyBox crond compatibility)
-0 3 * * 0 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/alpine-vault backup -c /etc/alpine-vault/config.toml >> /var/log/alpine-vault.log 2>&1
+# Run every Sunday at 03:00 (umask 077 creates /var/log/alpine-vault.log with 0600; PATH inlined for BusyBox crond)
+0 3 * * 0 umask 077; PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/alpine-vault backup -c /etc/alpine-vault/config.toml >> /var/log/alpine-vault.log 2>&1

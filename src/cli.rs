@@ -731,7 +731,8 @@ fn best_effort_resolve_snapshot_info(
     }
     let repo = crate::repo::ResticRepo::new(runner, &opts.repo, &opts.password_file, None)
         .with_no_lock(true)
-        .with_no_cache(true);
+        .with_no_cache(true)
+        .with_timeout_secs(Some(30));
     let snaps = repo.snapshots_for_host(opts.host.as_deref()).ok()?;
     let target = opts.snapshot.trim();
     if target.eq_ignore_ascii_case("latest") {

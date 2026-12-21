@@ -69,6 +69,20 @@ fn stale_lock_hint(stderr: &str) -> &'static str {
     }
 }
 
+/// Returns `true` if a Restic error represents a fatal repository-open or authentication failure
+/// (wrong password, missing key/repository, repository lock, read-only/permission error) where
+/// retrying additional metadata discovery fallbacks would only waste time and repeat the failure.
+pub fn is_fatal_restic_repo_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("wrong password")
+        || lower.contains("no key found")
+        || lower.contains("is there a repository")
+        || lower.contains("repository does not exist")
+        || lower.contains("config file does not exist")
+        || lower.contains("already locked")
+        || lower.contains("read-only")
+}
+
 fn parse_backup_json_output(stdout: &str) -> (String, Option<u64>, Vec<String>) {
     let mut snapshot_id: Option<String> = None;
     let mut total_files_processed: Option<u64> = None;

@@ -110,7 +110,7 @@ alpine-vault backup --skip-sync
 # 跳过 Stage 5 保留策略清理与数据重打包（适合大仓库或 direct-cloud 延后维护）
 alpine-vault backup --skip-prune
 
-# 手动增量同步到 CloudDrive2（支持 --prune-remote 在 defer_delete 模式下执行远端清理）
+# 手动增量同步到 CloudDrive2（注意：在 defer_delete 模式下执行 --prune-remote 前，请先在 CloudDrive2 确认后台上传队列已完全清空）
 alpine-vault sync
 alpine-vault sync --prune-remote
 
@@ -145,7 +145,7 @@ alpine-vault verify --full-hash
 > **重要警告（多机 `local-mirror` 路径隔离）**：在 `storage_mode = "local-mirror"` 模式下，**每一台主机必须使用各自独立的 `cloud.target_repo` 子目录**（例如 `.../backups/alpine-nas/repo` 与 `.../backups/macbook-pro/repo`），**严禁**让多台 `local-mirror` 主机共享同一个 `cloud.target_repo`！因为镜像同步会将远端目录与本机仓库对齐（清理远端多出的旧 pack/快照文件），共享目录会导致主机之间互相删除彼此的备份数据。如需多主机写入同一个 Restic 仓库，仅可使用 `direct-cloud` 模式并配合各机独立的 `repository.host_id` / `repository.retention_tag`。
 
 - **`cloud.verify_mode`（默认 `"size"`）**：在 CloudDrive2 / 百度网盘 FUSE 挂载场景下，写入后立即读回可能命中 CloudDrive2 本地上传缓存而非真正从云端回读，且日常对全量 pack 做 SHA-256 校验会触发网盘大量下载流量与限速。因此推荐日常同步使用 `verify_mode = "size"`，定期巡检时再结合 `alpine-vault verify --subset 1/20`（轮换桶抽样）或 `alpine-vault verify --full-hash` / `alpine-vault sync --verify-existing` 做深度完整性核查与修复。
-- **`cloud.defer_delete`（默认 `true`）**：默认开启，常规同步仅做增量上传，跳过 Batch 3/4 远端清理；待确认 CloudDrive2 后台上传队列完全清空后再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
+- **`cloud.defer_delete`（默认 `true`）**：默认开启，常规同步仅做增量上传，跳过 Batch 3/4 远端清理；**务必先在 CloudDrive2 客户端/Web 控制台确认后台上传队列已完全清空**后，再执行 `alpine-vault sync --prune-remote` 安全清理远端旧数据块，避免误删仍在异步上传中的新索引/Pack 依赖。另外强烈建议在 CloudDrive2 **卸载状态下**对底层空挂载目录执行 `chmod 000 /mnt/clouddrive`，从操作系统层杜绝穿透写入本地盘。
 - **`cloud.wait_for_mount_secs`**：在系统刚开机或 macOS 刚唤醒时自动轮询等待 CloudDrive2 FUSE 挂载点就绪的超时秒数，避免定时备份在网盘重连前过早失败。
 - **`backup.skip_on_battery`**：macOS 笔记本使用电池供电时自动跳过常规备份（避免耗电或中途合盖休眠），接通电源后再执行。**注意（周调度提醒）**：若配合每周一次（如周日 03:00）的 `launchd` 定时任务，触发时恰好处于电池供电会导致当周备份被跳过、需等到下一周；如笔记本夜间常不插电，建议改为更频繁的定时（如每日）或插电后手动执行 `alpine-vault backup`。
 - **`backup.export_docker_volumes`**：计划执行 **Alpine → macOS 跨平台迁移** 时，建议将 Alpine 配置改为 `export_docker_volumes = "always"`，通过未压缩 `.tar` 归档完整保留 Linux 卷内 UID/GID 属主与大小写敏感文件名。
@@ -155,6 +155,7 @@ alpine-vault verify --full-hash
 - **`repository.host_id`**：推荐为每台机器设置固定标识（如 `"alpine-nas"` / `"macbook-pro"`），避免 macOS 切换网络导致动态 `hostname` 变化使 Restic 丢失父快照或留存策略失效；共享多主机仓库恢复时可在 `restore-alpine` / `restore-macos` 中指定 `--host <HOST>` 精确解析 `--snapshot latest`。
 - **`repository.retention_tag`（默认 `"alpine-vault"`）**：当同一台主机上维护多套备份配置且共用同一个仓库时，可为每套配置指定独立的 `retention_tag`（例如 `"alpine-vault-system"` 与 `"alpine-vault-media"`），将 `restic forget --prune` 的保留策略作用域严格隔离，避免互相清理彼此的快照。
 - **`repository.state_file`**：可选显式指定 `last-run` JSON 状态文件路径；留空时默认按配置仓库路径哈希隔离为 `last-run-<hash12>.json`，避免同机多套备份配置互相覆盖状态。
+- **`repository.gomaxprocs`（默认 `0`，即使用 Go 默认核心数）**：可选限制 Restic 运行时使用的 CPU 线程数（通过环境变量 `GOMAXPROCS` 传递给 `restic`），在低配 NAS 或业务繁忙主机上可设为如 `2` 以降低备份/压缩期间的 CPU 抢占与内存峰值。
 - **恢复加速与空间清理（`restore-macos`）**：从 CloudDrive2 / FUSE 挂载恢复时可通过 `--cache-dir <DIR>` 指定本地 SSD Restic 缓存目录显著提速；导入 Docker 命名卷完成后可通过 `--cleanup-archives` 自动清理 `<dest>/meta/docker/volume_archives/` 释放双倍磁盘占用。
 
 ---
@@ -163,7 +164,7 @@ alpine-vault verify --full-hash
 
 ### Alpine Linux（crond + logrotate）
 
-仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板（在命令行内联 `PATH=/usr/local/sbin:...`，兼容所有精简 BusyBox `crond`）：
+仓库在 `deploy/` 下提供了每周日凌晨 03:00 的默认模板（在命令行内联 `umask 077;` 与 `PATH=/usr/local/sbin:...`，确保 `/var/log/alpine-vault.log` 以 `0600` 权限创建且兼容精简 BusyBox `crond`）：
 
 ```sh
 # 安装 cron 定时任务（自动去重避免重复插入；使用 restart 确保运行中的 BusyBox crond 重新加载 /etc/crontabs/root）
@@ -187,7 +188,7 @@ sed "s|YOUR_USERNAME|$USER|g" deploy/com.alpine-vault.backup.plist \
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alpine-vault.backup.plist
 launchctl list | grep com.alpine-vault.backup
 
-# 2. 安装 newsyslog 日志轮转（每周三 04:00 轮转，错开周日 03:00 备份窗口，保留 8 份 gzip 压缩日志）
+# 2. 安装 newsyslog 日志轮转（每周三 04:00 轮转，错开周日 03:00 备份窗口，权限 0600，保留 8 份 gzip 压缩日志）
 sed "s|YOUR_USERNAME|$USER|g" deploy/newsyslog-alpine-vault.conf \
   | sudo tee /etc/newsyslog.d/alpine-vault.conf > /dev/null
 sudo chmod 644 /etc/newsyslog.d/alpine-vault.conf
@@ -196,7 +197,8 @@ sudo newsyslog -nv -f /etc/newsyslog.d/alpine-vault.conf
 
 > **macOS 权限、签名与休眠说明**：
 > - **TCC 完全磁盘访问权限（Full Disk Access）与本地重编译重新授权**：`plist` 直接以 `/usr/local/bin/alpine-vault` 作为入口（而非外层包裹 `caffeinate`），避免 TCC 权限归属错判。如备份 `~/Documents`、`~/Desktop`、`~/Downloads`，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中为 `/usr/local/bin/alpine-vault` 授权。**注意**：每次在本地通过 `cargo build --release` 重新编译替换未进行正式开发者签名的二进制时，其 ad-hoc 代码签名 CDHash 会发生变化，macOS TCC 会使旧授权静默失效，需在「完全磁盘访问权限」中移除并重新添加（或关闭再开启）`/usr/local/bin/alpine-vault`。
-> - **无头（Headless）Mac mini 服务器请使用 `LaunchDaemon`**：`~/Library/LaunchAgents/` 下的 `LaunchAgent` 仅在对应图形用户会话处于登录状态时才会触发；如果 Mac mini 作为无显示器服务器运行且重启后无人自动登录 GUI，请将 plist 安装到系统级 `/Library/LaunchDaemons/com.alpine-vault.backup.plist` 并添加 `<key>UserName</key><string>YOUR_USERNAME</string>`，通过 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist` 加载。
+> - **无头（Headless）Mac mini 服务器请使用 `LaunchDaemon`（与 `brew services` 作用域说明）**：`~/Library/LaunchAgents/` 下的 `LaunchAgent` 仅在对应图形用户会话处于登录状态时才会触发；如果 Mac mini 作为无显示器服务器运行且重启后无人自动登录 GUI，请将 plist 安装到系统级 `/Library/LaunchDaemons/com.alpine-vault.backup.plist` 并添加 `<key>UserName</key><string>YOUR_USERNAME</string>`，通过 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist` 加载。**注意**：`brew services` 默认将用户级服务运行在图形用户会话域（`gui/$(id -u)`）中，系统级 `LaunchDaemon` 在无 GUI 登录时可能无法通过 `quiesce.stop_brew_services` 启停用户域 `brew services`；如需静默用户级 Homebrew 服务请保持使用 `LaunchAgent`，无头服务器推荐将数据库等后台服务部署为系统级 LaunchDaemon 或 Docker 容器。模板已启用 `LowPriorityIO` 与 `ProcessType=Background` 降低对前台响应的影响。
+> - **日志权限**：macOS `newsyslog` 轮转模板默认以 `0600` 创建与轮转 `~/Library/Logs/alpine-vault.log`（首次手动创建或已有旧日志时建议执行 `chmod 600 ~/Library/Logs/alpine-vault.log`）；Alpine `deploy/alpine-vault.cron` 默认内联 `umask 077;` 以确保 `/var/log/alpine-vault.log` 权限为 `0600`。
 > - **防休眠与断网兜底**：`alpine-vault` 会在备份期间于内部派生 `/usr/bin/caffeinate -i -w <pid>` 绑定自身 PID 防止空闲休眠（注意：笔记本使用电池合盖仍会休眠）。若唤醒瞬间 CloudDrive2 尚未重连，`local-mirror` 模式仍会先完成本地快照，稍后执行 `alpine-vault sync` 补传并自动刷新 `last-run.json`。
 
 日志默认输出至 `~/Library/Logs/alpine-vault.log`。
