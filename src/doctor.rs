@@ -6,7 +6,10 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::backup::{last_run_path, legacy_last_run_path, quiesced_state_path, LastRunReport};
+use crate::backup::{
+    existing_quiesced_state_path, fallback_last_run_path, last_run_path, legacy_last_run_path,
+    LastRunReport,
+};
 use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
 use crate::config::{load_and_validate, StorageMode};
 use crate::lock::available_space_gib;
@@ -313,16 +316,15 @@ pub fn run_doctor(
         });
     } else {
         let active_repo_path = cfg.active_repo_path();
-        let mut repo = ResticRepo::new(
+        let repo = ResticRepo::new(
             runner,
             active_repo_path,
             &cfg.repository.password_file,
             cache_dir.clone(),
         )
-        .with_timeout_secs(restic_timeout);
-        if cfg.repository.storage_mode == StorageMode::DirectCloud {
-            repo = repo.with_no_lock(true);
-        }
+        .with_no_lock(true)
+        .with_timeout_secs(restic_timeout)
+        .with_gomaxprocs(cfg.repository.gomaxprocs);
         match repo.check_initialized() {
             Ok(false) => {
                 checks.push(DoctorCheck {
@@ -463,12 +465,12 @@ pub fn run_doctor(
                         detail: mismatch_detail,
                     });
                 } else if restic_ok {
-                    // P2-7: Use `--no-cache` when querying remote mirror so stale local cache
+                    // P2-7 / #3.9: Use `--no-cache` when querying remote mirror so stale local cache
                     // never masks missing/divergent remote snapshots, with a bounded timeout.
                     let remote_timeout_secs = if cfg.repository.restic_timeout_secs > 0 {
                         cfg.repository.restic_timeout_secs
                     } else {
-                        cfg.cloud.io_timeout_secs.max(120)
+                        cfg.cloud.io_timeout_secs.max(180)
                     };
                     let remote_repo = ResticRepo::new(
                         runner,
@@ -478,7 +480,8 @@ pub fn run_doctor(
                     )
                     .with_no_cache(true)
                     .with_no_lock(true)
-                    .with_timeout_secs(Some(remote_timeout_secs));
+                    .with_timeout_secs(Some(remote_timeout_secs))
+                    .with_gomaxprocs(cfg.repository.gomaxprocs);
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
                             let remote_ids: BTreeSet<String> =
@@ -585,16 +588,23 @@ pub fn run_doctor(
         }
     }
 
-    // 7. Last backup run status & freshness (`last-run-<hash12>.json`, falling back to legacy `last-run.json`)
+    // 7. Last backup run status & freshness (`last-run-<hash12>.json`, checking fallback state dir
+    //    and legacy `last-run.json` when primary does not exist)
     let primary_lr_path = last_run_path(&cfg);
     let (lr_path, lr_read_res) = match fs::read_to_string(&primary_lr_path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let legacy = legacy_last_run_path(&cfg);
-            if legacy != primary_lr_path && legacy.exists() {
-                let res = fs::read_to_string(&legacy);
-                (legacy, res)
+            let fallback = fallback_last_run_path(&cfg);
+            if fallback != primary_lr_path && fallback.exists() {
+                let res = fs::read_to_string(&fallback);
+                (fallback, res)
             } else {
-                (primary_lr_path, Err(err))
+                let legacy = legacy_last_run_path(&cfg);
+                if legacy != primary_lr_path && legacy.exists() {
+                    let res = fs::read_to_string(&legacy);
+                    (legacy, res)
+                } else {
+                    (primary_lr_path, Err(err))
+                }
             }
         }
         other => (primary_lr_path, other),
@@ -705,9 +715,35 @@ pub fn run_doctor(
         },
     }
 
-    // P1-5a: Surface orphaned quiesced services from a previously killed run in Check 7.
-    let qstate_path = quiesced_state_path(&cfg);
-    if qstate_path.exists() {
+    // #2.13: Surface leftover plaintext sensitive artifacts when cleanup_sensitive_meta_after_backup = true.
+    if cfg.backup.cleanup_sensitive_meta_after_backup {
+        let meta_dir = Path::new(&cfg.repository.meta_dir);
+        let mut residual_sensitive = Vec::new();
+        for rel in [
+            "db_dumps",
+            "docker/containers-inspect.json",
+            "docker/docker-compose.generated.yml",
+            "docker/volume_archives",
+        ] {
+            if meta_dir.join(rel).exists() {
+                residual_sensitive.push(rel);
+            }
+        }
+        if !residual_sensitive.is_empty() {
+            if let Some(last_check) = checks.last_mut() {
+                last_check.detail = format!(
+                    "{}; WARNING: leftover plaintext sensitive metadata detected under '{}' ({}); remove these artifacts or re-run backup",
+                    last_check.detail,
+                    meta_dir.display(),
+                    residual_sensitive.join(", ")
+                );
+            }
+        }
+    }
+
+    // P1-5a / #1.2: Surface orphaned quiesced services from a previously killed run in Check 7
+    // (checking both primary and fallback state paths).
+    if let Some(qstate_path) = existing_quiesced_state_path(&cfg) {
         if let Some(last_check) = checks.last_mut() {
             last_check.ok = false;
             last_check.detail = format!(
@@ -808,9 +844,12 @@ target_repo = "{}"
             "docker info",
             CommandOutput::ok("Server Version: 26.1.3\n"),
         );
-        mock_ok.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        // Local snapshots
-        mock_ok.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_ok.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        // Local snapshots (queried with --no-lock to avoid lock contention with active backup/prune)
+        mock_ok.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
         // Remote snapshots (aligned: {"1111"} == {"1111"}, queried with --no-cache --no-lock)
         mock_ok.push_response(
             "restic --no-cache --no-lock snapshots --json",
@@ -838,8 +877,11 @@ target_repo = "{}"
         let mock_diverge = MockRunner::new();
         mock_diverge.allow_bin("restic");
         mock_diverge.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-        mock_diverge.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_diverge.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_diverge.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock_diverge.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
         mock_diverge.push_response(
             "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(snap_other),
@@ -864,8 +906,11 @@ target_repo = "{}"
         let mock_alien = MockRunner::new();
         mock_alien.allow_bin("restic");
         mock_alien.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-        mock_alien.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_alien.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_alien.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock_alien.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
         let alien_checks = run_doctor(&mock_alien, &valid_cfg_path, TargetOs::Other);
         let alien_cloud = alien_checks.iter().find(|c| c.name == "cloud").unwrap();
         assert!(!alien_cloud.ok, "mismatched config SHA-256 must fail cloud check");
@@ -958,8 +1003,11 @@ target_repo = "{}"
         let mock_bad = MockRunner::new();
         mock_bad.allow_bin("restic");
         mock_bad.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-        mock_bad.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_bad.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_bad.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock_bad.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
 
         let bad_checks = run_doctor(&mock_bad, &bad_cloud_cfg_path, TargetOs::Other);
         assert!(!bad_checks[0].ok);
@@ -1018,8 +1066,11 @@ enabled = false
             let mock = MockRunner::new();
             mock.allow_bin("restic");
             mock.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-            mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
-            mock.push_response("restic snapshots --json", CommandOutput::ok("[]"));
+            mock.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+            mock.push_response(
+                "restic --no-lock snapshots --json",
+                CommandOutput::ok("[]"),
+            );
             run_doctor(&mock, &cfg_path, TargetOs::Other)
         };
 
@@ -1165,13 +1216,16 @@ io_timeout_secs = 60
         let snap_1_and_2 = r#"[{"id":"1111","short_id":"1111","time":"2026-12-18T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]},{"id":"2222","short_id":"2222","time":"2026-12-17T00:00:00Z","hostname":"h","paths":["/data"],"tags":[]}]"#;
 
         // 1. defer_delete=true with extra snapshot on remote -> cloud check ok=true with deferred note,
-        //    remote restic call has bounded timeout (io_timeout_secs.max(120) = 120),
+        //    remote restic call has bounded timeout (io_timeout_secs.max(180) = 180),
         //    and disk_space checks both local_repo and meta_dir.
         let mock_defer = MockRunner::new();
         mock_defer.allow_bin("restic");
         mock_defer.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
-        mock_defer.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_defer.push_response("restic snapshots --json", CommandOutput::ok(snap_1));
+        mock_defer.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock_defer.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(snap_1),
+        );
         mock_defer.push_response(
             "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(snap_1_and_2),
@@ -1191,14 +1245,14 @@ io_timeout_secs = 60
                 c.program == "restic" && c.args == ["--no-cache", "--no-lock", "snapshots", "--json"]
             })
             .expect("remote restic snapshots call");
-        assert_eq!(remote_call.timeout_secs, Some(120));
+        assert_eq!(remote_call.timeout_secs, Some(180));
 
         // 2. Wrong password during `restic cat config` surfaces real error instead of "not initialized"
         let mock_pw = MockRunner::new();
         mock_pw.allow_bin("restic");
         mock_pw.push_response("restic version", CommandOutput::ok("restic 0.17.0\n"));
         mock_pw.push_response(
-            "restic cat config",
+            "restic --no-lock cat config",
             CommandOutput::err(1, "Fatal: wrong password or no key found"),
         );
         let pw_checks = run_doctor(&mock_pw, &cfg_path, TargetOs::Other);
@@ -1279,7 +1333,7 @@ defer_delete = true
         //    and orphaned quiesced state file fails Check 7!
         let (cfg_opt, _) = load_and_validate(&cfg_path, TargetOs::Other);
         let parsed_cfg = cfg_opt.unwrap();
-        let qstate = quiesced_state_path(&parsed_cfg);
+        let qstate = crate::backup::quiesced_state_path(&parsed_cfg);
         fs::write(
             &qstate,
             r#"{"stopped_docker":["db"],"stopped_openrc":[],"stopped_brew":[],"created_at":"2026-12-20T03:00:00Z"}"#,
@@ -1298,8 +1352,11 @@ defer_delete = true
         let mock_stale = MockRunner::new();
         mock_stale.allow_bin("restic");
         mock_stale.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
-        mock_stale.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock_stale.push_response("restic snapshots --json", CommandOutput::ok(local_snap));
+        mock_stale.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock_stale.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok(local_snap),
+        );
         mock_stale.push_response(
             "restic --no-cache --no-lock snapshots --json",
             CommandOutput::ok(remote_snaps),
@@ -1322,5 +1379,94 @@ defer_delete = true
         );
         assert!(last_run_check.detail.contains("ORPHANED QUIESCED SERVICES"));
         assert!(last_run_check.detail.contains("alpine-vault recover-services"));
+    }
+
+    #[test]
+    fn test_doctor_local_repo_uses_no_lock_and_detects_residual_sensitive_meta() {
+        let tmp = TempDir::new().unwrap();
+        let local_repo = tmp.path().join("local_repo");
+        let meta_dir = tmp.path().join("state").join("meta");
+        let data_dir = tmp.path().join("data");
+        let pw_file = tmp.path().join("restic.key");
+
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(meta_dir.join("db_dumps")).unwrap();
+        fs::create_dir_all(meta_dir.join("docker")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        write_password_file(&pw_file);
+
+        // Create leftover plaintext sensitive artifacts in meta_dir.
+        fs::write(meta_dir.join("db_dumps").join("pg.sql"), b"-- secret dump").unwrap();
+        fs::write(
+            meta_dir.join("docker").join("containers-inspect.json"),
+            b"[{\"Env\":[\"DB_PASS=secret\"]}]",
+        )
+        .unwrap();
+
+        let cfg_path = tmp.path().join("residual.toml");
+        let toml = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+cleanup_sensitive_meta_after_backup = true
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+gomaxprocs = 2
+
+[cloud]
+enabled = false
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+        );
+        fs::write(&cfg_path, &toml).unwrap();
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+        mock.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+        mock.push_response(
+            "restic --no-lock snapshots --json",
+            CommandOutput::ok("[]"),
+        );
+
+        let checks = run_doctor(&mock, &cfg_path, TargetOs::Other);
+        let repo_check = checks.iter().find(|c| c.name == "repository").unwrap();
+        assert!(repo_check.ok, "repository check should pass: {}", repo_check.detail);
+
+        // Verify local-mirror Check 5 used `--no-lock` and propagated `GOMAXPROCS=2`.
+        let calls = mock.calls();
+        let cat_call = calls
+            .iter()
+            .find(|c| c.program == "restic" && c.args == ["--no-lock", "cat", "config"])
+            .expect("doctor Check 5 must use --no-lock for cat config in local-mirror mode");
+        assert!(cat_call
+            .envs
+            .contains(&("GOMAXPROCS".to_string(), "2".to_string())));
+        let snap_call = calls
+            .iter()
+            .find(|c| c.program == "restic" && c.args == ["--no-lock", "snapshots", "--json"])
+            .expect("doctor Check 5 must use --no-lock for snapshots in local-mirror mode");
+        assert!(snap_call
+            .envs
+            .contains(&("GOMAXPROCS".to_string(), "2".to_string())));
+
+        // Verify Check 7 surfaces leftover sensitive artifacts when cleanup_sensitive_meta_after_backup = true.
+        let lr_check = checks.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(
+            lr_check.detail.contains("leftover plaintext sensitive metadata")
+                && lr_check.detail.contains("db_dumps")
+                && lr_check.detail.contains("docker/containers-inspect.json"),
+            "expected leftover sensitive metadata warning in detail, got: {}",
+            lr_check.detail
+        );
     }
 }
