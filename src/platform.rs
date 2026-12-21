@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,9 +64,16 @@ impl TargetOs {
             Self::MacOs => vec![
                 "**/Library/Caches".to_string(),
                 "**/Library/Caches/restic".to_string(),
+                "**/.cache/restic".to_string(),
                 "**/.Trash".to_string(),
                 "**/.DS_Store".to_string(),
                 "**/Library/Application Support/MobileSync".to_string(),
+                "**/Library/Containers/com.docker.docker/Data/vms".to_string(),
+                "**/OrbStack".to_string(),
+                "**/Library/Group Containers/HUAQ24HBR6.dev.orbstack".to_string(),
+                "**/Library/CloudStorage".to_string(),
+                "**/Library/Developer/Xcode/DerivedData".to_string(),
+                "**/Library/Developer/CoreSimulator".to_string(),
                 "/Volumes".to_string(),
                 "/private/tmp".to_string(),
                 "/private/var/vm".to_string(),
@@ -484,7 +491,7 @@ pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
     } else {
         format!("{norm_docker_root}/")
     };
-    let mut mounts = BTreeSet::new();
+    let mut chosen_by_dev_root: BTreeMap<(String, String), String> = BTreeMap::new();
 
     for line in mountinfo_content.lines() {
         let trimmed = line.trim();
@@ -500,6 +507,7 @@ pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
             continue;
         }
 
+        let major_minor = tokens[2];
         let raw_root = tokens[3];
         let raw_mp = tokens[4];
         let fstype = tokens[sep_idx + 1];
@@ -508,15 +516,43 @@ pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
             continue;
         }
 
-        let root = unescape_proc_mount_field(raw_root);
+        let norm_root = normalize_posix_path(&unescape_proc_mount_field(raw_root));
         let is_btrfs = fstype.eq_ignore_ascii_case("btrfs");
-        if root != "/" && !is_btrfs {
+        if norm_root != "/" && !is_btrfs {
             // Skip non-btrfs bind mounts (sub-tree mounts from an existing filesystem).
             continue;
         }
+        if is_btrfs && norm_root != "/" {
+            // For Btrfs, genuine subvolume root mounts have `root == subvol` (e.g. `/@home`
+            // with `subvol=/@home`). A bind mount of a subdirectory inside a subvolume has
+            // `root = "/@home/sub"` while `subvol = "/@home"` -> skip it.
+            if let Some(super_opts) = tokens.get(sep_idx + 3) {
+                if let Some(raw_sv) = super_opts
+                    .split(',')
+                    .find_map(|opt| opt.strip_prefix("subvol="))
+                {
+                    let unescaped_sv = unescape_proc_mount_field(raw_sv);
+                    let norm_sv = if unescaped_sv.starts_with('/') {
+                        normalize_posix_path(&unescaped_sv)
+                    } else {
+                        normalize_posix_path(&format!("/{unescaped_sv}"))
+                    };
+                    if !norm_sv.is_empty() && norm_root != norm_sv {
+                        continue;
+                    }
+                }
+            }
+        }
 
         let mp = normalize_posix_path(&unescape_proc_mount_field(raw_mp));
-        if mp.is_empty() || mp == "/" || !mp.starts_with('/') {
+        if mp.is_empty() || !mp.starts_with('/') {
+            continue;
+        }
+
+        // Record `/` under its `(major:minor, root)` so duplicate mounts of the root filesystem
+        // at secondary mountpoints are deduplicated, while `/` itself is omitted at the end.
+        if mp == "/" {
+            chosen_by_dev_root.insert((major_minor.to_string(), norm_root), mp);
             continue;
         }
 
@@ -530,9 +566,25 @@ pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
             continue;
         }
 
-        mounts.insert(mp);
+        // Deduplicate mounts of the exact same `(major:minor, root)` device+subpath,
+        // keeping only the shortest (or first, if equal length) mountpoint.
+        let key = (major_minor.to_string(), norm_root);
+        match chosen_by_dev_root.get_mut(&key) {
+            Some(existing) => {
+                if mp.len() < existing.len() {
+                    *existing = mp;
+                }
+            }
+            None => {
+                chosen_by_dev_root.insert(key, mp);
+            }
+        }
     }
 
+    let mounts: BTreeSet<String> = chosen_by_dev_root
+        .into_values()
+        .filter(|mp| mp != "/")
+        .collect();
     mounts.into_iter().collect()
 }
 
@@ -776,6 +828,48 @@ cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
         assert_eq!(
             discovered,
             vec!["/data/docker".to_string(), "/srv".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_macos_default_excludes_cover_docker_orbstack_cloudstorage_and_dev_caches() {
+        let macos = TargetOs::MacOs.default_excludes(true);
+        for expected in [
+            "**/Library/Containers/com.docker.docker/Data/vms",
+            "**/OrbStack",
+            "**/Library/Group Containers/HUAQ24HBR6.dev.orbstack",
+            "**/Library/CloudStorage",
+            "**/Library/Developer/Xcode/DerivedData",
+            "**/Library/Developer/CoreSimulator",
+            "**/.cache/restic",
+        ] {
+            assert!(
+                macos.iter().any(|e| e == expected),
+                "macOS default excludes missing '{expected}': {macos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_btrfs_subvolume_bind_mount_and_duplicate_dev_root_deduplication() {
+        let mountinfo = "\
+22 1 0:30 /@ / rw,relatime shared:1 - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+23 22 0:30 /@ /opt/root_dup rw,relatime shared:1 - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+24 22 0:30 /@home /opt/home_mirror rw,relatime shared:2 - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
+25 22 0:30 /@home /home rw,relatime shared:2 - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
+26 22 0:30 /@home/alice/bind /srv/alice_bind rw,relatime shared:3 - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
+27 22 0:30 /@var /var rw,relatime shared:4 - btrfs /dev/sda2 rw,subvolid=258,subvol=@var
+28 22 8:16 / /srv/data_alias rw,relatime shared:5 - ext4 /dev/sdb1 rw
+29 22 8:16 / /data rw,relatime shared:5 - ext4 /dev/sdb1 rw
+";
+        let discovered = discover_local_linux_mounts_from_mountinfo(mountinfo, &[]);
+        assert_eq!(
+            discovered,
+            vec![
+                "/data".to_string(),
+                "/home".to_string(),
+                "/var".to_string(),
+            ]
         );
     }
 }

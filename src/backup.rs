@@ -1870,6 +1870,7 @@ mod tests {
                 host_id: String::new(),
                 retention_tag: String::new(),
                 restic_timeout_secs: 0,
+                gomaxprocs: 0,
                 retention: RetentionConfig::default(),
             },
             cloud: CloudConfig {
@@ -1936,13 +1937,13 @@ mod tests {
             "docker network ls --format {{json .}}",
             CommandOutput::ok("{\"Driver\":\"bridge\",\"Name\":\"bridge\"}\n"),
         );
-        mock.push_response("sh -c pg_dumpall", CommandOutput::ok("-- pg dump\n"));
+        mock.push_response("sh -ec pg_dumpall", CommandOutput::ok("-- pg dump\n"));
         mock.push_response(
             "docker inspect -f {{.State.Running}} app-db",
             CommandOutput::ok("true\n"),
         );
         mock.push_response(
-            "sh -c sqlite3 app.db .dump",
+            "sh -ec sqlite3 app.db .dump",
             CommandOutput::ok("-- sqlite dump\n"),
         );
         mock.push_response(
@@ -1983,7 +1984,7 @@ mod tests {
         let calls = mock.calls();
         let idx_before_dump = calls
             .iter()
-            .position(|c| c.program == "sh" && c.args == ["-c", "pg_dumpall"])
+            .position(|c| c.program == "sh" && c.args == ["-ec", "pg_dumpall"])
             .expect("before_stop db dump call");
         let idx_stop = calls
             .iter()
@@ -1991,7 +1992,7 @@ mod tests {
             .expect("docker stop call");
         let idx_while_dump = calls
             .iter()
-            .position(|c| c.program == "sh" && c.args == ["-c", "sqlite3 app.db .dump"])
+            .position(|c| c.program == "sh" && c.args == ["-ec", "sqlite3 app.db .dump"])
             .expect("while_stopped db dump call");
         let idx_vol_export = calls
             .iter()
@@ -2169,13 +2170,13 @@ mod tests {
             "docker volume ls --format {{json .}}",
             CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n"),
         );
-        mock.push_response("sh -c pg_dumpall", CommandOutput::ok("-- pg dump\n"));
+        mock.push_response("sh -ec pg_dumpall", CommandOutput::ok("-- pg dump\n"));
         mock.push_response(
             "docker inspect -f {{.State.Running}} app-db",
             CommandOutput::ok("true\n"),
         );
         mock.push_response(
-            "sh -c sqlite3 app.db .dump",
+            "sh -ec sqlite3 app.db .dump",
             CommandOutput::ok("-- sqlite dump\n"),
         );
         // Simulate restic backup failure
@@ -2524,7 +2525,7 @@ mod tests {
             "docker volume ls --format {{json .}}",
             CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n"),
         );
-        mock_top_err.push_response("sh -c pg_dumpall", CommandOutput::ok("-- pg dump\n"));
+        mock_top_err.push_response("sh -ec pg_dumpall", CommandOutput::ok("-- pg dump\n"));
         mock_top_err.push_response(
             "docker image inspect alpine:latest",
             CommandOutput::err(1, "No such image"),
@@ -2535,7 +2536,7 @@ mod tests {
             CommandOutput::ok("true\n"),
         );
         mock_top_err.push_response(
-            "sh -c sqlite3 app.db .dump",
+            "sh -ec sqlite3 app.db .dump",
             CommandOutput::ok("-- sqlite dump\n"),
         );
         let err_json = format!(

@@ -290,6 +290,78 @@ fn is_macos_current_user_root(runner: &dyn CommandRunner) -> bool {
         || crate::platform::is_current_user_root() == Some(true)
 }
 
+fn macos_current_username(runner: &dyn CommandRunner) -> Option<String> {
+    let whoami_cmd = CommandSpec::new("whoami").timeout_secs(10);
+    if let Ok(out) = runner.run(&whoami_cmd) {
+        if out.success() {
+            let name = out.stdout.trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    std::env::var("USER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Strips basic ANSI CSI escape sequences (`\x1b[...m`) from a string.
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Parses `rc-status --servicelist` stdout and returns the names of services currently in
+/// the `started` state (preserving output order, deduplicated).
+fn parse_rc_status_started_services(stdout: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut started = Vec::new();
+    for raw_line in stdout.lines() {
+        let clean = strip_ansi_escapes(raw_line);
+        let Some((left, right)) = clean.split_once('[') else {
+            continue;
+        };
+        let Some((status_inner, _)) = right.split_once(']') else {
+            continue;
+        };
+        let svc = left.trim();
+        if svc.is_empty() || svc.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let status_word = status_inner.split_whitespace().next().unwrap_or("");
+        if status_word.eq_ignore_ascii_case("started") && seen.insert(svc.to_string()) {
+            started.push(svc.to_string());
+        }
+    }
+    started
+}
+
+fn query_openrc_started_services(runner: &dyn CommandRunner) -> Option<Vec<String>> {
+    let cmd = CommandSpec::new("rc-status")
+        .arg("--servicelist")
+        .env("EINFO_COLOR", "NO")
+        .timeout_secs(15);
+    let out = runner.run(&cmd).ok()?;
+    if !out.success() {
+        return None;
+    }
+    Some(parse_rc_status_started_services(&out.stdout))
+}
+
 /// Deduplicates entries while preserving their original order and skipping empty values.
 fn dedup_preserving_order(items: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -401,6 +473,12 @@ impl<'a> ServiceGuard<'a> {
                 );
             }
             if inspect_out.stdout.trim() == "true" {
+                // WAL pre-write BEFORE calling stop so SIGKILL/OOM/power-loss during the
+                // stop wait window already has the service recorded for crash recovery.
+                // If stop fails, keep it in `guard` so Drop attempts clean restart/recovery.
+                guard.stopped_docker.push(container.clone());
+                guard.persist_state();
+
                 let stop = CommandSpec::new("docker")
                     .args(["stop", "-t", &docker_stop_timeout, &container])
                     .timeout_secs(timeout);
@@ -414,60 +492,120 @@ impl<'a> ServiceGuard<'a> {
                         stop_out.stderr.trim()
                     );
                 }
-                guard.stopped_docker.push(container);
-                guard.persist_state();
             }
         }
 
         // 2. OpenRC services (Alpine / Linux)
         if os.is_linux() {
-            for svc in dedup_preserving_order(&cfg.stop_openrc_services) {
-                let status = CommandSpec::new("rc-service")
-                    .args([&svc, "status"])
-                    .timeout_secs(timeout);
-                let status_out = runner.run(&status).with_context(|| {
-                    format!("failed to execute rc-service status for '{svc}'")
-                })?;
-                if status_out.success() {
-                    let stop = CommandSpec::new("rc-service")
-                        .args([&svc, "stop"])
-                        .timeout_secs(timeout);
-                    let stop_out = runner.run(&stop).with_context(|| {
-                        format!("failed to execute rc-service stop for '{svc}'")
-                    })?;
-                    if !stop_out.success() {
-                        bail!(
-                            "rc-service '{svc}' stop failed (exit {}): {}",
-                            stop_out.status_code,
-                            stop_out.stderr.trim()
-                        );
-                    }
-                    guard.stopped_openrc.push(svc);
-                    guard.persist_state();
-                } else {
-                    let stderr_lower = status_out.stderr.to_lowercase();
-                    let init_dir = Path::new("/etc/init.d");
-                    let missing_init_script = init_dir.is_dir() && !init_dir.join(&svc).exists();
-                    let is_missing = stderr_lower.contains("does not exist")
-                        || missing_init_script
-                        || (status_out.status_code == 1 && !init_dir.is_dir());
-                    if is_missing {
-                        bail!(
-                            "configured OpenRC service '{svc}' in quiesce.stop_openrc_services does not exist or status check failed (exit {}): {}",
-                            status_out.status_code,
-                            status_out.stderr.trim()
-                        );
-                    }
-                    if status_out.status_code != 3 {
-                        tracing::warn!(
-                            service = %svc,
-                            status_code = status_out.status_code,
-                            stderr = %status_out.stderr.trim(),
-                            "OpenRC service is not running (e.g. crashed/inactive); skipping stop"
-                        );
-                    }
-                    // OpenRC exit code 3 indicates the service exists and is stopped; skip cleanly.
+            let openrc_services = dedup_preserving_order(&cfg.stop_openrc_services);
+            if !openrc_services.is_empty() {
+                if os == TargetOs::Linux && !runner.which("rc-service") {
+                    bail!(
+                        "OpenRC ('rc-service') is unavailable on this non-Alpine Linux host, but quiesce.stop_openrc_services is configured ({openrc_services:?}); clear stop_openrc_services or run on an OpenRC host"
+                    );
                 }
+
+                let before_started = query_openrc_started_services(runner).unwrap_or_default();
+                let record_cascaded_openrc = |guard: &mut ServiceGuard<'a>| {
+                    if before_started.is_empty() || guard.stopped_openrc.is_empty() {
+                        return;
+                    }
+                    if let Some(after_started) = query_openrc_started_services(runner) {
+                        let after_set: HashSet<String> = after_started.into_iter().collect();
+                        let already: HashSet<String> =
+                            guard.stopped_openrc.iter().cloned().collect();
+                        let mut added = false;
+                        for svc in &before_started {
+                            if !after_set.contains(svc) && !already.contains(svc) {
+                                tracing::info!(
+                                    service = %svc,
+                                    "detected OpenRC service cascade-stopped by dependency; recording for restart"
+                                );
+                                guard.stopped_openrc.push(svc.clone());
+                                added = true;
+                            }
+                        }
+                        if added {
+                            guard.persist_state();
+                        }
+                    }
+                };
+
+                for svc in openrc_services {
+                    let status = CommandSpec::new("rc-service")
+                        .args([&svc, "status"])
+                        .timeout_secs(timeout);
+                    let status_out = match runner.run(&status) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            record_cascaded_openrc(&mut guard);
+                            return Err(err).with_context(|| {
+                                format!("failed to execute rc-service status for '{svc}'")
+                            });
+                        }
+                    };
+                    // Exit 0 = started, Exit 16 = starting (treat as active so it does not finish
+                    // starting and write data mid-backup).
+                    if status_out.success() || status_out.status_code == 16 {
+                        if status_out.status_code == 16 {
+                            tracing::info!(
+                                service = %svc,
+                                "OpenRC service is currently starting (exit 16); treating as active and stopping"
+                            );
+                        }
+                        // WAL pre-write BEFORE calling stop; keep in guard on failure for Drop recovery.
+                        guard.stopped_openrc.push(svc.clone());
+                        guard.persist_state();
+
+                        let stop = CommandSpec::new("rc-service")
+                            .args([&svc, "stop"])
+                            .timeout_secs(timeout);
+                        let stop_out = match runner.run(&stop) {
+                            Ok(out) => out,
+                            Err(err) => {
+                                record_cascaded_openrc(&mut guard);
+                                return Err(err).with_context(|| {
+                                    format!("failed to execute rc-service stop for '{svc}'")
+                                });
+                            }
+                        };
+                        if !stop_out.success() {
+                            record_cascaded_openrc(&mut guard);
+                            bail!(
+                                "rc-service '{svc}' stop failed (exit {}): {}",
+                                stop_out.status_code,
+                                stop_out.stderr.trim()
+                            );
+                        }
+                    } else {
+                        let stderr_lower = status_out.stderr.to_lowercase();
+                        let init_dir = Path::new("/etc/init.d");
+                        let missing_init_script =
+                            init_dir.is_dir() && !init_dir.join(&svc).exists();
+                        let is_missing = stderr_lower.contains("does not exist")
+                            || missing_init_script
+                            || (status_out.status_code == 1 && !init_dir.is_dir());
+                        if is_missing {
+                            record_cascaded_openrc(&mut guard);
+                            bail!(
+                                "configured OpenRC service '{svc}' in quiesce.stop_openrc_services does not exist or status check failed (exit {}): {}",
+                                status_out.status_code,
+                                status_out.stderr.trim()
+                            );
+                        }
+                        if status_out.status_code != 3 {
+                            tracing::warn!(
+                                service = %svc,
+                                status_code = status_out.status_code,
+                                stderr = %status_out.stderr.trim(),
+                                "OpenRC service is not running (e.g. crashed/inactive); skipping stop"
+                            );
+                        }
+                        // OpenRC exit code 3 indicates the service exists and is stopped; skip cleanly.
+                    }
+                }
+
+                record_cascaded_openrc(&mut guard);
             }
         }
 
@@ -492,19 +630,30 @@ impl<'a> ServiceGuard<'a> {
                 }
 
                 let entries = parse_brew_services_entries(&list_out.stdout);
+                let mut cached_current_user: Option<Option<String>> = None;
                 let mut cached_is_root: Option<bool> = None;
                 for svc in brew_services {
                     match entries.get(&svc) {
                         Some(entry) if entry.status == "started" => {
-                            if entry.user.as_deref() == Some("root") {
-                                let is_root = *cached_is_root
-                                    .get_or_insert_with(|| is_macos_current_user_root(runner));
-                                if !is_root {
-                                    bail!(
-                                        "Homebrew service '{svc}' is running as root; a non-root user/LaunchAgent cannot stop it (remove from stop_brew_services or run with root privileges)"
-                                    );
+                            if let Some(ref owner) = entry.user {
+                                let current_user = cached_current_user
+                                    .get_or_insert_with(|| macos_current_username(runner))
+                                    .as_deref();
+                                if current_user != Some(owner.as_str()) {
+                                    let is_root = *cached_is_root
+                                        .get_or_insert_with(|| is_macos_current_user_root(runner));
+                                    if !is_root {
+                                        let who = current_user.unwrap_or("<unknown>");
+                                        bail!(
+                                            "Homebrew service '{svc}' is owned by '{owner}' and cannot be stopped by '{who}' (remove from stop_brew_services or run as '{owner}' / with root privileges)"
+                                        );
+                                    }
                                 }
                             }
+                            // WAL pre-write BEFORE calling stop; keep in guard on failure for Drop recovery.
+                            guard.stopped_brew.push(svc.clone());
+                            guard.persist_state();
+
                             let stop = CommandSpec::new("brew")
                                 .args(["services", "stop", &svc])
                                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
@@ -519,8 +668,6 @@ impl<'a> ServiceGuard<'a> {
                                     stop_out.stderr.trim()
                                 );
                             }
-                            guard.stopped_brew.push(svc);
-                            guard.persist_state();
                         }
                         Some(_) => {
                             // Service exists in `brew services list` but is not started (e.g. "none"/"stopped").
@@ -655,8 +802,7 @@ pub fn run_db_dumps(
         let target = out_dir.join(filename);
         let tmp_target = out_dir.join(format!(".{filename}.tmp"));
         let spec = CommandSpec::new("sh")
-            .arg("-c")
-            .arg(&dump.command)
+            .args(["-ec", &dump.command])
             .timeout_secs(timeout_secs);
 
         let output = match runner.run_to_file(&spec, &tmp_target) {
@@ -781,10 +927,14 @@ mod tests {
 
         let raw_calls = mock.calls();
         assert!(
-            raw_calls
-                .iter()
-                .all(|c| c.timeout_secs == Some(cfg.command_timeout_secs)),
-            "all quiesce and restore commands should carry command_timeout_secs"
+            raw_calls.iter().all(|c| {
+                if c.program == "rc-status" {
+                    c.timeout_secs == Some(15)
+                } else {
+                    c.timeout_secs == Some(cfg.command_timeout_secs)
+                }
+            }),
+            "all quiesce and restore commands should carry expected timeouts"
         );
         // All restart commands in Drop must ignore shutdown signals; stop/inspect commands must not.
         for c in &raw_calls {
@@ -804,6 +954,7 @@ mod tests {
                 "docker inspect -f {{.State.Running}} stopped_app",
                 "docker inspect -f {{.State.Running}} postgres",
                 "docker stop -t 60 postgres",
+                "rc-status --servicelist",
                 "rc-service nginx status",
                 "rc-service nginx stop",
                 "rc-service cron status",
@@ -907,11 +1058,13 @@ mod tests {
                 "docker stop -t 60 app1",
                 "docker inspect -f {{.State.Running}} app2",
                 "docker stop -t 60 app2",
+                "rc-status --servicelist",
                 "rc-service nginx status",
                 "rc-service nginx stop",
                 "rc-service mariadb status",
                 "rc-service mariadb stop",
-                // Automatic rollback via Drop on partial guard
+                // WAL pre-write keeps mariadb in guard on stop failure so Drop recovers it too
+                "rc-service mariadb start",
                 "rc-service nginx start",
                 "docker start app2",
                 "docker start app1",
@@ -935,6 +1088,7 @@ mod tests {
                  nginx         started admin ~/Library/LaunchAgents/homebrew.mxcl.nginx.plist\n",
             ),
         );
+        mock.push_response("whoami", CommandOutput::ok("admin\n"));
 
         let cfg = QuiesceConfig {
             stop_docker_containers: vec!["web".into()],
@@ -982,6 +1136,7 @@ mod tests {
                 "docker inspect -f {{.State.Running}} web",
                 "docker stop -t 60 web",
                 "brew services list",
+                "whoami",
                 "brew services stop postgresql@16",
                 "brew services stop nginx",
                 // Reverse restore: brew rev -> docker rev
@@ -1014,11 +1169,11 @@ mod tests {
     fn test_run_db_dumps_filters_by_timing_and_writes_files() {
         let mock = MockRunner::new();
         mock.push_response(
-            "sh -c pg_dumpall -U postgres",
+            "sh -ec pg_dumpall -U postgres",
             CommandOutput::ok("-- postgres dump\nCREATE TABLE t(id int);\n"),
         );
         mock.push_response(
-            "sh -c sqlite3 /data/app.db .dump",
+            "sh -ec sqlite3 /data/app.db .dump",
             CommandOutput::ok("BEGIN TRANSACTION;\nCOMMIT;\n"),
         );
 
@@ -1050,6 +1205,7 @@ mod tests {
         );
         assert!(!out_dir.join("sqlite.sql").exists());
         assert_eq!(mock.calls()[0].timeout_secs, Some(120));
+        assert_eq!(mock.calls()[0].args, vec!["-ec", "pg_dumpall -U postgres"]);
 
         // Run WhileStopped only
         let while_files =
@@ -1075,7 +1231,7 @@ mod tests {
         // Failed dump returns descriptive error with name and stderr
         let err_mock = MockRunner::new();
         err_mock.push_response(
-            "sh -c mysqldump --all-databases",
+            "sh -ec mysqldump --all-databases",
             CommandOutput::err(2, "access denied for user"),
         );
         let failing_dump = vec![DbDumpConfig {
@@ -1147,6 +1303,7 @@ mod tests {
             vec![
                 "docker inspect -f {{.State.Running}} db",
                 "docker stop -t 60 db",
+                "rc-status --servicelist",
                 "docker start db",
             ]
         );
@@ -1174,6 +1331,7 @@ mod tests {
         assert_eq!(
             format_calls(&mock_alpine.calls()),
             vec![
+                "rc-status --servicelist",
                 "rc-service nginx status",
                 "rc-service nginx stop",
                 "rc-service typo_db status",
@@ -1190,6 +1348,7 @@ mod tests {
                  postgresql@16 started admin ~/Library/LaunchAgents/pg.plist\n",
             ),
         );
+        mock_mac.push_response("whoami", CommandOutput::ok("admin\n"));
         let mac_cfg = QuiesceConfig {
             stop_brew_services: vec!["postgresql@16".into(), "typo-redis".into()],
             ..Default::default()
@@ -1207,6 +1366,7 @@ mod tests {
             format_calls(&mock_mac.calls()),
             vec![
                 "brew services list",
+                "whoami",
                 "brew services stop postgresql@16",
                 "brew services start postgresql@16",
             ]
@@ -1216,7 +1376,7 @@ mod tests {
     #[test]
     fn test_run_db_dumps_rejects_zero_byte_output() {
         let mock = MockRunner::new();
-        mock.push_response("sh -c empty_dump", CommandOutput::ok(""));
+        mock.push_response("sh -ec empty_dump", CommandOutput::ok(""));
 
         let dumps = vec![DbDumpConfig {
             name: "empty-pg".into(),
@@ -1267,8 +1427,8 @@ mod tests {
             })
         );
 
-        // When `id -u` reports non-root (501), attempting to quiesce a root-owned Brew service
-        // must fail fast with an actionable message and roll back already-stopped services.
+        // When `whoami` reports `admin` and `id -u` reports non-root (501), attempting to quiesce
+        // a root-owned Brew service must fail fast with an actionable message and roll back.
         let mock = MockRunner::new();
         mock.push_response(
             "brew services list",
@@ -1278,6 +1438,7 @@ mod tests {
                  nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
             ),
         );
+        mock.push_response("whoami", CommandOutput::ok("admin\n"));
         mock.push_response("id -u", CommandOutput::ok("501\n"));
         let cfg = QuiesceConfig {
             stop_brew_services: vec!["postgresql@16".into(), "nginx".into()],
@@ -1288,26 +1449,29 @@ mod tests {
             .expect("root-owned brew service must fail for non-root user")
             .to_string();
         assert!(err.contains("nginx"));
-        assert!(err.contains("running as root"));
+        assert!(err.contains("owned by 'root'"));
+        assert!(err.contains("cannot be stopped by 'admin'"));
         assert_eq!(
             format_calls(&mock.calls()),
             vec![
                 "brew services list",
+                "whoami",
                 "brew services stop postgresql@16",
                 "id -u",
                 "brew services start postgresql@16",
             ]
         );
 
-        // When `id -u` reports root (0), stopping a root-owned Brew service is permitted.
+        // When `id -u` reports root (0), stopping a Brew service owned by another user is permitted.
         let root_mock = MockRunner::new();
         root_mock.push_response(
             "brew services list",
             CommandOutput::ok(
                 "Name          Status  User  File\n\
-                 nginx         started root  /Library/LaunchDaemons/nginx.plist\n",
+                 nginx         started bob   /Users/bob/Library/LaunchAgents/nginx.plist\n",
             ),
         );
+        root_mock.push_response("whoami", CommandOutput::ok("root\n"));
         root_mock.push_response("id -u", CommandOutput::ok("0\n"));
         let root_cfg = QuiesceConfig {
             stop_brew_services: vec!["nginx".into()],
@@ -1315,13 +1479,14 @@ mod tests {
         };
         {
             let guard = ServiceGuard::quiesce(&root_mock, &root_cfg, TargetOs::MacOs)
-                .expect("root user via id -u == 0 should be allowed to stop root brew service");
+                .expect("root user via id -u == 0 should be allowed to stop other user's brew service");
             assert_eq!(guard.stopped_brew(), &["nginx"]);
         }
         assert_eq!(
             format_calls(&root_mock.calls()),
             vec![
                 "brew services list",
+                "whoami",
                 "id -u",
                 "brew services stop nginx",
                 "brew services start nginx",
@@ -1495,6 +1660,214 @@ mod tests {
         assert_eq!(
             format_calls(&retry_mock.calls()),
             vec!["docker start postgres"]
+        );
+    }
+
+    #[test]
+    fn test_quiesce_wal_pre_write_records_service_before_stop_executes() {
+        use std::sync::{Arc, Mutex};
+
+        struct WalObservingRunner {
+            inner: MockRunner,
+            state_file: PathBuf,
+            observed_on_stop: Arc<Mutex<Vec<(String, QuiescedState)>>>,
+        }
+
+        impl CommandRunner for WalObservingRunner {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+                let is_stop = (spec.program == "docker" && spec.args.first().map(String::as_str) == Some("stop"))
+                    || (spec.program == "rc-service" && spec.args.get(1).map(String::as_str) == Some("stop"))
+                    || (spec.program == "brew" && spec.args.get(1).map(String::as_str) == Some("stop"));
+                if is_stop {
+                    let raw = std::fs::read_to_string(&self.state_file).unwrap_or_else(|e| {
+                        panic!(
+                            "WAL state file must ALREADY exist on disk BEFORE {} {:?} runs: {e}",
+                            spec.program, spec.args
+                        )
+                    });
+                    let state: QuiescedState = serde_json::from_str(&raw).unwrap();
+                    self.observed_on_stop
+                        .lock()
+                        .unwrap()
+                        .push((format!("{} {}", spec.program, spec.args.join(" ")), state));
+                }
+                self.inner.run(spec)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("wal-quiesced.json");
+
+        let inner = MockRunner::new();
+        inner.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        inner.push_response(
+            "rc-service nginx status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let runner = WalObservingRunner {
+            inner: inner.clone(),
+            state_file: state_file.clone(),
+            observed_on_stop: Arc::clone(&observed),
+        };
+
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db".into()],
+            stop_openrc_services: vec!["nginx".into()],
+            ..Default::default()
+        };
+        {
+            let _guard = ServiceGuard::quiesce_with_state_file(
+                &runner,
+                &cfg,
+                TargetOs::Alpine,
+                Some(state_file.clone()),
+            )
+            .unwrap();
+        }
+
+        let snapshots = observed.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].0, "docker stop -t 60 db");
+        assert_eq!(snapshots[0].1.stopped_docker, vec!["db"]);
+        assert!(snapshots[0].1.stopped_openrc.is_empty());
+
+        assert_eq!(snapshots[1].0, "rc-service nginx stop");
+        assert_eq!(snapshots[1].1.stopped_docker, vec!["db"]);
+        assert_eq!(snapshots[1].1.stopped_openrc, vec!["nginx"]);
+    }
+
+    #[test]
+    fn test_openrc_exit_16_cascaded_dependent_services_and_non_alpine_linux_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("openrc-cascade.json");
+
+        // 1. OpenRC exit 16 (`starting`) is treated as active and stopped;
+        //    `rc-status --servicelist` before/after detects cascade-stopped `php-fpm83`,
+        //    records it into guard & WAL, and restarts it in Drop.
+        let mock = MockRunner::new();
+        mock.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " acpid                                    [  started  ]\n\
+                 postgresql                               [  started  ]\n\
+                 php-fpm83                                [  started  ]\n\
+                 redis                                    [  starting ]\n\
+                 crond                                    [  stopped  ]\n",
+            ),
+        );
+        mock.push_response(
+            "rc-service postgresql status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        mock.push_response(
+            "rc-service redis status",
+            CommandOutput::err(16, " * status: starting\n"),
+        );
+        // After stopping postgresql and redis, php-fpm83 was cascade-stopped by OpenRC.
+        mock.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " acpid                                    [  started  ]\n\
+                 postgresql                               [  stopped  ]\n\
+                 php-fpm83                                [  stopped  ]\n\
+                 redis                                    [  stopped  ]\n\
+                 crond                                    [  stopped  ]\n",
+            ),
+        );
+
+        let cfg = QuiesceConfig {
+            stop_openrc_services: vec!["postgresql".into(), "redis".into()],
+            ..Default::default()
+        };
+        {
+            let guard = ServiceGuard::quiesce_with_state_file(
+                &mock,
+                &cfg,
+                TargetOs::Alpine,
+                Some(state_file.clone()),
+            )
+            .expect("OpenRC quiesce with exit-16 and cascade should succeed");
+            assert_eq!(
+                guard.stopped_openrc(),
+                &["postgresql", "redis", "php-fpm83"]
+            );
+            let saved: QuiescedState =
+                serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+            assert_eq!(
+                saved.stopped_openrc,
+                vec!["postgresql", "redis", "php-fpm83"]
+            );
+        }
+
+        assert_eq!(
+            format_calls(&mock.calls()),
+            vec![
+                "rc-status --servicelist",
+                "rc-service postgresql status",
+                "rc-service postgresql stop",
+                "rc-service redis status",
+                "rc-service redis stop",
+                "rc-status --servicelist",
+                // Drop restarts cascaded service + configured services in reverse order
+                "rc-service php-fpm83 start",
+                "rc-service redis start",
+                "rc-service postgresql start",
+            ]
+        );
+
+        // 2. Non-Alpine TargetOs::Linux without `rc-service` bails clearly.
+        let linux_mock = MockRunner::new();
+        linux_mock.allow_bin("docker"); // rc-service is NOT available
+        let err = ServiceGuard::quiesce(&linux_mock, &cfg, TargetOs::Linux)
+            .err()
+            .expect("non-Alpine Linux without rc-service must fail")
+            .to_string();
+        assert!(
+            err.contains("rc-service") && err.contains("non-Alpine Linux"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_macos_brew_rejects_any_other_non_matching_owner_for_non_root() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name   Status  User  File\n\
+                 redis  started alice ~/Library/LaunchAgents/redis.plist\n\
+                 mysql  started bob   /Users/bob/Library/LaunchAgents/mysql.plist\n",
+            ),
+        );
+        mock.push_response("whoami", CommandOutput::ok("alice\n"));
+        mock.push_response("id -u", CommandOutput::ok("501\n"));
+
+        let cfg = QuiesceConfig {
+            stop_brew_services: vec!["redis".into(), "mysql".into()],
+            ..Default::default()
+        };
+        let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
+            .err()
+            .expect("brew service owned by bob must fail for non-root alice")
+            .to_string();
+        assert!(err.contains("mysql"), "error should mention mysql: {err}");
+        assert!(
+            err.contains("owned by 'bob'") && err.contains("cannot be stopped by 'alice'"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            format_calls(&mock.calls()),
+            vec![
+                "brew services list",
+                "whoami",
+                "brew services stop redis",
+                "id -u",
+                "brew services start redis",
+            ]
         );
     }
 }

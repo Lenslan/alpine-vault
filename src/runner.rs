@@ -132,9 +132,9 @@ pub trait CommandRunner: Send + Sync {
 
     fn which(&self, program: &str) -> bool {
         let probe = if cfg!(windows) {
-            CommandSpec::new("where").arg(program)
+            CommandSpec::new("where").arg(program).timeout_secs(15)
         } else {
-            CommandSpec::new("which").arg(program)
+            CommandSpec::new("which").arg(program).timeout_secs(15)
         };
         self.run(&probe).map(|o| o.success()).unwrap_or(false)
     }
@@ -164,69 +164,141 @@ fn append_bounded(buf: &mut Vec<u8>, line: &[u8], limit: usize) {
     }
 }
 
-/// Reads stdout line-by-line while capping RAM usage:
-/// - Retains `"message_type":"summary"` lines in their own dedicated buffer up to `limit` bytes
-///   so even massive floods of `"message_type":"error"` lines can never evict or drop the summary.
-/// - Retains `"message_type":"error"` lines in a separate buffer up to `limit` bytes.
-/// - Retains a rolling tail buffer of recent non-priority lines capped at `limit` bytes.
-/// - Always drains the underlying reader to EOF so child processes never stall on a full pipe.
-fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
-    let mut buf_reader = BufReader::new(reader);
-    let mut line_buf = Vec::new();
-    let mut summary = Vec::new();
-    let mut errors = Vec::new();
-    let mut tail: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut tail_bytes: usize = 0;
-
+/// Reads a single `\n`-terminated line (or to EOF) into `out`, retaining at most `max_line` bytes
+/// while draining any excess bytes up to `\n` without allocating unbounded memory on newline-less blobs.
+/// Returns the total number of bytes consumed from `reader` (`0` on EOF).
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total_read = 0usize;
     loop {
-        line_buf.clear();
-        let n = buf_reader.read_until(b'\n', &mut line_buf)?;
-        if n == 0 {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
             break;
         }
-        if limit == 0 {
-            continue;
+        let (consume, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+        if out.len() < max_line {
+            let to_copy = (max_line - out.len()).min(consume);
+            out.extend_from_slice(&available[..to_copy]);
         }
+        reader.consume(consume);
+        total_read += consume;
+        if found_newline {
+            break;
+        }
+    }
+    Ok(total_read)
+}
 
-        if is_summary_json_line(&line_buf) {
-            append_bounded(&mut summary, &line_buf, limit);
-        } else if is_error_json_line(&line_buf) {
-            append_bounded(&mut errors, &line_buf, limit);
+#[derive(Default)]
+struct BoundedStdoutState {
+    summary: Vec<u8>,
+    errors: Vec<u8>,
+    tail: VecDeque<Vec<u8>>,
+    tail_bytes: usize,
+}
+
+impl BoundedStdoutState {
+    fn push_line(&mut self, line_buf: &[u8], limit: usize) {
+        if limit == 0 || line_buf.is_empty() {
+            return;
+        }
+        if is_summary_json_line(line_buf) {
+            append_bounded(&mut self.summary, line_buf, limit);
+        } else if is_error_json_line(line_buf) {
+            append_bounded(&mut self.errors, line_buf, limit);
         } else if line_buf.len() >= limit {
-            tail.clear();
+            self.tail.clear();
             let start = line_buf.len() - limit;
-            tail.push_back(line_buf[start..].to_vec());
-            tail_bytes = limit;
+            self.tail.push_back(line_buf[start..].to_vec());
+            self.tail_bytes = limit;
         } else {
-            tail_bytes += line_buf.len();
-            tail.push_back(line_buf.clone());
-            while tail_bytes > limit {
-                if let Some(evicted) = tail.pop_front() {
-                    tail_bytes = tail_bytes.saturating_sub(evicted.len());
+            self.tail_bytes += line_buf.len();
+            self.tail.push_back(line_buf.to_vec());
+            while self.tail_bytes > limit {
+                if let Some(evicted) = self.tail.pop_front() {
+                    self.tail_bytes = self.tail_bytes.saturating_sub(evicted.len());
                 } else {
-                    tail_bytes = 0;
+                    self.tail_bytes = 0;
                     break;
                 }
             }
         }
     }
 
-    let mut out = Vec::with_capacity(tail_bytes + errors.len() + summary.len() + 2);
-    for chunk in tail {
-        out.extend_from_slice(&chunk);
-    }
-    if !errors.is_empty() {
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.push(b'\n');
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(self.tail_bytes + self.errors.len() + self.summary.len() + 2);
+        for chunk in &self.tail {
+            out.extend_from_slice(chunk);
         }
-        out.extend_from_slice(&errors);
-    }
-    if !summary.is_empty() {
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.push(b'\n');
+        if !self.errors.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&self.errors);
         }
-        out.extend_from_slice(&summary);
+        if !self.summary.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&self.summary);
+        }
+        out
     }
+}
+
+fn read_bounded_stdout_into<R: Read>(
+    reader: R,
+    limit: usize,
+    state: &Arc<Mutex<BoundedStdoutState>>,
+) -> std::io::Result<()> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let max_line = if limit == 0 {
+        0
+    } else {
+        limit.max(64 * 1024)
+    };
+
+    loop {
+        let n = read_line_capped(&mut buf_reader, &mut line_buf, max_line)?;
+        if n == 0 {
+            break;
+        }
+        if limit == 0 {
+            continue;
+        }
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_line(&line_buf, limit);
+    }
+    Ok(())
+}
+
+/// Reads stdout line-by-line while capping RAM usage:
+/// - Retains `"message_type":"summary"` lines in their own dedicated buffer up to `limit` bytes
+///   so even massive floods of `"message_type":"error"` lines can never evict or drop the summary.
+/// - Retains `"message_type":"error"` lines in a separate buffer up to `limit` bytes.
+/// - Retains a rolling tail buffer of recent non-priority lines capped at `limit` bytes.
+/// - Caps single-line allocations at `max(limit, 64 KiB)` to prevent OOM on newline-less binary output.
+/// - Always drains the underlying reader to EOF so child processes never stall on a full pipe.
+#[cfg(test)]
+fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+    let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
+    read_bounded_stdout_into(reader, limit, &state)?;
+    let out = state.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
     Ok(out)
 }
 
@@ -248,14 +320,12 @@ fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
     tail.extend(data);
 }
 
-/// Drains a stderr stream to EOF while capping retained memory to a rolling tail of `limit` bytes.
-/// When `stream_program` is `Some`, every non-empty line is still logged via `tracing::info!`.
-fn read_bounded_stderr<R: Read>(
+fn read_bounded_stderr_into<R: Read>(
     reader: R,
     limit: usize,
     stream_program: Option<&str>,
-) -> std::io::Result<Vec<u8>> {
-    let mut tail: VecDeque<u8> = VecDeque::new();
+    tail: &Arc<Mutex<VecDeque<u8>>>,
+) -> std::io::Result<()> {
     match stream_program {
         None => {
             let mut reader = reader;
@@ -265,19 +335,27 @@ fn read_bounded_stderr<R: Read>(
                 if n == 0 {
                     break;
                 }
-                push_rolling_tail(&mut tail, &chunk[..n], limit);
+                let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                push_rolling_tail(&mut guard, &chunk[..n], limit);
             }
         }
         Some(program) => {
             let mut reader = BufReader::new(reader);
             let mut line_buf = Vec::new();
+            let max_line = if limit == 0 {
+                0
+            } else {
+                limit.max(64 * 1024)
+            };
             loop {
-                line_buf.clear();
-                let n = reader.read_until(b'\n', &mut line_buf)?;
+                let n = read_line_capped(&mut reader, &mut line_buf, max_line)?;
                 if n == 0 {
                     break;
                 }
-                push_rolling_tail(&mut tail, &line_buf, limit);
+                {
+                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    push_rolling_tail(&mut guard, &line_buf, limit);
+                }
                 let line_lossy = String::from_utf8_lossy(&line_buf);
                 let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
@@ -286,67 +364,172 @@ fn read_bounded_stderr<R: Read>(
             }
         }
     }
-    Ok(Vec::from(tail))
+    Ok(())
 }
 
-const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Drains a stderr stream to EOF while capping retained memory to a rolling tail of `limit` bytes.
+/// When `stream_program` is `Some`, every non-empty line is still logged via `tracing::info!`.
+#[cfg(test)]
+fn read_bounded_stderr<R: Read>(
+    reader: R,
+    limit: usize,
+    stream_program: Option<&str>,
+) -> std::io::Result<Vec<u8>> {
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    read_bounded_stderr_into(reader, limit, stream_program, &tail)?;
+    let guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.iter().copied().collect())
+}
+
+const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum SharedPipeBuffer {
+    Raw(Arc<Mutex<Vec<u8>>>),
+    BoundedStdout(Arc<Mutex<BoundedStdoutState>>),
+    RollingTail(Arc<Mutex<VecDeque<u8>>>),
+}
+
+impl SharedPipeBuffer {
+    fn snapshot(&self) -> Vec<u8> {
+        match self {
+            Self::Raw(buf) => buf.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            Self::BoundedStdout(state) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+            }
+            Self::RollingTail(tail) => {
+                let guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                guard.iter().copied().collect()
+            }
+        }
+    }
+}
+
+struct PipeReaderHandle {
+    done_rx: mpsc::Receiver<std::io::Result<()>>,
+    buffer: SharedPipeBuffer,
+}
 
 fn spawn_stdout_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_stdout_bytes: Option<usize>,
-) -> Option<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+) -> Option<PipeReaderHandle> {
     pipe.map(|reader| {
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let res = match max_stdout_bytes {
-                None => {
+        match max_stdout_bytes {
+            None => {
+                let shared = Arc::new(Mutex::new(Vec::new()));
+                let shared_bg = Arc::clone(&shared);
+                thread::spawn(move || {
                     let mut reader = reader;
-                    let mut buf = Vec::new();
-                    reader.read_to_end(&mut buf).map(|_| buf)
+                    let mut chunk = [0u8; 8192];
+                    let res = loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) => break Ok(()),
+                            Ok(n) => {
+                                shared_bg
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend_from_slice(&chunk[..n]);
+                            }
+                            Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(err) => break Err(err),
+                        }
+                    };
+                    let _ = tx.send(res);
+                });
+                PipeReaderHandle {
+                    done_rx: rx,
+                    buffer: SharedPipeBuffer::Raw(shared),
                 }
-                Some(limit) => read_bounded_stdout(reader, limit),
-            };
-            let _ = tx.send(res);
-        });
-        rx
+            }
+            Some(limit) => {
+                let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
+                let state_bg = Arc::clone(&state);
+                thread::spawn(move || {
+                    let res = read_bounded_stdout_into(reader, limit, &state_bg);
+                    let _ = tx.send(res);
+                });
+                PipeReaderHandle {
+                    done_rx: rx,
+                    buffer: SharedPipeBuffer::BoundedStdout(state),
+                }
+            }
+        }
     })
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     stream_program: Option<String>,
-) -> Option<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+) -> Option<PipeReaderHandle> {
     pipe.map(|reader| {
         let (tx, rx) = mpsc::channel();
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        let tail_bg = Arc::clone(&tail);
         thread::spawn(move || {
-            let res = read_bounded_stderr(reader, MAX_STDERR_BYTES, stream_program.as_deref());
+            let res = read_bounded_stderr_into(
+                reader,
+                MAX_STDERR_BYTES,
+                stream_program.as_deref(),
+                &tail_bg,
+            );
             let _ = tx.send(res);
         });
-        rx
+        PipeReaderHandle {
+            done_rx: rx,
+            buffer: SharedPipeBuffer::RollingTail(tail),
+        }
     })
 }
 
-fn join_pipe_reader(
-    rx: Option<mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+fn join_pipe_reader_with_timeout(
+    handle: Option<PipeReaderHandle>,
     program: &str,
     stream_name: &str,
+    timeout: Duration,
 ) -> Vec<u8> {
-    let Some(rx) = rx else {
+    let Some(handle) = handle else {
         return Vec::new();
     };
-    match rx.recv_timeout(POST_EXIT_PIPE_DRAIN_TIMEOUT) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    match handle.done_rx.recv_timeout(timeout) {
+        Ok(Ok(())) => handle.buffer.snapshot(),
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => handle.buffer.snapshot(),
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            let partial = handle.buffer.snapshot();
             tracing::warn!(
                 cmd = %program,
                 stream = %stream_name,
-                timeout_secs = POST_EXIT_PIPE_DRAIN_TIMEOUT.as_secs(),
-                "child exited but pipe reader did not reach EOF within post-exit drain timeout (a background grandchild may have inherited stdout/stderr); detaching reader"
+                timeout_secs = timeout.as_secs(),
+                partial_bytes = partial.len(),
+                "child exited but pipe reader did not reach EOF within post-exit drain timeout (a background grandchild may have inherited stdout/stderr); preserving partial output and detaching reader"
             );
-            Vec::new()
+            partial
         }
     }
+}
+
+fn join_pipe_reader(
+    handle: Option<PipeReaderHandle>,
+    program: &str,
+    stream_name: &str,
+) -> Vec<u8> {
+    join_pipe_reader_with_timeout(handle, program, stream_name, POST_EXIT_PIPE_DRAIN_TIMEOUT)
+}
+
+fn spawn_stdin_writer(
+    stdin: Option<std::process::ChildStdin>,
+    stdin_data: Option<&[u8]>,
+) -> Option<thread::JoinHandle<std::io::Result<()>>> {
+    let data = stdin_data?.to_vec();
+    let mut pipe = stdin?;
+    Some(thread::spawn(move || {
+        use std::io::Write;
+        let res = pipe.write_all(&data);
+        drop(pipe);
+        res
+    }))
 }
 
 fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
@@ -355,7 +538,7 @@ fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
         let pgid = child.id();
         let neg_pgid = format!("-{pgid}");
         let _ = Command::new("kill")
-            .args(["-TERM", neg_pgid.as_str()])
+            .args(["-s", "TERM", "--", neg_pgid.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -377,7 +560,7 @@ fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
         }
 
         let _ = Command::new("kill")
-            .args(["-KILL", neg_pgid.as_str()])
+            .args(["-s", "KILL", "--", neg_pgid.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -393,6 +576,16 @@ fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
     }
 }
 
+fn adaptive_poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < Duration::from_millis(500) {
+        Duration::from_millis(25)
+    } else if elapsed < Duration::from_secs(5) {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
 fn wait_with_optional_timeout_with_shutdown<F>(
     child: &mut Child,
     program: &str,
@@ -404,7 +597,8 @@ fn wait_with_optional_timeout_with_shutdown<F>(
 where
     F: FnMut() -> bool,
 {
-    let deadline = timeout_secs.map(|secs| (secs, Instant::now() + Duration::from_secs(secs)));
+    let started = Instant::now();
+    let deadline = timeout_secs.map(|secs| (secs, started + Duration::from_secs(secs)));
     loop {
         match child
             .try_wait()
@@ -416,15 +610,16 @@ where
                     terminate_child(child, grace_period_secs);
                     bail!("command '{program}' interrupted by termination signal");
                 }
+                let poll_interval = adaptive_poll_interval(started.elapsed());
                 if let Some((secs, dl)) = deadline {
                     if Instant::now() >= dl {
                         terminate_child(child, grace_period_secs);
                         bail!("command '{program}' timed out after {secs}s");
                     }
                     let remaining = dl.saturating_duration_since(Instant::now());
-                    thread::sleep(remaining.min(Duration::from_millis(25)));
+                    thread::sleep(remaining.min(poll_interval));
                 } else {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(poll_interval);
                 }
             }
         }
@@ -476,17 +671,7 @@ impl CommandRunner for RealRunner {
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
         );
-
-        if let Some(data) = &spec.stdin_data {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(err) = stdin.write_all(data) {
-                    drop(stdin);
-                    terminate_child(&mut child, spec.grace_period_secs);
-                    return Err(err.into());
-                }
-            }
-        }
+        let _stdin_handle = spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref());
 
         let status = wait_with_optional_timeout(
             &mut child,
@@ -559,18 +744,7 @@ impl CommandRunner for RealRunner {
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
         );
-
-        if let Some(data) = &spec.stdin_data {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(err) = stdin.write_all(data) {
-                    drop(stdin);
-                    terminate_child(&mut child, spec.grace_period_secs);
-                    let _ = std::fs::remove_file(stdout_path);
-                    return Err(err.into());
-                }
-            }
-        }
+        let _stdin_handle = spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref());
 
         let status = match wait_with_optional_timeout(
             &mut child,
@@ -1065,5 +1239,175 @@ mod tests {
             "total bounded stdout ({} bytes) exceeded cap",
             captured_str.len()
         );
+    }
+
+    #[test]
+    fn test_read_line_capped_and_bounded_stdout_single_line_cap() {
+        use std::io::Cursor;
+
+        // 1. Direct unit test of read_line_capped with small max_line
+        let input = format!("{}\nsecond-line\n", "X".repeat(1000));
+        let mut reader = BufReader::new(Cursor::new(input.as_bytes()));
+        let mut line = Vec::new();
+        let consumed = read_line_capped(&mut reader, &mut line, 32).unwrap();
+        assert_eq!(consumed, 1001, "must drain entire oversized line including newline");
+        assert_eq!(line.len(), 32, "retained line buffer must be capped at max_line");
+        assert_eq!(line, vec![b'X'; 32]);
+
+        let consumed2 = read_line_capped(&mut reader, &mut line, 32).unwrap();
+        assert_eq!(consumed2, "second-line\n".len());
+        assert_eq!(line, b"second-line\n");
+
+        let eof = read_line_capped(&mut reader, &mut line, 32).unwrap();
+        assert_eq!(eof, 0);
+
+        // 2. read_bounded_stdout handles a giant newline-less binary blob + trailing summary line
+        //    without unbounded allocation and still preserves the summary line.
+        let mut payload = vec![b'Z'; 256 * 1024];
+        payload.push(b'\n');
+        let summary_line =
+            r#"{"message_type":"summary","files_new":7,"snapshot_id":"capped1234567890"}"#;
+        payload.extend_from_slice(summary_line.as_bytes());
+        payload.push(b'\n');
+
+        let limit = 1024;
+        let captured = read_bounded_stdout(Cursor::new(&payload), limit).unwrap();
+        let captured_str = String::from_utf8_lossy(&captured);
+        assert!(
+            captured.len() <= limit * 3 + 2,
+            "bounded stdout ({} bytes) exceeded cap",
+            captured.len()
+        );
+        assert!(
+            captured_str.contains(summary_line),
+            "summary line after oversized line must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_pipe_reader_preserves_partial_output_on_drain_timeout() {
+        struct PartialThenBlockReader {
+            first_chunk: Option<Vec<u8>>,
+            release_rx: mpsc::Receiver<()>,
+        }
+
+        impl Read for PartialThenBlockReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(chunk) = self.first_chunk.take() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    return Ok(n);
+                }
+                let _ = self.release_rx.recv();
+                Ok(0)
+            }
+        }
+
+        assert_eq!(POST_EXIT_PIPE_DRAIN_TIMEOUT, Duration::from_secs(5));
+
+        // 1. Unbounded stdout preserves partial bytes on drain timeout
+        let (tx1, rx1) = mpsc::channel();
+        let reader1 = PartialThenBlockReader {
+            first_chunk: Some(b"partial-unbounded-stdout\n".to_vec()),
+            release_rx: rx1,
+        };
+        let handle1 = spawn_stdout_reader(Some(reader1), None);
+        let partial1 = join_pipe_reader_with_timeout(
+            handle1,
+            "test-cmd",
+            "stdout",
+            Duration::from_millis(80),
+        );
+        let _ = tx1.send(());
+        assert_eq!(
+            String::from_utf8_lossy(&partial1),
+            "partial-unbounded-stdout\n"
+        );
+
+        // 2. Bounded stdout preserves summary JSON line on drain timeout
+        let (tx2, rx2) = mpsc::channel();
+        let summary = "{\"message_type\":\"summary\",\"snapshot_id\":\"partial99\"}\n";
+        let reader2 = PartialThenBlockReader {
+            first_chunk: Some(summary.as_bytes().to_vec()),
+            release_rx: rx2,
+        };
+        let handle2 = spawn_stdout_reader(Some(reader2), Some(1024));
+        let partial2 = join_pipe_reader_with_timeout(
+            handle2,
+            "restic",
+            "stdout",
+            Duration::from_millis(80),
+        );
+        let _ = tx2.send(());
+        assert!(
+            String::from_utf8_lossy(&partial2).contains("partial99"),
+            "bounded stdout must preserve summary on drain timeout, got: {:?}",
+            String::from_utf8_lossy(&partial2)
+        );
+
+        // 3. Stderr pipe reader preserves partial rolling tail on drain timeout
+        let (tx3, rx3) = mpsc::channel();
+        let reader3 = PartialThenBlockReader {
+            first_chunk: Some(b"partial-stderr-warning\n".to_vec()),
+            release_rx: rx3,
+        };
+        let handle3 = spawn_pipe_reader(Some(reader3), None);
+        let partial3 = join_pipe_reader_with_timeout(
+            handle3,
+            "test-cmd",
+            "stderr",
+            Duration::from_millis(80),
+        );
+        let _ = tx3.send(());
+        assert_eq!(
+            String::from_utf8_lossy(&partial3),
+            "partial-stderr-warning\n"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_poll_interval_and_which_timeout() {
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_millis(0)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_millis(499)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_millis(500)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_millis(4999)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_secs(5)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            adaptive_poll_interval(Duration::from_secs(3600)),
+            Duration::from_millis(250)
+        );
+
+        // Verify CommandRunner::which default impl sets timeout_secs(15)
+        struct RecordingRunner {
+            calls: Arc<Mutex<Vec<CommandSpec>>>,
+        }
+        impl CommandRunner for RecordingRunner {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+                self.calls.lock().unwrap().push(spec.clone());
+                Ok(CommandOutput::ok("/usr/bin/restic\n"))
+            }
+        }
+        let rec = RecordingRunner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        assert!(rec.which("restic"));
+        let calls = rec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].timeout_secs, Some(15));
     }
 }

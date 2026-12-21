@@ -37,6 +37,7 @@ state_file = ""                           # Optional explicit absolute path for 
 host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
+gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
 
 [repository.retention]
 keep_last = 4

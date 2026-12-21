@@ -194,6 +194,8 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub restic_timeout_secs: u64,
     #[serde(default)]
+    pub gomaxprocs: u32,
+    #[serde(default)]
     pub retention: RetentionConfig,
 }
 
@@ -524,24 +526,32 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
     let (cfg, mut report) = parse_and_validate_str(&raw, os, true);
     #[cfg(unix)]
     if let Some(ref parsed) = cfg {
-        let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
-            || !parsed.hooks.on_success_cmd.trim().is_empty()
-            || !parsed.hooks.on_failure_cmd.trim().is_empty();
-        if has_sensitive_cmds {
-            if let Ok(meta) = std::fs::metadata(path) {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = meta.permissions().mode();
-                if (mode & 0o077) != 0 {
-                    report.push_warn(
-                        "config_file",
-                        format!(
-                            "config file '{}' contains db_dumps or hooks commands and has overly permissive mode {:04o}",
-                            path.display(),
-                            mode & 0o7777
-                        ),
-                        Some(format!("Run: chmod 600 {}", path.display())),
-                    );
-                }
+        if let Ok(meta) = std::fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
+                || !parsed.hooks.on_success_cmd.trim().is_empty()
+                || !parsed.hooks.on_failure_cmd.trim().is_empty();
+            if (mode & 0o022) != 0 {
+                report.push_error(
+                    "config_file",
+                    format!(
+                        "config file '{}' is writable by group/other (mode {:04o}), allowing local privilege escalation when run via root cron/launchd",
+                        path.display(),
+                        mode & 0o7777
+                    ),
+                    Some(format!("Run: chmod 600 {}", path.display())),
+                );
+            } else if has_sensitive_cmds && (mode & 0o044) != 0 {
+                report.push_warn(
+                    "config_file",
+                    format!(
+                        "config file '{}' contains db_dumps or hooks commands and has overly permissive mode {:04o}",
+                        path.display(),
+                        mode & 0o7777
+                    ),
+                    Some(format!("Run: chmod 600 {}", path.display())),
+                );
             }
         }
     }
@@ -863,6 +873,54 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
             }
         }
 
+        if mount_non_empty {
+            if local_repo_non_empty
+                && path_is_same_or_under(&cfg.repository.local_repo, &cfg.cloud.mount_root)
+            {
+                report.push_error(
+                    "repository.local_repo",
+                    format!(
+                        "'{}' must not be inside cloud.mount_root '{}' (local repository and locks must reside on local disk, not inside FUSE)",
+                        cfg.repository.local_repo, cfg.cloud.mount_root
+                    ),
+                    Some(
+                        "Place 'repository.local_repo' on a local filesystem outside 'cloud.mount_root'."
+                            .to_string(),
+                    ),
+                );
+            }
+            if meta_non_empty
+                && path_is_same_or_under(&cfg.repository.meta_dir, &cfg.cloud.mount_root)
+            {
+                report.push_error(
+                    "repository.meta_dir",
+                    format!(
+                        "'{}' must not be inside cloud.mount_root '{}' (metadata, DB dumps, and quiesce state must reside on local disk, not inside FUSE)",
+                        cfg.repository.meta_dir, cfg.cloud.mount_root
+                    ),
+                    Some(
+                        "Place 'repository.meta_dir' on a local filesystem outside 'cloud.mount_root'."
+                            .to_string(),
+                    ),
+                );
+            }
+            if cache_dir_non_empty
+                && path_is_same_or_under(&cfg.repository.cache_dir, &cfg.cloud.mount_root)
+            {
+                report.push_error(
+                    "repository.cache_dir",
+                    format!(
+                        "'{}' must not be inside cloud.mount_root '{}' (Restic cache must reside on local disk, not inside FUSE)",
+                        cfg.repository.cache_dir, cfg.cloud.mount_root
+                    ),
+                    Some(
+                        "Place 'repository.cache_dir' on a local filesystem outside 'cloud.mount_root'."
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+
         if target_non_empty
             && local_repo_non_empty
             && paths_overlap(&cfg.cloud.target_repo, &cfg.repository.local_repo)
@@ -913,16 +971,25 @@ fn exclude_matches_target(target: &str, exclude: &str) -> bool {
     if norm_target.is_empty() || ex.is_empty() {
         return false;
     }
-    if path_is_same_or_under(&norm_target, ex) {
+    let norm_ex = ex.replace('\\', "/");
+    let pat = if norm_ex == "/" {
+        "/"
+    } else {
+        norm_ex.trim_end_matches('/')
+    };
+    // Single-segment Restic pattern (no `/`): matches any path component (directory or basename).
+    if !pat.contains('/')
+        && norm_target
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .any(|seg| simple_glob_match(pat, seg))
+    {
         return true;
     }
-    if ex.contains('*') || ex.contains('?') {
-        let norm_ex = ex.replace('\\', "/");
-        let pat = if norm_ex == "/" {
-            "/"
-        } else {
-            norm_ex.trim_end_matches('/')
-        };
+    if path_is_same_or_under(&norm_target, pat) {
+        return true;
+    }
+    if pat.contains('*') || pat.contains('?') {
         if simple_glob_match(pat, &norm_target) {
             return true;
         }
@@ -978,20 +1045,69 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
                 );
             }
         }
-        if !cfg.repository.meta_dir.trim().is_empty()
-            && exclude_matches_target(&cfg.repository.meta_dir, ex_trimmed)
-        {
-            report.push_error(
-                format!("backup.extra_excludes[{ex_idx}]"),
-                format!(
-                    "exclude pattern '{ex_trimmed}' matches or covers repository.meta_dir ('{}'), which would cause Restic to silently skip inventory, DB dumps, and Docker metadata",
-                    cfg.repository.meta_dir
-                ),
-                Some(
-                    "Remove or narrow this pattern in 'backup.extra_excludes' so repository.meta_dir is backed up."
-                        .to_string(),
-                ),
-            );
+        let norm_meta = normalize_posix_path(&cfg.repository.meta_dir);
+        if !norm_meta.is_empty() {
+            if exclude_matches_target(&norm_meta, ex_trimmed) {
+                report.push_error(
+                    format!("backup.extra_excludes[{ex_idx}]"),
+                    format!(
+                        "exclude pattern '{ex_trimmed}' matches or covers repository.meta_dir ('{}'), which would cause Restic to silently skip inventory, DB dumps, and Docker metadata",
+                        cfg.repository.meta_dir
+                    ),
+                    Some(
+                        "Remove or narrow this pattern in 'backup.extra_excludes' so repository.meta_dir is backed up."
+                            .to_string(),
+                    ),
+                );
+            } else {
+                // Check critical metadata / DB dump / Docker volume archive artifacts under meta_dir.
+                let mut meta_artifacts: Vec<(String, &str)> = vec![
+                    (format!("{norm_meta}/manifest.json"), "critical backup metadata (manifest.json)"),
+                    (format!("{norm_meta}/system.json"), "critical system inventory metadata (system.json)"),
+                ];
+                if !cfg.quiesce.db_dumps.is_empty() {
+                    meta_artifacts.push((
+                        format!("{norm_meta}/db_dumps/mysql.sql"),
+                        "logical database dumps (meta_dir/db_dumps/*.sql)",
+                    ));
+                    for dump in &cfg.quiesce.db_dumps {
+                        let fname = dump.output_filename.trim();
+                        if !fname.is_empty()
+                            && fname != "."
+                            && !fname.contains("..")
+                            && !fname.contains('/')
+                            && !fname.contains('\\')
+                            && fname != "mysql.sql"
+                        {
+                            meta_artifacts.push((
+                                format!("{norm_meta}/db_dumps/{fname}"),
+                                "configured logical database dump outputs under meta_dir/db_dumps/",
+                            ));
+                        }
+                    }
+                }
+                if cfg.backup.export_docker_volumes != ExportVolumesMode::Never {
+                    meta_artifacts.push((
+                        format!("{norm_meta}/docker/volume_archives/vol.tar"),
+                        "Docker named volume archives (meta_dir/docker/volume_archives/*.tar)",
+                    ));
+                }
+                for (artifact_path, desc) in &meta_artifacts {
+                    if exclude_matches_target(artifact_path, ex_trimmed) {
+                        report.push_error(
+                            format!("backup.extra_excludes[{ex_idx}]"),
+                            format!(
+                                "exclude pattern '{ex_trimmed}' matches '{artifact_path}', which would cause Restic to silently exclude {desc}"
+                            ),
+                            Some(
+                                "Remove or scope this pattern to a specific directory (e.g. '/path/to/*.tar') so critical metadata, DB dumps, and Docker volume archives under repository.meta_dir are not excluded."
+                                    .to_string(),
+                            ),
+                        );
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -1680,6 +1796,7 @@ state_file = ""                           # Optional explicit absolute path for 
 host_id = ""                              # Optional stable Restic --host identifier (no whitespace)
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
+gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
 
 [repository.retention]
 keep_last = 4
@@ -1762,6 +1879,7 @@ state_file = ""                           # Optional explicit absolute path for 
 host_id = ""                              # Optional stable Restic --host identifier (defaults to LocalHostName on macOS)
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
+gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
 
 [repository.retention]
 keep_last = 4
@@ -2867,5 +2985,173 @@ on_failure_cmd = "curl -X POST https://example.com/hook?token=secret"
                 clean_report.format_human()
             );
         }
+    }
+
+    #[test]
+    fn test_round6_local_paths_under_cloud_mount_root_rejected() {
+        let toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "/mnt/clouddrive/local-repo"
+meta_dir = "/mnt/clouddrive/meta"
+cache_dir = "/mnt/clouddrive/cache"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+"#;
+        let (_, report) = parse_and_validate_str(toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        for field in [
+            "repository.local_repo",
+            "repository.meta_dir",
+            "repository.cache_dir",
+        ] {
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.field == field
+                        && d.message.contains("cloud.mount_root")
+                }),
+                "expected cloud.mount_root error for {field}, got:\n{}",
+                report.format_human()
+            );
+        }
+    }
+
+    #[test]
+    fn test_round6_extra_excludes_basename_and_meta_artifact_conflicts() {
+        // 1. Single-segment `"meta"`, `"*.tar"`, `"*.sql"`, and `"*.json"` all conflict
+        //    with meta_dir, Docker volume archives, DB dumps, and manifest/system JSON.
+        let bad_toml = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "auto"
+extra_excludes = ["meta", "*.tar", "*.sql", "*.json", "*.bak"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+gomaxprocs = 2
+
+[cloud]
+enabled = false
+
+[[quiesce.db_dumps]]
+name = "mysql"
+command = "mysqldump --all-databases"
+output_filename = "mysql-all.sql"
+"#;
+        let (cfg, report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        let cfg = cfg.expect("config should parse");
+        assert_eq!(cfg.repository.gomaxprocs, 2);
+
+        for (idx, expected_substr) in [
+            (0, "meta_dir"),
+            (1, "vol.tar"),
+            (2, "mysql.sql"),
+            (3, "manifest.json"),
+        ] {
+            let field = format!("backup.extra_excludes[{idx}]");
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.field == field
+                        && d.message.contains(expected_substr)
+                }),
+                "expected error on {field} mentioning '{expected_substr}', got:\n{}",
+                report.format_human()
+            );
+        }
+        // "*.bak" does not conflict with anything
+        assert!(!report
+            .diagnostics
+            .iter()
+            .any(|d| d.field == "backup.extra_excludes[4]"));
+
+        // 2. When export_docker_volumes = "never" and db_dumps is empty, "*.tar" and "*.sql" are allowed.
+        let ok_toml = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "never"
+extra_excludes = ["*.tar", "*.sql"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (ok_cfg, ok_report) = parse_and_validate_str(ok_toml, TargetOs::Alpine, false);
+        assert!(
+            ok_report.is_ok(true),
+            "expected no errors/warnings when volumes=never and db_dumps=[], got:\n{}",
+            ok_report.format_human()
+        );
+        assert_eq!(ok_cfg.unwrap().repository.gomaxprocs, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round6_group_world_writable_config_is_error_even_without_hooks_or_dumps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut pw = NamedTempFile::new().unwrap();
+        writeln!(pw, "secret-key").unwrap();
+        pw.flush().unwrap();
+        std::fs::set_permissions(pw.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut cfg_file = NamedTempFile::new().unwrap();
+        write!(
+            cfg_file,
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+            pw.path().to_string_lossy()
+        )
+        .unwrap();
+        cfg_file.flush().unwrap();
+
+        // 0664 (group-writable) -> Severity::Error even with empty hooks & db_dumps
+        std::fs::set_permissions(cfg_file.path(), std::fs::Permissions::from_mode(0o664)).unwrap();
+        let (_, writable_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+        assert!(
+            writable_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Error
+                    && d.field == "config_file"
+                    && d.message.contains("writable by group/other")
+                    && d.suggestion
+                        .as_deref()
+                        .is_some_and(|s| s.contains("chmod 600"))
+            }),
+            "expected writable config ERROR, got:\n{}",
+            writable_report.format_human()
+        );
+
+        // 0644 without hooks/db_dumps -> no error, no warning
+        std::fs::set_permissions(cfg_file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, readable_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+        assert!(
+            readable_report.is_ok(true),
+            "0644 without sensitive commands should pass, got:\n{}",
+            readable_report.format_human()
+        );
     }
 }
