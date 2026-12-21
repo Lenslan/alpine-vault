@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -5,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -21,8 +22,30 @@ use crate::runner::{CommandRunner, CommandSpec};
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const PROBE_PREFIX: &str = ".alpine-vault-probe";
 const MIRROR_OWNER_FILE: &str = ".alpine-vault-mirror-owner";
+const PROTECTED_TMP_SUFFIX: &str = ".alpine-vault-tmp";
+const MOUNT_CHECK_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_FLUSH_TIMEOUT_SECS: u64 = 3600;
 const PHASE_STREAMING: u8 = 0;
 const PHASE_FLUSH_CLOSE: u8 = 1;
+
+thread_local! {
+    static FORCE_NEXT_MOUNT_CHECK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ForceMountCheckGuard;
+
+impl ForceMountCheckGuard {
+    fn enter() -> Self {
+        FORCE_NEXT_MOUNT_CHECK.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for ForceMountCheckGuard {
+    fn drop(&mut self) {
+        FORCE_NEXT_MOUNT_CHECK.with(|flag| flag.set(false));
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MountToken {
@@ -202,15 +225,20 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
 /// so multiple hosts sharing a cloud drive do not collide on the same filename, while each host
 /// still overwrites one fixed file (zero recycle-bin churn).
 ///
-/// Hashes OS-level host identifiers (`/proc/sys/kernel/hostname`, `/etc/hostname`, `/etc/machine-id`,
-/// and macOS `LocalHostName`) in addition to `HOSTNAME`/`COMPUTERNAME`/`USER`/`USERNAME` env vars
-/// so headless `crond`/`launchd` jobs on different hosts still produce distinct probe filenames.
+/// Prioritizes stable machine-level identifiers ONLY (`/etc/machine-id` ->
+/// `/proc/sys/kernel/hostname` -> `/etc/hostname` -> macOS `scutil --get LocalHostName` with a
+/// 5s watchdog), falling back to `COMPUTERNAME`/`HOSTNAME` env vars only when no OS-level
+/// identifier is available. User env vars (`USER`/`USERNAME`) are intentionally excluded so
+/// `sudo`, `crond`, `launchd`, and interactive shells on the same machine always produce the
+/// exact same probe filename.
 fn host_probe_filename() -> String {
     let mut hasher = Sha256::new();
+    let mut found_os_ident = false;
+
     for path in [
+        "/etc/machine-id",
         "/proc/sys/kernel/hostname",
         "/etc/hostname",
-        "/etc/machine-id",
     ] {
         if let Ok(content) = fs::read_to_string(path) {
             let trimmed = content.trim();
@@ -219,38 +247,51 @@ fn host_probe_filename() -> String {
                 hasher.update(b"=");
                 hasher.update(trimmed.as_bytes());
                 hasher.update(b"\n");
+                found_os_ident = true;
+                break;
             }
         }
     }
+
     #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("scutil")
-            .args(["--get", "LocalHostName"])
-            .output()
-        {
-            if out.status.success() {
-                let name = String::from_utf8_lossy(&out.stdout);
-                let trimmed = name.trim();
+    if !found_os_ident {
+        if let Ok(trimmed) = run_with_timeout(5, "macOS scutil LocalHostName probe", || {
+            let out = std::process::Command::new("scutil")
+                .args(["--get", "LocalHostName"])
+                .output()
+                .context("failed to execute `scutil --get LocalHostName`")?;
+            if !out.status.success() {
+                bail!("`scutil --get LocalHostName` exited non-zero");
+            }
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if name.is_empty() {
+                bail!("`scutil --get LocalHostName` returned empty output");
+            }
+            Ok(name)
+        }) {
+            hasher.update(b"macos_local_hostname=");
+            hasher.update(trimmed.as_bytes());
+            hasher.update(b"\n");
+            found_os_ident = true;
+        }
+    }
+
+    if !found_os_ident {
+        for key in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(val) = std::env::var(key) {
+                let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    hasher.update(b"macos_local_hostname=");
+                    hasher.update(key.as_bytes());
+                    hasher.update(b"=");
                     hasher.update(trimmed.as_bytes());
                     hasher.update(b"\n");
+                    break;
                 }
             }
         }
     }
-    for key in ["HOSTNAME", "COMPUTERNAME", "USER", "USERNAME"] {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                hasher.update(key.as_bytes());
-                hasher.update(b"=");
-                hasher.update(trimmed.as_bytes());
-                hasher.update(b"\n");
-            }
-        }
-    }
-    hasher.update(b"alpine-vault-host-probe-v1");
+
+    hasher.update(b"alpine-vault-host-probe-v2");
     let digest = hasher.finalize();
     let mut hash8 = String::with_capacity(8);
     for b in &digest[..4] {
@@ -295,8 +336,9 @@ pub fn check_or_write_mirror_owner(
                     let existing = existing_raw.trim();
                     if !existing.is_empty() && existing != expected {
                         bail!(
-                            "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch); refusing to sync to prevent two local-mirror hosts from deleting each other's snapshots",
-                            remote_owned.display()
+                            "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch); refusing to sync to prevent two local-mirror hosts from deleting each other's snapshots (if you intentionally migrated local_repo or changed host_id, remove '{}' after verifying no other host writes to this cloud directory)",
+                            remote_owned.display(),
+                            marker_owned.display()
                         );
                     }
                     if existing.is_empty() && !dry_run {
@@ -600,6 +642,12 @@ pub fn verify_cloud_mount_health_with_wait(
         ) {
             Ok(token) => return Ok(token),
             Err(err) => {
+                if format!("{err:#}").contains("timed out") {
+                    return Err(err.context(format!(
+                        "CloudDrive2 mount '{}' timed out (FUSE mount appears hung); aborting wait immediately instead of leaking blocked threads",
+                        mount_root.display()
+                    )));
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(err.context(format!(
@@ -700,6 +748,72 @@ pub fn assert_mount_still_alive(
     Ok(())
 }
 
+/// Throttles per-file [`assert_mount_still_alive`] checks to at most once every 2 seconds
+/// (`MOUNT_CHECK_THROTTLE_INTERVAL`) so large syncs do not spawn thousands of watchdog threads
+/// or re-read `/proc/mounts` thousands of times, while still allowing retries to force an
+/// immediate unthrottled liveness check.
+pub struct ThrottledMountCheck {
+    check_fn: Box<dyn Fn() -> Result<()> + Send + Sync>,
+    min_interval: Duration,
+    last_ok: Mutex<Option<Instant>>,
+}
+
+impl ThrottledMountCheck {
+    pub fn new(token: MountToken, os: TargetOs, io_timeout_secs: u64) -> Self {
+        Self::from_fn(
+            move || assert_mount_still_alive(&token, os, io_timeout_secs),
+            MOUNT_CHECK_THROTTLE_INTERVAL,
+        )
+    }
+
+    fn from_fn<F>(f: F, min_interval: Duration) -> Self
+    where
+        F: Fn() -> Result<()> + Send + Sync + 'static,
+    {
+        Self {
+            check_fn: Box::new(f),
+            min_interval,
+            last_ok: Mutex::new(None),
+        }
+    }
+
+    /// Runs the mount check, skipping it when `force == false` (and no thread-local retry force
+    /// flag is active) if the previous successful check occurred within `min_interval`.
+    pub fn check(&self, force: bool) -> Result<()> {
+        let effective_force = force || FORCE_NEXT_MOUNT_CHECK.with(Cell::get);
+        if !effective_force {
+            if let Ok(guard) = self.last_ok.lock() {
+                if let Some(prev) = *guard {
+                    if prev.elapsed() < self.min_interval {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let res = (self.check_fn)();
+        if let Ok(mut guard) = self.last_ok.lock() {
+            if res.is_ok() {
+                *guard = Some(Instant::now());
+            } else {
+                *guard = None;
+            }
+        }
+        res
+    }
+}
+
+/// Returns a throttled mount-liveness closure that runs [`assert_mount_still_alive`] at most
+/// once every 2 seconds during normal per-file sync checks, while automatically running an
+/// unthrottled check on retry attempts inside [`execute_sync_with_options`].
+pub fn make_throttled_mount_check(
+    token: MountToken,
+    os: TargetOs,
+    io_timeout_secs: u64,
+) -> impl Fn() -> Result<()> {
+    let checker = ThrottledMountCheck::new(token, os, io_timeout_secs);
+    move || checker.check(false)
+}
+
 fn relative_posix_path(root: &Path, path: &Path) -> Result<String> {
     let rel = path.strip_prefix(root).with_context(|| {
         format!(
@@ -739,6 +853,7 @@ fn is_ignored_rel_path(rel: &str) -> bool {
     let file_name = rel.rsplit('/').next().unwrap_or(rel);
     file_name.starts_with(PROBE_PREFIX)
         || file_name == MIRROR_OWNER_FILE
+        || file_name.ends_with(PROTECTED_TMP_SUFFIX)
         || is_os_junk_name(file_name)
 }
 
@@ -751,7 +866,10 @@ fn read_dir_with_retry(
     progress: &AtomicU64,
     started: Instant,
 ) -> Result<Vec<fs::DirEntry>> {
-    const MAX_ATTEMPTS: u32 = 5;
+    // 5 retries with exponential backoff (1s, 2s, 4s, 8s, 16s = 31s total cooldown)
+    // to absorb BaiduNetdisk / CloudDrive2 HTTP 429 rate-limit windows.
+    const RETRY_DELAYS_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
+    const MAX_ATTEMPTS: usize = RETRY_DELAYS_MS.len() + 1;
     let mut last_err = None;
     for attempt in 1..=MAX_ATTEMPTS {
         if crate::lock::is_shutdown_requested() {
@@ -797,13 +915,14 @@ fn read_dir_with_retry(
             }
         }
         if attempt < MAX_ATTEMPTS {
-            // Exponential backoff: 500ms, 1000ms, 2000ms, 4000ms, keeping heartbeat fresh.
-            let mut wait = Duration::from_millis(500u64 << (attempt - 1));
+            let mut wait = Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]);
+            progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             while !wait.is_zero() {
                 if crate::lock::is_shutdown_requested() {
                     bail!("repository scan interrupted by termination signal");
                 }
                 let step = wait.min(Duration::from_millis(250));
+                progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 std::thread::sleep(step);
                 progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 wait = wait.saturating_sub(step);
@@ -838,6 +957,7 @@ fn scan_repo_files_recursive_with_progress(
             }
             if name.starts_with(PROBE_PREFIX)
                 || name == MIRROR_OWNER_FILE
+                || name.ends_with(PROTECTED_TMP_SUFFIX)
                 || is_os_junk_name(&name)
             {
                 continue;
@@ -868,7 +988,7 @@ fn scan_repo_files_recursive_with_progress(
 /// duration: cold-cache CloudDrive2 scans traversing all 256 `data/00..ff` shards continue as long
 /// as directories/entries keep making progress, while a truly hung FUSE mount stalls out after
 /// `io_timeout_secs` without progress. Transient per-directory `read_dir` errors are retried up to
-/// 3 times with short backoff.
+/// 5 times with exponential backoff (1s..16s, 31s total cooldown).
 fn scan_repo_files_with_heartbeat(root: &Path, io_timeout_secs: u64) -> Result<BTreeMap<String, u64>> {
     let timeout_secs = io_timeout_secs.max(1);
     let timeout_ms = timeout_secs.saturating_mul(1000);
@@ -933,6 +1053,7 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
         }
         if name.starts_with(PROBE_PREFIX)
             || name == MIRROR_OWNER_FILE
+            || name.ends_with(PROTECTED_TMP_SUFFIX)
             || is_os_junk_name(&name)
         {
             return false;
@@ -1311,6 +1432,14 @@ where
     }
 
     let existed_before = dst.exists();
+    let safe_replace_protected = is_protected && existed_before;
+    let write_target = if safe_replace_protected {
+        let mut os_str = dst.as_os_str().to_os_string();
+        os_str.push(PROTECTED_TMP_SUFFIX);
+        PathBuf::from(os_str)
+    } else {
+        dst.to_path_buf()
+    };
 
     let mut src_file = File::open(src)
         .with_context(|| format!("failed to open local file '{}'", src.display()))?;
@@ -1321,20 +1450,27 @@ where
 
     // P0-2: For non-protected content-addressed files (`data/*`, `index/*`, `snapshots/*`),
     // unlink any stale/truncated destination first so FUSE backends that disallow `O_TRUNC`
-    // in-place overwrite succeed cleanly.
+    // in-place overwrite succeed cleanly. For existing protected files (`config`, `keys/*`),
+    // stage into `<dst>.alpine-vault-tmp` so the existing valid `dst` is NEVER truncated.
     if !is_protected && existed_before {
         let _ = fs::remove_file(dst);
+    } else if safe_replace_protected && write_target.exists() {
+        let _ = fs::remove_file(&write_target);
     }
 
-    let dst_file = File::create(dst)
-        .with_context(|| format!("failed to create remote file '{}'", dst.display()))?;
+    let dst_file = File::create(&write_target).with_context(|| {
+        format!(
+            "failed to create remote file '{}'",
+            write_target.display()
+        )
+    })?;
 
     let result = (|| -> Result<u64> {
         let (total_written, local_hash) = stream_copy_with_hash(
             &mut src_file,
             src,
             dst_file,
-            dst,
+            &write_target,
             verify_mode == VerifyMode::Sha256,
             bandwidth_bytes_per_sec,
             progress,
@@ -1342,64 +1478,100 @@ where
             sleep_fn,
         )?;
 
-        let remote_len = fs::metadata(dst)
+        let remote_len = fs::metadata(&write_target)
             .with_context(|| {
-                format!("failed to stat remote file '{}' after upload", dst.display())
+                format!(
+                    "failed to stat remote file '{}' after upload",
+                    write_target.display()
+                )
             })?
             .len();
         if remote_len != expected_len {
             bail!(
                 "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
-                dst.display(),
+                write_target.display(),
                 expected_len,
                 remote_len
             );
         }
 
         if let Some(expected_hash) = local_hash {
-            let remote_hash = remote_hash_fn(dst)?;
+            let remote_hash = remote_hash_fn(&write_target)?;
             if remote_hash != expected_hash {
                 bail!(
                     "remote SHA-256 mismatch for '{}': local={} remote={}",
-                    dst.display(),
+                    write_target.display(),
                     expected_hash,
                     remote_hash
                 );
             }
         }
 
+        if safe_replace_protected {
+            if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                bail!(
+                    "aborted atomic rename of protected file '{}' because upload worker was cancelled",
+                    dst.display()
+                );
+            }
+            if let Err(err) = fs::rename(&write_target, dst) {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::AlreadyExists
+                ) {
+                    warn!(
+                        tmp = %write_target.display(),
+                        dst = %dst.display(),
+                        error = %err,
+                        "FUSE backend refused atomic rename over existing protected file; preserving original file intact"
+                    );
+                }
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to atomically replace protected file '{}' from verified staging file '{}'; original '{}' was preserved intact",
+                    dst.display(),
+                    write_target.display(),
+                    dst.display()
+                )));
+            }
+        }
+
         Ok(total_written)
     })();
 
-    // P0-2: Never delete an already-existing protected file (`config` or `keys/*`) on error,
-    // and never delete `dst` if the watchdog has already cancelled this worker thread (prevents
-    // an orphaned timed-out thread from unlinking a later upload).
+    // P0-2: Never delete an already-existing protected file (`config` or `keys/*`) on error
+    // (only clean up its sibling `.alpine-vault-tmp` staging file), and never delete `dst` if
+    // the watchdog has already cancelled this worker thread (prevents an orphaned timed-out
+    // thread from unlinking a later upload).
     let was_cancelled = cancelled.is_some_and(|c| c.load(Ordering::SeqCst));
-    if result.is_err() && !was_cancelled && !(is_protected && existed_before) {
-        let _ = fs::remove_file(dst);
+    if result.is_err() && !was_cancelled {
+        if safe_replace_protected {
+            let _ = fs::remove_file(&write_target);
+        } else if !(is_protected && existed_before) {
+            let _ = fs::remove_file(dst);
+        }
     }
 
     result
 }
 
 /// Computes the effective flush/sync/close watchdog timeout for a file of `expected_len` bytes,
-/// using a worst-case flush rate of `min(bandwidth_bytes_per_sec, 256 KiB/s)` (or `256 KiB/s`
-/// when unthrottled) and at least `io_timeout_secs`, so slow uplinks or low sub-256 KiB/s
-/// `bandwidth_limit_kbps` settings flushing 64–128 MiB packs do not trigger false `FatalStall`
-/// aborts during `sync_all()` / `close()`.
+/// using a baseline rate of `min(bandwidth_bytes_per_sec, 256 KiB/s)` when throttled or
+/// `128 KiB/s` when unthrottled (so slow 100–200 KiB/s uplinks don't trigger false `FatalStall`
+/// aborts), bounded below by `io_timeout_secs` and capped above at `max(io_timeout_secs, 3600)`
+/// seconds (1 hour) so very low `bandwidth_limit_kbps` settings never hang for tens of hours.
 fn effective_flush_timeout_secs(
     io_timeout_secs: u64,
     expected_len: u64,
     bandwidth_bytes_per_sec: Option<f64>,
 ) -> u64 {
     let base = io_timeout_secs.max(1);
-    let default_rate = 256.0 * 1024.0;
+    let max_timeout = base.max(MAX_FLUSH_TIMEOUT_SECS);
     let worst_case_rate = bandwidth_bytes_per_sec
         .filter(|&r| r > 0.0)
-        .map(|r| r.min(default_rate))
-        .unwrap_or(default_rate);
+        .map(|r| r.min(256.0 * 1024.0))
+        .unwrap_or(128.0 * 1024.0);
     let size_secs = ((expected_len as f64) / worst_case_rate).ceil() as u64;
-    base.max(size_secs)
+    base.max(size_secs).min(max_timeout)
 }
 
 /// Runs a single file upload + verification on a worker thread with a progress-heartbeat
@@ -1631,6 +1803,7 @@ where
                 bail!("cloud sync interrupted by termination signal");
             }
             if let Some(check) = mount_check {
+                let _force = (attempt > 1).then(ForceMountCheckGuard::enter);
                 check().with_context(|| {
                     format!("mid-sync cloud mount check failed before uploading '{rel}' (attempt {attempt})")
                 })?;
@@ -1720,6 +1893,7 @@ where
                     bail!("cloud sync interrupted by termination signal");
                 }
                 if let Some(check) = mount_check {
+                    let _force = (attempt > 1).then(ForceMountCheckGuard::enter);
                     check().with_context(|| {
                         format!("mid-sync cloud mount check failed before deleting '{rel}' (attempt {attempt})")
                     })?;
@@ -2974,9 +3148,9 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             Some((500 * 1024) as f64)
         );
 
-        // Verify flush timeout scales up dynamically for large packs (e.g. 64 MiB -> 256s > 60s)
+        // Verify flush timeout scales up dynamically for large packs (e.g. 64 MiB at 128 KiB/s fallback -> 512s > 60s)
         assert_eq!(effective_flush_timeout_secs(60, 1024, None), 60);
-        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024, None), 256);
+        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024, None), 512);
     }
 
     #[test]
@@ -3153,9 +3327,9 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
     #[test]
     fn test_effective_flush_timeout_scales_with_low_bandwidth_limit() {
         let pack_64_mib = 64 * 1024 * 1024;
-        // Unthrottled uses 256 KiB/s floor -> 256s
-        assert_eq!(effective_flush_timeout_secs(60, pack_64_mib, None), 256);
-        // Fast throttle (> 256 KiB/s, e.g. 10 MiB/s) still uses conservative 256 KiB/s floor -> 256s
+        // Unthrottled uses 128 KiB/s conservative fallback -> 512s
+        assert_eq!(effective_flush_timeout_secs(60, pack_64_mib, None), 512);
+        // Fast throttle (> 256 KiB/s, e.g. 10 MiB/s) uses 256 KiB/s floor -> 256s
         assert_eq!(
             effective_flush_timeout_secs(60, pack_64_mib, Some(10.0 * 1024.0 * 1024.0)),
             256
@@ -3164,6 +3338,20 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         assert_eq!(
             effective_flush_timeout_secs(60, pack_64_mib, Some(100.0 * 1024.0)),
             656
+        );
+        // Very low throttle (bandwidth_limit_kbps = 1 -> 1 KiB/s) is capped at 3600s (1 hour), never 18-36h
+        assert_eq!(
+            effective_flush_timeout_secs(60, pack_64_mib, Some(1024.0)),
+            3600
+        );
+        assert_eq!(
+            effective_flush_timeout_secs(60, 128 * 1024 * 1024, Some(1024.0)),
+            3600
+        );
+        // If io_timeout_secs itself exceeds 3600s, never drop below io_timeout_secs
+        assert_eq!(
+            effective_flush_timeout_secs(4000, 128 * 1024 * 1024, Some(1024.0)),
+            4000
         );
         // Very small file never drops below io_timeout_secs
         assert_eq!(
@@ -3197,12 +3385,15 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         assert!(remote.path().join(MIRROR_OWNER_FILE).is_file());
         check_or_write_mirror_owner(remote.path(), &owner_a_same, 10, false).unwrap();
 
-        // Different host or different local_repo is blocked (both real and dry_run)
+        // Different host or different local_repo is blocked (both real and dry_run) with remediation guidance
         let err_b = check_or_write_mirror_owner(remote.path(), &owner_b, 10, false).unwrap_err();
+        let err_b_msg = err_b.to_string();
         assert!(
-            err_b.to_string().contains("owner mismatch")
-                && err_b.to_string().contains("deleting each other's snapshots"),
-            "unexpected error: {err_b}"
+            err_b_msg.contains("owner mismatch")
+                && err_b_msg.contains("deleting each other's snapshots")
+                && err_b_msg.contains("intentionally migrated local_repo or changed host_id")
+                && err_b_msg.contains(MIRROR_OWNER_FILE),
+            "unexpected error: {err_b_msg}"
         );
         assert!(check_or_write_mirror_owner(remote.path(), &owner_b, 10, true).is_err());
         assert!(check_or_write_mirror_owner(remote.path(), &owner_a_other_repo, 10, false).is_err());
@@ -3227,5 +3418,172 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         )
         .unwrap();
         assert!(diff.is_clean(), "owner marker must not show up as extra_on_remote: {diff:?}");
+    }
+
+    #[test]
+    fn test_protected_config_overwrite_failure_preserves_original_intact() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        let original_remote_bytes = b"valid-existing-restic-config-v2-bytes";
+        let replacement_local_bytes = b"new-restic-config-v2-payload-to-write";
+        write_file(local.path(), "config", replacement_local_bytes);
+        write_file(remote.path(), "config", original_remote_bytes);
+
+        let src = join_rel_posix(local.path(), "config");
+        let dst = join_rel_posix(remote.path(), "config");
+        let mut tmp_os = dst.as_os_str().to_os_string();
+        tmp_os.push(PROTECTED_TMP_SUFFIX);
+        let tmp_dst = PathBuf::from(tmp_os);
+
+        // Simulated hash failure during overwrite of existing protected `config`
+        let err = copy_and_verify_file_with(
+            &src,
+            &dst,
+            VerifyMode::Sha256,
+            None,
+            true,
+            None,
+            None,
+            None,
+            &mut |_| {},
+            |staged_path| {
+                assert_eq!(
+                    staged_path, tmp_dst,
+                    "existing protected file must be verified via sibling temp file before rename"
+                );
+                // Existing dst must still hold untouched original bytes during staging
+                assert_eq!(fs::read(&dst).unwrap(), original_remote_bytes);
+                Ok("0000000000000000000000000000000000000000000000000000000000000000".to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+
+        // Original `dst` MUST be completely intact (non-zero, exact original content) and temp cleaned up
+        assert_eq!(fs::read(&dst).unwrap(), original_remote_bytes);
+        assert!(
+            !tmp_dst.exists(),
+            "staging temp file '{}' must be cleaned up on error",
+            tmp_dst.display()
+        );
+
+        // Successful overwrite atomically replaces `dst` and leaves no staging temp file behind
+        let written = copy_and_verify_file_with(
+            &src,
+            &dst,
+            VerifyMode::Sha256,
+            None,
+            true,
+            None,
+            None,
+            None,
+            &mut |_| {},
+            sha256_file,
+        )
+        .unwrap();
+        assert_eq!(written, replacement_local_bytes.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), replacement_local_bytes);
+        assert!(!tmp_dst.exists());
+    }
+
+    #[test]
+    fn test_throttled_mount_check_and_wait_bails_immediately_on_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. ThrottledMountCheck throttles rapid calls within min_interval, but always runs on force=true or retry guard
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let checker = ThrottledMountCheck::from_fn(
+            move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_secs(60),
+        );
+
+        for _ in 0..50 {
+            checker.check(false).unwrap();
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "50 rapid unforced checks within throttle window must invoke underlying check only once"
+        );
+
+        // Explicit force=true bypasses throttle
+        checker.check(true).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Retry ForceMountCheckGuard bypasses throttle even when check(false) is called via closure
+        {
+            let _guard = ForceMountCheckGuard::enter();
+            checker.check(false).unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // After guard drops, rapid calls are throttled again
+        checker.check(false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Public make_throttled_mount_check works against a real MountToken
+        let tmp = TempDir::new().unwrap();
+        let mount_root = tmp.path().join("mount");
+        let target_repo = mount_root.join("repo");
+        fs::create_dir_all(&mount_root).unwrap();
+        let mock = MockRunner::new();
+        let token = verify_cloud_mount_health(
+            &mock,
+            TargetOs::Other,
+            &mount_root,
+            &target_repo,
+            false,
+            false,
+            5,
+        )
+        .unwrap();
+        let throttled = make_throttled_mount_check(token, TargetOs::Other, 5);
+        throttled().unwrap();
+        throttled().unwrap();
+
+        // 2. verify_cloud_mount_health_with_wait bails immediately when probe returns a timeout error
+        struct TimeoutRunner {
+            attempts: AtomicUsize,
+        }
+        impl CommandRunner for TimeoutRunner {
+            fn run(&self, _spec: &CommandSpec) -> Result<CommandOutput> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                bail!("command 'mount' timed out after 1s");
+            }
+        }
+        let timeout_runner = TimeoutRunner {
+            attempts: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let err = verify_cloud_mount_health_with_wait(
+            &timeout_runner,
+            TargetOs::MacOs,
+            &mount_root,
+            &target_repo,
+            false,
+            false,
+            1,
+            30,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("timed out") && msg.contains("aborting wait immediately"),
+            "unexpected timeout wait error: {msg}"
+        );
+        assert_eq!(
+            timeout_runner.attempts.load(Ordering::SeqCst),
+            1,
+            "watchdog timeout must bail immediately without retrying"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "watchdog timeout must not sleep for wait_for_mount_secs"
+        );
     }
 }

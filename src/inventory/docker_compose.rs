@@ -624,7 +624,10 @@ pub fn generate_compose_from_inspect_with_networks(
                             continue;
                         }
                         let ro_suffix = if m.rw { "" } else { ":ro" };
-                        service_volumes.push(format!("{}:{}{ro_suffix}", m.source, m.destination));
+                        service_volumes.push(escape_compose_dollar(&format!(
+                            "{}:{}{ro_suffix}",
+                            m.source, m.destination
+                        )));
                         if !is_docker_socket_path(&m.source) {
                             bind_sources.insert(m.source.clone());
                         }
@@ -641,7 +644,10 @@ pub fn generate_compose_from_inspect_with_networks(
                             continue;
                         }
                         let ro_suffix = if m.rw { "" } else { ":ro" };
-                        service_volumes.push(format!("{vol_name}:{}{ro_suffix}", m.destination));
+                        service_volumes.push(escape_compose_dollar(&format!(
+                            "{vol_name}:{}{ro_suffix}",
+                            m.destination
+                        )));
                         named_volumes.insert(vol_name.to_string());
                         if c.state.running {
                             running_vol_containers
@@ -662,7 +668,7 @@ pub fn generate_compose_from_inspect_with_networks(
                 if trimmed_bind.is_empty() {
                     continue;
                 }
-                service_volumes.push(trimmed_bind.to_string());
+                service_volumes.push(escape_compose_dollar(trimmed_bind));
                 if let Some((src, _rest)) = trimmed_bind.split_once(':') {
                     let src = src.trim();
                     if src.is_empty() {
@@ -889,6 +895,26 @@ pub(crate) fn sanitize_archive_stem(name: &str) -> String {
     sanitized
 }
 
+pub(crate) fn validate_docker_bind_host_dir(dir_str: &str) -> Result<()> {
+    let rest = if cfg!(windows) {
+        let stripped = dir_str.strip_prefix(r"\\?\").unwrap_or(dir_str);
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            &stripped[2..]
+        } else {
+            stripped
+        }
+    } else {
+        dir_str
+    };
+    if rest.contains(':') {
+        bail!(
+            "Docker volume export directory '{dir_str}' contains ':', which is forbidden in Docker `-v` bind mount syntax; configure a meta_dir path without ':'"
+        );
+    }
+    Ok(())
+}
+
 /// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
 /// `.tar` archive into `out_dir` using an ephemeral helper container image (`helper_image`,
 /// falling back to `"alpine:latest"` when blank).
@@ -924,6 +950,7 @@ pub fn export_named_volumes(
 
     let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
     let out_dir_str = canonical_out_dir.to_string_lossy().to_string();
+    validate_docker_bind_host_dir(&out_dir_str)?;
     let mut seen_archives = HashSet::new();
     let mut exported = Vec::new();
 
@@ -1955,5 +1982,70 @@ mod tests {
             !generated.running_volume_containers.contains_key("idle_vol"),
             "stopped containers must not appear in running_volume_containers"
         );
+    }
+
+    #[test]
+    fn test_generate_compose_escapes_dollar_in_volume_paths_and_rejects_colon_in_bind_host_dir() {
+        let inspect_json = r#"[
+          {
+            "Name": "/dollar-mounts",
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+              {
+                "Type": "bind",
+                "Source": "/srv/data/$prod/app",
+                "Destination": "/app/$cfg",
+                "RW": false
+              },
+              {
+                "Type": "volume",
+                "Name": "app_vol",
+                "Source": "/var/lib/docker/volumes/app_vol/_data",
+                "Destination": "/var/${STATE}",
+                "RW": true
+              }
+            ],
+            "NetworkSettings": { "Networks": {} }
+          },
+          {
+            "Name": "/dollar-binds",
+            "Config": { "Image": "alpine:3.20" },
+            "HostConfig": {
+              "NetworkMode": "bridge",
+              "Binds": ["/srv/$legacy/dir:/mnt/$dst:ro"]
+            },
+            "Mounts": [],
+            "NetworkSettings": { "Networks": {} }
+          }
+        ]"#;
+
+        let generated = generate_compose_from_inspect(inspect_json).expect("generate compose");
+        let parsed: ComposeFile = serde_yaml::from_str(&generated.compose_yaml).unwrap();
+
+        let mounts_svc = parsed.services.get("dollar-mounts").unwrap();
+        assert_eq!(
+            mounts_svc.volumes,
+            vec![
+                "/srv/data/$$prod/app:/app/$$cfg:ro",
+                "app_vol:/var/$${STATE}",
+            ]
+        );
+        let binds_svc = parsed.services.get("dollar-binds").unwrap();
+        assert_eq!(binds_svc.volumes, vec!["/srv/$$legacy/dir:/mnt/$$dst:ro"]);
+        // Raw filesystem paths in bind_mount_sources remain unescaped for restic/inventory
+        assert_eq!(
+            generated.bind_mount_sources,
+            vec![
+                "/srv/$legacy/dir".to_string(),
+                "/srv/data/$prod/app".to_string(),
+            ]
+        );
+
+        // Host bind export dir containing ':' must be rejected cleanly
+        let err = validate_docker_bind_host_dir("/var/backups/meta:2026/volumes")
+            .expect_err("path containing ':' must be rejected");
+        assert!(err.to_string().contains("':'"));
+        assert!(validate_docker_bind_host_dir("/var/backups/meta/volumes").is_ok());
     }
 }

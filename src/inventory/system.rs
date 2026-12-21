@@ -249,6 +249,88 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
     }
 }
 
+/// Runs `docker network inspect` across custom network names, resilient to a transient network
+/// vanishing between `docker network ls` and `docker network inspect`:
+/// 1. If batch `docker network inspect` exits non-zero but still wrote a non-empty valid JSON
+///    array of surviving networks to stdout, uses that stdout directly.
+/// 2. Otherwise falls back to inspecting each network name individually, logging a warning
+///    for vanished networks and returning the serialized surviving array.
+fn inspect_docker_networks(runner: &dyn CommandRunner, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let inspect_spec = CommandSpec::new("docker")
+        .args(["network", "inspect"])
+        .args(names.iter().cloned())
+        .timeout_secs(PROBE_TIMEOUT_SECS);
+    match runner.run(&inspect_spec) {
+        Ok(out) if out.success() => Some(out.stdout),
+        Ok(out) => {
+            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
+                if !arr.is_empty() {
+                    tracing::warn!(
+                        exit_code = out.status_code,
+                        surviving = arr.len(),
+                        requested = names.len(),
+                        stderr = %out.stderr.trim(),
+                        "docker network inspect exited non-zero (network likely vanished mid-batch); using surviving networks from stdout"
+                    );
+                    return Some(out.stdout);
+                }
+            }
+            tracing::warn!(
+                exit_code = out.status_code,
+                stderr = %out.stderr.trim(),
+                "batch docker network inspect failed without usable stdout; falling back to per-network inspect"
+            );
+            let mut surviving: Vec<Value> = Vec::new();
+            for name in names {
+                let single_spec = CommandSpec::new("docker")
+                    .args(["network", "inspect", name])
+                    .timeout_secs(PROBE_TIMEOUT_SECS);
+                match runner.run(&single_spec) {
+                    Ok(single_out) if single_out.success() => {
+                        match serde_json::from_str::<Vec<Value>>(single_out.stdout.trim()) {
+                            Ok(entries) => surviving.extend(entries),
+                            Err(err) => {
+                                tracing::warn!(
+                                    network = %name,
+                                    error = %err,
+                                    "failed to parse individual docker network inspect JSON; skipping network"
+                                );
+                            }
+                        }
+                    }
+                    Ok(single_out) => {
+                        tracing::warn!(
+                            network = %name,
+                            exit_code = single_out.status_code,
+                            stderr = %single_out.stderr.trim(),
+                            "network vanished or failed individual docker network inspect; skipping"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            network = %name,
+                            error = %err,
+                            "individual docker network inspect failed to execute; skipping"
+                        );
+                    }
+                }
+            }
+            if surviving.is_empty() {
+                None
+            } else {
+                serde_json::to_string_pretty(&surviving).ok()
+            }
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "docker network inspect command failed to run");
+            None
+        }
+    }
+}
+
 fn parse_json_lines(raw: &str) -> Vec<Value> {
     let mut items = Vec::new();
     for line in raw.lines() {
@@ -717,11 +799,7 @@ pub fn collect_inventory(
                 .map(ToString::to_string)
                 .collect();
             if !custom_net_names.is_empty() {
-                let net_inspect_spec = CommandSpec::new("docker")
-                    .args(["network", "inspect"])
-                    .args(custom_net_names)
-                    .timeout_secs(PROBE_TIMEOUT_SECS);
-                networks_inspect_json = run_stdout_opt(runner, &net_inspect_spec);
+                networks_inspect_json = inspect_docker_networks(runner, &custom_net_names);
             }
             write_json_pretty(&docker_dir.join("networks.json"), &net_entries)?;
         }
@@ -1408,5 +1486,92 @@ enabled = false
             manifest.running_volume_containers.get("pg_data"),
             Some(&vec!["pg-live".to_string()])
         );
+    }
+
+    #[test]
+    fn test_inspect_docker_networks_falls_back_per_network_when_transient_network_vanishes() {
+        let surviving_net_json = r#"[
+          {
+            "Name": "web_net",
+            "Driver": "bridge",
+            "Internal": true,
+            "IPAM": {
+              "Config": [
+                { "Subnet": "10.88.0.0/24", "Gateway": "10.88.0.1" }
+              ]
+            }
+          }
+        ]"#;
+
+        // 1. Batch exits non-zero but still prints surviving network JSON -> uses stdout directly
+        let mock_partial = MockRunner::new();
+        mock_partial.push_response(
+            "docker network inspect web_net transient_net",
+            CommandOutput {
+                status_code: 1,
+                stdout: surviving_net_json.to_string(),
+                stderr: "Error: No such network: transient_net".to_string(),
+            },
+        );
+        let res1 = inspect_docker_networks(
+            &mock_partial,
+            &["web_net".to_string(), "transient_net".to_string()],
+        )
+        .expect("partial batch stdout should be reused");
+        let parsed1: Vec<Value> = serde_json::from_str(&res1).unwrap();
+        assert_eq!(parsed1.len(), 1);
+        assert_eq!(parsed1[0]["Name"], "web_net");
+        assert_eq!(mock_partial.calls().len(), 1);
+
+        // 2. Batch exits non-zero with empty/unparseable stdout -> falls back to per-network inspect
+        let dir = tempdir().unwrap();
+        let meta_dir = dir.path().join("meta");
+        let mock_fallback = MockRunner::new();
+        mock_fallback.push_response("hostname", CommandOutput::ok("node-net\n"));
+        mock_fallback.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock_fallback.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock_fallback.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock_fallback.push_response(
+            "docker network ls --format {{json .}}",
+            CommandOutput::ok(
+                "{\"Driver\":\"bridge\",\"Name\":\"web_net\"}\n{\"Driver\":\"bridge\",\"Name\":\"transient_net\"}\n",
+            ),
+        );
+        mock_fallback.push_response(
+            "docker network inspect web_net transient_net",
+            CommandOutput::err(1, "Error: No such network: transient_net"),
+        );
+        mock_fallback.push_response(
+            "docker network inspect web_net",
+            CommandOutput::ok(surviving_net_json),
+        );
+        mock_fallback.push_response(
+            "docker network inspect transient_net",
+            CommandOutput::err(1, "Error: No such network: transient_net"),
+        );
+        mock_fallback.push_response("docker ps -aq", CommandOutput::ok("abc123\n"));
+        mock_fallback.push_response("docker inspect abc123", CommandOutput::ok(sample_inspect_json()));
+        mock_fallback.push_response("docker volume ls --format {{json .}}", CommandOutput::ok(""));
+
+        let cfg = sample_alpine_config();
+        let manifest = collect_inventory(&mock_fallback, &cfg, TargetOs::Alpine, &meta_dir)
+            .expect("collect inventory should survive vanished transient network");
+        assert_eq!(manifest.container_count, 1);
+
+        // Verify surviving network's internal/IPAM metadata made it into docker-compose.generated.yml
+        let compose_yaml =
+            fs::read_to_string(meta_dir.join("docker/docker-compose.generated.yml")).unwrap();
+        assert!(
+            compose_yaml.contains("internal: true") && compose_yaml.contains("10.88.0.0/24"),
+            "surviving network metadata must be preserved in generated compose YAML:\n{compose_yaml}"
+        );
+        assert!(mock_fallback
+            .calls()
+            .iter()
+            .any(|c| c.program == "docker" && c.args == ["network", "inspect", "web_net"]));
+        assert!(mock_fallback
+            .calls()
+            .iter()
+            .any(|c| c.program == "docker" && c.args == ["network", "inspect", "transient_net"]));
     }
 }

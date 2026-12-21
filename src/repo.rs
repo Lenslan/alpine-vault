@@ -128,6 +128,7 @@ pub struct ResticRepo<'a> {
     no_cache: bool,
     no_lock: bool,
     timeout_secs: Option<u64>,
+    gomaxprocs: Option<u32>,
 }
 
 /// Parses the semantic version `(major, minor, patch)` from `restic version` output,
@@ -184,6 +185,7 @@ impl<'a> ResticRepo<'a> {
             no_cache: false,
             no_lock: false,
             timeout_secs: None,
+            gomaxprocs: None,
         }
     }
 
@@ -202,11 +204,19 @@ impl<'a> ResticRepo<'a> {
         self
     }
 
+    pub fn with_gomaxprocs(mut self, procs: u32) -> Self {
+        self.gomaxprocs = (procs > 0).then_some(procs);
+        self
+    }
+
     fn base_cmd(&self) -> CommandSpec {
         let mut cmd = CommandSpec::new("restic")
             .env("RESTIC_REPOSITORY", &self.repo_path)
             .env("RESTIC_PASSWORD_FILE", &self.password_file)
             .grace_period_secs(10);
+        if let Some(procs) = self.gomaxprocs.filter(|&n| n > 0) {
+            cmd = cmd.env("GOMAXPROCS", procs.to_string());
+        }
         if self.no_cache {
             cmd = cmd.arg("--no-cache");
         } else if let Some(ref dir) = self.cache_dir {
@@ -240,7 +250,7 @@ impl<'a> ResticRepo<'a> {
         if out.status_code == 10
             || stderr_lower.contains("is there a repository")
             || stderr_lower.contains("config file does not exist")
-            || stderr_lower.contains("does not exist")
+            || stderr_lower.contains("repository does not exist")
         {
             return Ok(false);
         }
@@ -400,14 +410,18 @@ impl<'a> ResticRepo<'a> {
             .filter(|s| !s.is_empty())
             .unwrap_or("alpine-vault");
 
-        let mut cmd = self.base_cmd().stream_stderr(true).args([
-            "forget",
-            "--prune",
-            "--group-by",
-            "host",
-            "--tag",
-            effective_tag,
-        ]);
+        let mut cmd = self
+            .base_cmd()
+            .stream_stderr(true)
+            .max_stdout_bytes(4 * 1024 * 1024)
+            .args([
+                "forget",
+                "--prune",
+                "--group-by",
+                "host",
+                "--tag",
+                effective_tag,
+            ]);
         if let Some(host) = hostname.map(str::trim).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--host", host]);
         }
@@ -441,7 +455,11 @@ impl<'a> ResticRepo<'a> {
     }
 
     pub fn check(&self, subset: &str) -> Result<String> {
-        let mut cmd = self.base_cmd().stream_stderr(true).arg("check");
+        let mut cmd = self
+            .base_cmd()
+            .stream_stderr(true)
+            .max_stdout_bytes(4 * 1024 * 1024)
+            .arg("check");
         let subset = subset.trim();
         if !subset.is_empty() {
             cmd = cmd.arg(format!("--read-data-subset={subset}"));
@@ -493,16 +511,21 @@ impl<'a> ResticRepo<'a> {
         Ok(parsed.unwrap_or_default())
     }
 
-    /// Resolves `"latest"` to the latest concrete snapshot ID for `host` when a non-empty `host`
-    /// filter is provided; otherwise returns `snapshot.trim()`.
+    /// Resolves `"latest"` to a concrete snapshot ID (optionally filtered by `host`) so that
+    /// multi-step restore operations (`find_paths`, `ls_paths`, `restore`) all pin to the exact
+    /// same snapshot even if a concurrent backup adds a newer snapshot mid-restore.
+    ///
+    /// When `host` is `Some(h)` and no snapshots exist for that host, returns an error.
+    /// When `host` is `None` and `snapshots_for_host(None)` yields no snapshots, returns `"latest"`.
     pub fn resolve_snapshot_id(&self, snapshot: &str, host: Option<&str>) -> Result<String> {
         let trimmed = snapshot.trim();
         if trimmed.eq_ignore_ascii_case("latest") {
-            if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
-                let snaps = self.snapshots_for_host(Some(h))?;
-                if let Some(last) = snaps.last() {
-                    return Ok(last.id.clone());
-                }
+            let effective_host = host.map(str::trim).filter(|s| !s.is_empty());
+            let snaps = self.snapshots_for_host(effective_host)?;
+            if let Some(last) = snaps.last() {
+                return Ok(last.id.clone());
+            }
+            if let Some(h) = effective_host {
                 bail!(
                     "no snapshots found for host '{h}' in repository '{}'",
                     self.repo_path
@@ -566,7 +589,10 @@ impl<'a> ResticRepo<'a> {
             bail!("restic ls requires a non-empty snapshot ID");
         }
 
-        let cmd = self.base_cmd().args(["ls", "--", snapshot]);
+        let cmd = self
+            .base_cmd()
+            .max_stdout_bytes(16 * 1024 * 1024)
+            .args(["ls", "--", snapshot]);
         let out = self
             .runner
             .run(&cmd)
@@ -636,6 +662,7 @@ impl<'a> ResticRepo<'a> {
         let mut cmd = self
             .base_cmd()
             .stream_stderr(true)
+            .max_stdout_bytes(4 * 1024 * 1024)
             .args(["restore", "--target", &target_str]);
         for inc in includes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             cmd = cmd.args(["--include", inc]);
@@ -1371,5 +1398,120 @@ mod tests {
         assert_eq!(parse_restic_version("restic 1.2"), Some((1, 2, 0)));
         assert_eq!(parse_restic_version("restic unknown"), None);
         assert_eq!(parse_restic_version(""), None);
+    }
+
+    #[test]
+    fn test_with_gomaxprocs_and_stdout_bounds() {
+        let mock = MockRunner::new();
+        mock.push_response("restic check", CommandOutput::ok("ok\n"));
+        mock.push_response("restic forget", CommandOutput::ok("pruned\n"));
+        mock.push_response("restic ls", CommandOutput::ok("/etc\n"));
+        mock.push_response("restic restore", CommandOutput::ok(""));
+
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None)
+            .with_gomaxprocs(2);
+
+        repo.check("").unwrap();
+        let retention = RetentionConfig {
+            keep_last: 2,
+            keep_weekly: 0,
+            keep_monthly: 0,
+        };
+        repo.forget_and_prune(&retention, "10%", None, None).unwrap();
+        repo.ls_paths("abc123").unwrap();
+        repo.restore("abc123", Path::new("/tmp/out"), &[]).unwrap();
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 4);
+        for call in &calls {
+            assert!(
+                call.envs
+                    .contains(&("GOMAXPROCS".to_string(), "2".to_string())),
+                "expected GOMAXPROCS=2 in envs: {:?}",
+                call.envs
+            );
+        }
+        assert_eq!(calls[0].max_stdout_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(calls[1].max_stdout_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(calls[2].max_stdout_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(calls[3].max_stdout_bytes, Some(4 * 1024 * 1024));
+
+        // with_gomaxprocs(0) leaves GOMAXPROCS unset
+        let repo_zero = ResticRepo::new(&mock, "/r", "/k", None).with_gomaxprocs(0);
+        mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+        repo_zero.snapshots().unwrap();
+        assert!(
+            !mock.calls()[4]
+                .envs
+                .iter()
+                .any(|(k, _)| k == "GOMAXPROCS"),
+            "with_gomaxprocs(0) must not set GOMAXPROCS"
+        );
+    }
+
+    #[test]
+    fn test_check_initialized_rejects_missing_password_file_does_not_exist_as_err() {
+        let mock = MockRunner::new();
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+
+        // Missing password file says "does not exist" -> MUST return Err, not Ok(false)
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(
+                1,
+                "Fatal: loading password failed: open /etc/alpine-vault/restic.key: file does not exist",
+            ),
+        );
+        let err = repo
+            .check_initialized()
+            .expect_err("missing password file must surface as Err, not uninitialized repo");
+        assert!(err.to_string().contains("restic.key"));
+
+        // Missing cache directory says "does not exist" -> MUST return Err
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "Fatal: cache directory /var/cache/restic does not exist"),
+        );
+        assert!(repo.check_initialized().is_err());
+
+        // Explicit "repository does not exist" -> Ok(false)
+        mock.push_response(
+            "restic cat config",
+            CommandOutput::err(1, "Fatal: repository does not exist"),
+        );
+        assert!(!repo.check_initialized().unwrap());
+    }
+
+    #[test]
+    fn test_resolve_snapshot_id_resolves_latest_without_host_to_concrete_id() {
+        let mock = MockRunner::new();
+        let snaps_json = r#"[
+            {
+                "id": "1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777000088889999",
+                "short_id": "1111aaaa",
+                "time": "2026-12-18T02:00:00Z",
+                "hostname": "host-a",
+                "paths": ["/"],
+                "tags": ["alpine-vault"]
+            },
+            {
+                "id": "9999ffff8888eeee7777dddd6666cccc5555bbbb4444aaaa3333222211110000",
+                "short_id": "9999ffff",
+                "time": "2026-12-19T02:00:00Z",
+                "hostname": "host-b",
+                "paths": ["/"],
+                "tags": ["alpine-vault"]
+            }
+        ]"#;
+        mock.push_response("restic snapshots --json", CommandOutput::ok(snaps_json));
+
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        assert_eq!(
+            repo.resolve_snapshot_id("latest", None).unwrap(),
+            "9999ffff8888eeee7777dddd6666cccc5555bbbb4444aaaa3333222211110000"
+        );
+        // Empty repo with host=None falls back to "latest"
+        mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+        assert_eq!(repo.resolve_snapshot_id("latest", None).unwrap(), "latest");
     }
 }
