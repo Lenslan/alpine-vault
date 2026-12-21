@@ -11,12 +11,15 @@
 ### 1.1 启动 Live ISO 并准备工具
 
 1. 使用 Alpine Linux Standard / Extended Live ISO（与源系统架构一致，如 `x86_64` 或 `aarch64`）启动目标机器。
-2. 配置网络并安装 `restic` 及常用磁盘工具：
+2. 配置网络、启用 Alpine `community` 仓库（`restic` 位于 `community` 仓库），并安装 `restic` 及磁盘/挂载工具：
 
 ```sh
 setup-interfaces -a && rc-service networking start
 setup-apkrepos -1
-apk add --no-cache restic util-linux lsblk blkid e2fsprogs dosfstools parted
+sed -i '/community/s/^#//' /etc/apk/repositories && apk update
+apk add --no-cache restic util-linux findmnt lsblk blkid e2fsprogs dosfstools parted
+# 按需安装可选文件系统/卷管理/UEFI 工具：
+# apk add --no-cache btrfs-progs xfsprogs lvm2 cryptsetup efibootmgr
 ```
 
 3. 将静态编译的 `alpine-vault` 二进制与离线密钥 `restic.key` 拷贝至 `/root/`：
@@ -54,7 +57,7 @@ mount /dev/sda1 /mnt/target/boot/efi
 
 ### 1.3 挂载 Restic 仓库（CloudDrive2 或 U 盘）
 
-- **方式 A（推荐，速度快）**：将已从百度网盘下载好仓库目录的移动硬盘/U 盘挂载至 `/mnt/usb`：
+- **方式 A（推荐，速度快）**：将已从百度网盘下载好仓库目录的移动硬盘/U 盘以只读方式挂载至 `/mnt/usb`（`restore-alpine` 与 `restore-macos` 均默认向 `restic` 传入 `--no-lock`，原生支持 `mount -o ro` 只读介质，不会尝试向仓库写入锁文件）：
 
 ```sh
 mkdir -p /mnt/usb
@@ -99,12 +102,15 @@ mount -o ro /dev/sdb1 /mnt/usb
   --boot-disk /dev/sda
 ```
 
-- **多主机共享仓库**：若多个主机共用同一个 Restic 仓库，请附加 `--host <HOST>`（例如 `--host alpine-prod-01`），使 `--snapshot latest` 精确解析为该主机的最新快照而非仓库内其他主机的快照。
+- **自动注释未匹配的旧盘/Swap 条目**：如果新机器不再挂载原系统的某些额外数据盘或 swap 分区，可附加 `--comment-unmatched-fstab`，让 `restore-alpine` 自动注释掉 `/etc/fstab` 中未在目标机器上匹配到的块设备磁盘与 swap 条目，防止重启时卡在挂载检查。
+- **多主机共享仓库**：若多个主机共用同一个 Restic 仓库（例如 `direct-cloud` 模式），请附加 `--host <HOST>`（例如 `--host alpine-prod-01`），使 `--snapshot latest` 精确解析为该主机的最新快照而非仓库内其他主机的快照。
+  > **注意**：在 `local-mirror` 模式下，**切勿**让多台主机共享同一个 `cloud.target_repo` 目录（每台 `local-mirror` 主机必须配置各自独立的云端仓库子目录），否则镜像同步的远端清理会互相删除其他主机的快照数据。
 
 > `restore-alpine` 会自动完成：
+> - 全程以 `--no-lock` 只读方式访问 Restic 仓库（支持 `mount -o ro` 只读 U 盘/移动硬盘），并在预检阶段仅提取 KB 级 `system.json` / `manifest.json` / `disks.json` 元数据，绝不把数 GB 的 `volume_archives` 或 `db_dumps` 解压进 Live ISO 内存 `/tmp`；
 > - 在目标磁盘上创建临时 Restic 缓存目录（`<target>/.alpine-vault-restic-cache`，恢复结束后自动清理），避免在大容量还原时将索引缓存写入 Live ISO 内存 `tmpfs` 导致 RAM OOM；
 > - 全盘文件还原，并重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`；
-> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 与文件系统类型重写 `/mnt/target/etc/fstab`；
+> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID 与文件系统类型重写 `/mnt/target/etc/fstab`（配合 `--comment-unmatched-fstab` 可自动注释未匹配的旧盘/swap）；
 > - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下会强制验证 ESP 已挂载，除写入常规 NVRAM 引导项外还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），BIOS GRUB 模式下显式传入 `--target=i386-pc` 防止在 UEFI Live ISO 环境下误判引导目标。
 
 ### 1.5 重启前检查与网卡核对

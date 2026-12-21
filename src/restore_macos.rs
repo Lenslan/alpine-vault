@@ -216,6 +216,31 @@ pub fn remap_compose_for_macos(
         }
     }
 
+    // Warn on macvlan/ipvlan networks that bind directly to Linux physical NICs
+    let networks_key = Value::String("networks".to_string());
+    let driver_key = Value::String("driver".to_string());
+    if let Some(networks_map) = doc
+        .as_mapping()
+        .and_then(|m| m.get(&networks_key))
+        .and_then(Value::as_mapping)
+    {
+        for (net_key, net_val) in networks_map {
+            let net_name = net_key.as_str().unwrap_or("<unnamed>");
+            if let Some(driver) = net_val
+                .as_mapping()
+                .and_then(|m| m.get(&driver_key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                if driver.eq_ignore_ascii_case("macvlan") || driver.eq_ignore_ascii_case("ipvlan") {
+                    warnings.push(format!(
+                        "network '{net_name}' uses Linux physical-NIC driver '{driver}', which does not work inside macOS Docker Desktop/OrbStack; switch to 'bridge' or adjust network configuration manually"
+                    ));
+                }
+            }
+        }
+    }
+
     let remapped = serde_yaml::to_string(&doc)
         .context("failed to serialize remapped macOS docker-compose YAML")?;
     Ok((remapped, warnings))
@@ -854,9 +879,29 @@ fn stage_small_metadata(
     Ok((discovered, root))
 }
 
+fn normalize_docker_volumes_dir(docker_root_dir: &str) -> String {
+    let trimmed = docker_root_dir.trim();
+    let base = if trimmed.is_empty() {
+        "/var/lib/docker".to_string()
+    } else {
+        let norm = normalize_posix_path(trimmed);
+        if norm.is_empty() {
+            "/var/lib/docker".to_string()
+        } else {
+            norm
+        }
+    };
+    if base == "/" {
+        "/volumes".to_string()
+    } else {
+        format!("{base}/volumes")
+    }
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
+    let mut dir_perms: Vec<(PathBuf, fs::Permissions)> = Vec::new();
     for entry in WalkDir::new(src) {
         let entry = entry.with_context(|| format!("failed walking '{}'", src.display()))?;
         let rel = entry
@@ -870,6 +915,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)
                 .with_context(|| format!("failed to create directory '{}'", target.display()))?;
+            if let Ok(meta) = entry.metadata() {
+                dir_perms.push((target, meta.permissions()));
+            }
         } else if entry.file_type().is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).with_context(|| {
@@ -883,7 +931,38 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
                     target.display()
                 )
             })?;
+            if let Ok(meta) = entry.metadata() {
+                let _ = fs::set_permissions(&target, meta.permissions());
+            }
         }
+    }
+    for (dir_path, perms) in dir_perms.into_iter().rev() {
+        let _ = fs::set_permissions(&dir_path, perms);
+    }
+    Ok(())
+}
+
+fn write_file_mode_0600(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)
+            .with_context(|| format!("failed to write '{}'", path.display()))?;
     }
     Ok(())
 }
@@ -929,7 +1008,8 @@ pub fn build_selective_includes(manifest: &Manifest, extra_includes: &[String]) 
             push_unique("/var/www");
             push_unique("/home");
         }
-        push_unique("/var/lib/docker/volumes");
+        let docker_volumes_dir = normalize_docker_volumes_dir(&manifest.docker_root_dir);
+        push_unique(&docker_volumes_dir);
         push_unique("/etc");
     }
 
@@ -952,11 +1032,21 @@ fn cleanup_import_container(runner: &dyn CommandRunner, container_name: &str) {
     );
 }
 
+fn cleanup_newly_created_volume(runner: &dyn CommandRunner, vol: &str) {
+    let _ = runner.run(
+        &CommandSpec::new("docker")
+            .args(["volume", "rm", vol])
+            .ignore_shutdown(true)
+            .timeout_secs(15),
+    );
+}
+
 fn import_named_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
     meta_dest: &Path,
     fs_root: &Path,
+    docker_root_dir: &str,
     helper_image: &str,
     overwrite_volumes: bool,
 ) -> Result<VolumeImportResult> {
@@ -1063,6 +1153,35 @@ fn import_named_volumes(
         }
     };
 
+    // Pre-pull helper_image BEFORE creating any Docker volume so pull errors don't leave empty
+    // volumes behind and progress streams cleanly to stderr.
+    let helper_present = runner
+        .run(
+            &CommandSpec::new("docker")
+                .args(["image", "inspect", helper])
+                .timeout_secs(15),
+        )
+        .map(|o| o.success())
+        .unwrap_or(false);
+    if !helper_present {
+        info!(helper_image = %helper, "pulling Docker helper image before volume import");
+        let pull_out = runner
+            .run(
+                &CommandSpec::new("docker")
+                    .args(["pull", helper])
+                    .stream_stderr(true),
+            )
+            .with_context(|| format!("failed to execute `docker pull {helper}`"))?;
+        if !pull_out.success() {
+            bail!(
+                "failed to pull Docker helper image '{helper}' (exit {}): {}",
+                pull_out.status_code,
+                pull_out.stderr.trim()
+            );
+        }
+    }
+
+    let docker_volumes_dir = normalize_docker_volumes_dir(docker_root_dir);
     let archive_dir = meta_dest.join("docker").join("volume_archives");
     let mut result = VolumeImportResult {
         docker_ready: true,
@@ -1073,8 +1192,9 @@ fn import_named_volumes(
     // Pass 2: create missing volumes and import data.
     for (idx, &vol) in validated_vols.iter().enumerate() {
         let volume_exists = existing_vols.contains(vol);
+        let newly_created = !volume_exists;
 
-        if !volume_exists {
+        if newly_created {
             let create_out = runner
                 .run(&CommandSpec::new("docker").args(["volume", "create", vol]))
                 .with_context(|| format!("failed to execute `docker volume create {vol}`"))?;
@@ -1090,11 +1210,7 @@ fn import_named_volumes(
         let safe_vol = sanitize_archive_stem(vol);
         let tar_name = format!("{safe_vol}.tar");
         let tar_path = archive_dir.join(&tar_name);
-        let host_vol_data = fs_root
-            .join("var")
-            .join("lib")
-            .join("docker")
-            .join("volumes")
+        let host_vol_data = join_snapshot_rel_path(fs_root, &docker_volumes_dir)
             .join(vol)
             .join("_data");
         let container_name = format!("alpine-vault-vol-imp-{pid}-{idx}");
@@ -1106,7 +1222,7 @@ fn import_named_volumes(
             let src_mount = format!("{src_dir_str}:/src:ro");
             let spec = if volume_exists && overwrite_volumes {
                 let cmd_str = format!(
-                    "rm -rf /dst/* /dst/.[!.]* /dst/..?* && tar -xf /src/{tar_name} -C /dst"
+                    "rm -rf /dst/* /dst/.[!.]* /dst/..?* && tar -xpf /src/{tar_name} -C /dst"
                 );
                 CommandSpec::new("docker").args([
                     "run",
@@ -1135,7 +1251,7 @@ fn import_named_volumes(
                     &src_mount,
                     helper,
                     "tar",
-                    "-xf",
+                    "-xpf",
                     &tar_in_container,
                     "-C",
                     "/dst",
@@ -1145,6 +1261,9 @@ fn import_named_volumes(
                 Ok(out) => out,
                 Err(err) => {
                     cleanup_import_container(runner, &container_name);
+                    if newly_created {
+                        cleanup_newly_created_volume(runner, vol);
+                    }
                     return Err(err).with_context(|| {
                         format!("failed to import volume archive '{tar_name}' into '{vol}'")
                     });
@@ -1152,6 +1271,9 @@ fn import_named_volumes(
             };
             if !out.success() {
                 cleanup_import_container(runner, &container_name);
+                if newly_created {
+                    cleanup_newly_created_volume(runner, vol);
+                }
                 bail!(
                     "docker volume tar import failed for '{vol}' (exit {}): {}",
                     out.status_code,
@@ -1186,6 +1308,9 @@ fn import_named_volumes(
                 Ok(out) => out,
                 Err(err) => {
                     cleanup_import_container(runner, &container_name);
+                    if newly_created {
+                        cleanup_newly_created_volume(runner, vol);
+                    }
                     return Err(err).with_context(|| {
                         format!("failed to copy volume data into '{vol}'")
                     });
@@ -1193,6 +1318,9 @@ fn import_named_volumes(
             };
             if !out.success() {
                 cleanup_import_container(runner, &container_name);
+                if newly_created {
+                    cleanup_newly_created_volume(runner, vol);
+                }
                 bail!(
                     "docker volume directory import failed for '{vol}' (exit {}): {}",
                     out.status_code,
@@ -1249,7 +1377,8 @@ pub fn run_restore_macos(
         &opts.repo,
         &opts.password_file,
         opts.cache_dir.clone(),
-    );
+    )
+    .with_no_lock(true);
     let effective_snapshot = repo.resolve_snapshot_id(&opts.snapshot, opts.host.as_deref())?;
 
     // Stage ONLY small metadata files into a temporary directory so `--dry-run` neither pollutes
@@ -1397,10 +1526,22 @@ pub fn run_restore_macos(
             )
         })?;
     move_dir_into_place(&full_meta_root, &meta_dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&meta_dest, fs::Permissions::from_mode(0o700)) {
+            warn!(
+                path = %meta_dest.display(),
+                error = %err,
+                "failed to set 0700 permissions on restored metadata directory"
+            );
+        }
+    }
     drop(full_meta_stage);
 
     // Eliminate 2x volume download: if every non-empty named volume already has a restored `.tar`
-    // archive under `<dest>/meta/docker/volume_archives/`, skip restoring `/var/lib/docker/volumes`.
+    // archive under `<dest>/meta/docker/volume_archives/`, skip restoring `{docker_root}/volumes`.
+    let docker_volumes_dir = normalize_docker_volumes_dir(&manifest.docker_root_dir);
     let mut effective_includes = includes;
     let non_empty_volumes: Vec<&str> = manifest
         .named_volumes
@@ -1416,12 +1557,13 @@ pub fn run_restore_macos(
         });
     if all_volumes_have_tar {
         let before_len = effective_includes.len();
-        effective_includes.retain(|p| p != "/var/lib/docker/volumes");
+        effective_includes.retain(|p| p != &docker_volumes_dir);
         if effective_includes.len() < before_len {
             info!(
                 volume_count = non_empty_volumes.len(),
+                docker_volumes_dir = %docker_volumes_dir,
                 "all Docker named volumes are covered by meta/docker/volume_archives/*.tar; \
-                 skipping duplicate /var/lib/docker/volumes extraction"
+                 skipping duplicate Docker volumes directory extraction"
             );
         }
     }
@@ -1452,6 +1594,7 @@ pub fn run_restore_macos(
         &manifest.named_volumes,
         &meta_dest,
         &fs_root,
+        &manifest.docker_root_dir,
         &opts.helper_image,
         opts.overwrite_volumes,
     )?;
@@ -1496,7 +1639,7 @@ pub fn run_restore_macos(
     }
 
     if let (Some(ref compose_path), Some(ref yaml)) = (&planned_compose_path, &remapped_compose) {
-        fs::write(compose_path, yaml).with_context(|| {
+        write_file_mode_0600(compose_path, yaml).with_context(|| {
             format!(
                 "failed to write remapped compose file '{}'",
                 compose_path.display()
@@ -1523,8 +1666,9 @@ pub fn run_restore_macos(
     if let Some(ref compose_path) = planned_compose_path {
         if !opts.no_start && !skip_start_for_cross_arch && docker_ready {
             let compose_str = compose_path.to_string_lossy().into_owned();
-            let spec =
-                CommandSpec::new("docker").args(["compose", "-f", &compose_str, "up", "-d"]);
+            let spec = CommandSpec::new("docker")
+                .args(["compose", "-f", &compose_str, "up", "-d"])
+                .stream_stderr(true);
             let out = runner.run(&spec).with_context(|| {
                 format!("failed to execute `docker compose -f {compose_str} up -d`")
             })?;
@@ -1939,7 +2083,7 @@ services:
         let rel_dest = PathBuf::from("relative_dry_restore_dir");
         let dry_inner = MockRunner::new();
         dry_inner.push_response(
-            "restic ls -- latest",
+            "restic --no-lock ls -- latest",
             CommandOutput::ok(
                 "/srv/node_modules/x/manifest.json\n/custom/meta/manifest.json\n/custom/meta/system.json\n/etc/hosts\n",
             ),
@@ -2044,7 +2188,7 @@ services:
         assert!(fail_up_inner
             .calls()
             .iter()
-            .all(|c| !(c.program == "restic" && c.args.first().map(String::as_str) == Some("ls"))));
+            .all(|c| !(c.program == "restic" && c.args.iter().any(|a| a == "ls"))));
 
         // 3. Successful real run verifies custom helper_image, tar import, _data fallback import,
         //    shadow file excludes for Linux source, and compose startup
@@ -2101,10 +2245,15 @@ services:
         assert!(real_dest.join("meta/manifest.json").is_file());
 
         let calls = real_inner.calls();
+        assert!(calls
+            .iter()
+            .filter(|c| c.program == "restic")
+            .all(|c| c.args.contains(&"--no-lock".to_string())));
         assert!(calls.iter().any(|c| {
             c.program == "docker"
                 && c.args.contains(&"registry.local/alpine:3.20".to_string())
                 && c.args.contains(&"tar".to_string())
+                && c.args.contains(&"-xpf".to_string())
         }));
         assert!(calls.iter().any(|c| {
             c.program == "docker"
@@ -2116,9 +2265,11 @@ services:
                 && c.args.contains(&"--exclude".to_string())
                 && c.args.contains(&"/etc/shadow".to_string())
         }));
-        assert!(calls
-            .iter()
-            .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("compose")));
+        assert!(calls.iter().any(|c| {
+            c.program == "docker"
+                && c.args.first().map(String::as_str) == Some("compose")
+                && c.stream_stderr
+        }));
     }
 
     #[test]
@@ -2143,6 +2294,7 @@ services:
             &["pg_data".to_string()],
             &meta_dest,
             &fs_root,
+            "/var/lib/docker",
             "alpine:latest",
             false,
         )
@@ -2175,6 +2327,7 @@ services:
             &["pg_data".to_string()],
             &meta_dest,
             &fs_root,
+            "/var/lib/docker",
             "my-mirror/alpine:3.20",
             true,
         )
@@ -2185,9 +2338,9 @@ services:
         assert!(calls.iter().any(|c| {
             c.program == "docker"
                 && c.args.contains(&"my-mirror/alpine:3.20".to_string())
-                && c.args
-                    .iter()
-                    .any(|a| a.contains("rm -rf /dst/*") && a.contains("tar -xf /src/pg_data.tar -C /dst"))
+                && c.args.iter().any(|a| {
+                    a.contains("rm -rf /dst/*") && a.contains("tar -xpf /src/pg_data.tar -C /dst")
+                })
         }));
     }
 
@@ -2357,6 +2510,7 @@ services:
             &["vol_a".to_string(), "vol_b".to_string()],
             &meta_dest,
             &fs_root,
+            "/var/lib/docker",
             "alpine:latest",
             false,
         )
@@ -2775,6 +2929,7 @@ services:
             &["pg_data".to_string()],
             &meta_dest,
             &fs_root,
+            "/var/lib/docker",
             "alpine:latest",
             true,
         )
@@ -2796,15 +2951,21 @@ services:
             "docker volume inspect pg_data",
             CommandOutput::err(1, "No such volume"),
         );
+        mock_fail.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
         mock_fail.push_response("docker volume create pg_data", CommandOutput::ok("pg_data\n"));
         mock_fail.push_response("docker", CommandOutput::err(1, "tar extraction failed"));
         mock_fail.push_response("docker", CommandOutput::ok(""));
+        mock_fail.push_response("docker volume rm pg_data", CommandOutput::ok("pg_data\n"));
 
         let fail_err = import_named_volumes(
             &mock_fail,
             &["pg_data".to_string()],
             &meta_dest,
             &fs_root,
+            "/var/lib/docker",
             "alpine:latest",
             false,
         )
@@ -2826,5 +2987,184 @@ services:
                 && c.ignore_shutdown
                 && c.timeout_secs == Some(15)
         }));
+    }
+
+    #[test]
+    fn test_remap_compose_warns_on_macvlan_and_ipvlan_drivers() {
+        let yaml = r#"
+services:
+  app:
+    image: nginx:alpine
+networks:
+  lan_macvlan:
+    driver: macvlan
+  vlan_ip:
+    driver: ipvlan
+  ok_net:
+    driver: bridge
+"#;
+        let (_remapped, warnings) =
+            remap_compose_for_macos(yaml, Path::new("/Users/alice/restore/fs"), false)
+                .expect("remap should succeed");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("lan_macvlan") && w.contains("macvlan")),
+            "expected macvlan warning in {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("vlan_ip") && w.contains("ipvlan")),
+            "expected ipvlan warning in {warnings:?}"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("ok_net")),
+            "bridge network must not produce macvlan/ipvlan warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_selective_includes_uses_custom_docker_root_dir() {
+        let custom_manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-21T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["db_data".into()],
+            bind_mount_sources: vec![],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+            docker_root_dir: "/mnt/data/docker/".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+
+        let includes = build_selective_includes(&custom_manifest, &[]);
+        assert!(
+            includes.contains(&"/mnt/data/docker/volumes".to_string()),
+            "expected custom docker volumes dir in {includes:?}"
+        );
+        assert!(
+            !includes.contains(&"/var/lib/docker/volumes".to_string()),
+            "default /var/lib/docker/volumes must not be added when custom docker_root_dir is set: {includes:?}"
+        );
+
+        // Empty docker_root_dir falls back cleanly to /var/lib/docker/volumes
+        let fallback_manifest = Manifest {
+            docker_root_dir: "  ".into(),
+            ..custom_manifest
+        };
+        let fallback_includes = build_selective_includes(&fallback_manifest, &[]);
+        assert!(fallback_includes.contains(&"/var/lib/docker/volumes".to_string()));
+    }
+
+    #[test]
+    fn test_import_named_volumes_cleans_up_newly_created_volume_on_import_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("new_vol.tar"), b"corrupt-tar").unwrap();
+
+        // 1. Newly created volume: helper image missing -> pre-pulled, volume created, tar fails ->
+        //    newly created volume is removed via `docker volume rm new_vol` (ignore_shutdown=true).
+        let mock_new = MockRunner::new();
+        mock_new.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock_new.push_response(
+            "docker volume inspect new_vol",
+            CommandOutput::err(1, "No such volume"),
+        );
+        mock_new.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::err(1, "No such image"),
+        );
+        mock_new.push_response("docker pull alpine:latest", CommandOutput::ok("Pulled\n"));
+        mock_new.push_response("docker volume create new_vol", CommandOutput::ok("new_vol\n"));
+        mock_new.push_response("docker", CommandOutput::err(1, "tar: short read"));
+        mock_new.push_response("docker", CommandOutput::ok(""));
+        mock_new.push_response("docker volume rm new_vol", CommandOutput::ok("new_vol\n"));
+
+        let err = import_named_volumes(
+            &mock_new,
+            &["new_vol".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tar import failed"));
+
+        let calls = mock_new.calls();
+        // Verify helper image was inspected (15s timeout) and pulled (streaming stderr) BEFORE volume create
+        let pull_idx = calls
+            .iter()
+            .position(|c| {
+                c.program == "docker"
+                    && c.args == vec!["pull", "alpine:latest"]
+                    && c.stream_stderr
+            })
+            .expect("expected streaming docker pull for missing helper image");
+        let create_idx = calls
+            .iter()
+            .position(|c| c.program == "docker" && c.args == vec!["volume", "create", "new_vol"])
+            .expect("expected docker volume create");
+        assert!(pull_idx < create_idx, "helper pull must run before creating any volume");
+
+        assert!(
+            calls.iter().any(|c| {
+                c.program == "docker"
+                    && c.args == vec!["volume", "rm", "new_vol"]
+                    && c.ignore_shutdown
+            }),
+            "newly created volume must be removed on import error: {calls:?}"
+        );
+
+        // 2. Pre-existing volume with --overwrite-volumes: import failure must NOT run `docker volume rm`
+        let mock_existing = MockRunner::new();
+        mock_existing.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock_existing.push_response(
+            "docker volume inspect new_vol",
+            CommandOutput::ok("[{\"Name\":\"new_vol\"}]"),
+        );
+        mock_existing.push_response(
+            "docker ps -q --filter volume=new_vol",
+            CommandOutput::ok(""),
+        );
+        mock_existing.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
+        mock_existing.push_response("docker", CommandOutput::err(1, "tar: short read"));
+        mock_existing.push_response("docker", CommandOutput::ok(""));
+
+        let err2 = import_named_volumes(
+            &mock_existing,
+            &["new_vol".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            true,
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("tar import failed"));
+        assert!(
+            mock_existing
+                .calls()
+                .iter()
+                .all(|c| !(c.program == "docker"
+                    && c.args.first().map(String::as_str) == Some("volume")
+                    && c.args.get(1).map(String::as_str) == Some("rm"))),
+            "pre-existing volume must NOT be removed on overwrite error"
+        );
     }
 }

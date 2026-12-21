@@ -246,6 +246,10 @@ pub enum Commands {
         #[arg(long)]
         skip_bootloader: bool,
 
+        /// Comment out unmatched real disk/swap block-device entries in restored /etc/fstab
+        #[arg(long)]
+        comment_unmatched_fstab: bool,
+
         /// Verify snapshot metadata and target mounts without modifying the target disk
         #[arg(long)]
         dry_run: bool,
@@ -505,6 +509,7 @@ pub(crate) fn execute_with_io(
             boot_disk,
             efi_dir,
             skip_bootloader,
+            comment_unmatched_fstab,
             dry_run,
             yes,
         } => {
@@ -518,12 +523,19 @@ pub(crate) fn execute_with_io(
                 boot_disk,
                 efi_dir,
                 skip_bootloader,
+                comment_unmatched_fstab,
                 dry_run,
                 yes,
             };
 
             if !opts.dry_run && !opts.yes {
-                let confirmed = prompt_alpine_restore_confirmation(&opts, reader, writer)?;
+                let resolved_snap = best_effort_resolve_snapshot_info(runner, &opts);
+                let confirmed = prompt_alpine_restore_confirmation(
+                    &opts,
+                    resolved_snap.as_ref(),
+                    reader,
+                    writer,
+                )?;
                 if !confirmed {
                     let _ = writeln!(
                         writer,
@@ -678,8 +690,32 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
     Ok(())
 }
 
+fn best_effort_resolve_snapshot_info(
+    runner: &dyn CommandRunner,
+    opts: &AlpineRestoreOptions,
+) -> Option<SnapshotInfo> {
+    if !runner.which("restic") || !Path::new(&opts.password_file).exists() {
+        return None;
+    }
+    let repo = crate::repo::ResticRepo::new(runner, &opts.repo, &opts.password_file, None)
+        .with_no_lock(true)
+        .with_no_cache(true);
+    let snaps = repo.snapshots_for_host(opts.host.as_deref()).ok()?;
+    let target = opts.snapshot.trim();
+    if target.eq_ignore_ascii_case("latest") {
+        snaps.into_iter().last()
+    } else {
+        snaps.into_iter().find(|s| {
+            s.id == target
+                || (!s.short_id.is_empty() && s.short_id == target)
+                || s.id.starts_with(target)
+        })
+    }
+}
+
 fn prompt_alpine_restore_confirmation(
     opts: &AlpineRestoreOptions,
+    resolved_snapshot: Option<&SnapshotInfo>,
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<bool> {
@@ -702,7 +738,21 @@ fn prompt_alpine_restore_confirmation(
 
     writeln!(writer, "Alpine Full-System Restore Plan:")?;
     writeln!(writer, "  Repository : {}", opts.repo)?;
-    writeln!(writer, "  Snapshot   : {}", opts.snapshot)?;
+    if let Some(snap) = resolved_snapshot {
+        let resolved_id = snapshot_short_id(snap);
+        let host_display = if snap.hostname.trim().is_empty() {
+            "(unknown)"
+        } else {
+            snap.hostname.as_str()
+        };
+        writeln!(
+            writer,
+            "  Snapshot   : {} (resolved: {}, time: {}, host: {})",
+            opts.snapshot, resolved_id, snap.time, host_display
+        )?;
+    } else {
+        writeln!(writer, "  Snapshot   : {}", opts.snapshot)?;
+    }
     if let Some(ref host) = opts.host {
         writeln!(writer, "  Host       : {host}")?;
     }
@@ -1199,6 +1249,7 @@ mod tests {
             "--efi-dir",
             "/mnt/target/boot/efi",
             "--skip-bootloader",
+            "--comment-unmatched-fstab",
             "--dry-run",
             "--yes",
         ])
@@ -1214,6 +1265,7 @@ mod tests {
                 boot_disk,
                 efi_dir,
                 skip_bootloader,
+                comment_unmatched_fstab,
                 dry_run,
                 yes,
             } => {
@@ -1226,6 +1278,7 @@ mod tests {
                 assert_eq!(boot_disk.as_deref(), Some("/dev/sda"));
                 assert_eq!(efi_dir, Some(PathBuf::from("/mnt/target/boot/efi")));
                 assert!(skip_bootloader);
+                assert!(comment_unmatched_fstab);
                 assert!(dry_run);
                 assert!(yes);
             }
@@ -1250,6 +1303,7 @@ mod tests {
                 host,
                 meta_dir,
                 skip_bootloader,
+                comment_unmatched_fstab,
                 dry_run,
                 yes,
                 ..
@@ -1258,6 +1312,7 @@ mod tests {
                 assert!(host.is_none());
                 assert_eq!(meta_dir, "/var/backups/alpine-vault/meta");
                 assert!(!skip_bootloader);
+                assert!(!comment_unmatched_fstab);
                 assert!(!dry_run);
                 assert!(!yes);
             }
@@ -1542,20 +1597,36 @@ enabled = false
             boot_disk: Some("/dev/sda".into()),
             efi_dir: None,
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: false,
         };
 
+        let resolved = SnapshotInfo {
+            id: "deadbeef1234567890abcdef".into(),
+            short_id: "deadbeef".into(),
+            time: "2026-12-20T03:00:00Z".into(),
+            hostname: "alpine-prod-01".into(),
+            paths: vec!["/".into()],
+            tags: vec![],
+        };
+
         let mut out_ok = Vec::new();
         let mut in_ok = Cursor::new(b"YES\n".as_slice());
-        assert!(prompt_alpine_restore_confirmation(&opts, &mut in_ok, &mut out_ok).unwrap());
+        assert!(
+            prompt_alpine_restore_confirmation(&opts, Some(&resolved), &mut in_ok, &mut out_ok)
+                .unwrap()
+        );
         let printed = String::from_utf8(out_ok).unwrap();
         assert!(printed.contains("Type YES to proceed with full-system restore: "));
         assert!(printed.contains("/mnt/target"));
+        assert!(printed.contains("deadbeef"));
+        assert!(printed.contains("2026-12-20T03:00:00Z"));
+        assert!(printed.contains("alpine-prod-01"));
 
         let mut out_no = Vec::new();
         let mut in_no = Cursor::new(b"yes\n".as_slice());
-        assert!(!prompt_alpine_restore_confirmation(&opts, &mut in_no, &mut out_no).unwrap());
+        assert!(!prompt_alpine_restore_confirmation(&opts, None, &mut in_no, &mut out_no).unwrap());
     }
 
     #[test]
@@ -1620,8 +1691,15 @@ enabled = false
         let verify_err = execute(verify_cli, &mock, TargetOs::Alpine).unwrap_err();
         assert_eq!(verify_err.exit_code(), 2);
 
-        // 3. restore-alpine declined confirmation & EOF return exit code 1 without calling restic
+        // 3. restore-alpine declined confirmation & EOF return exit code 1 without calling restic restore
+        //    (and displays resolved snapshot ID, time, and hostname via read-only --no-lock --no-cache snapshots)
         for stdin_bytes in [b"no\n".as_slice(), b"".as_slice()] {
+            mock.push_response(
+                "restic --no-cache --no-lock snapshots --json",
+                CommandOutput::ok(
+                    r#"[{"id":"1122334455667788","short_id":"11223344","time":"2026-12-21T03:00:00Z","hostname":"alpine-box","paths":["/"],"tags":[]}]"#,
+                ),
+            );
             let restore_cli = Cli::try_parse_from([
                 "alpine-vault",
                 "restore-alpine",
@@ -1640,8 +1718,15 @@ enabled = false
                     .unwrap_err();
             assert_eq!(err.exit_code(), 1);
             assert!(err.already_printed());
-            assert!(String::from_utf8(writer).unwrap().contains("Restore aborted"));
+            let out_text = String::from_utf8(writer).unwrap();
+            assert!(out_text.contains("11223344"));
+            assert!(out_text.contains("2026-12-21T03:00:00Z"));
+            assert!(out_text.contains("alpine-box"));
+            assert!(out_text.contains("Restore aborted"));
         }
-        assert!(mock.calls().is_empty());
+        assert!(mock
+            .calls()
+            .iter()
+            .all(|c| !(c.program == "restic" && c.args.iter().any(|a| a == "restore"))));
     }
 }

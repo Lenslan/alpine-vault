@@ -25,6 +25,7 @@ pub struct AlpineRestoreOptions {
     pub boot_disk: Option<String>,
     pub efi_dir: Option<PathBuf>,
     pub skip_bootloader: bool,
+    pub comment_unmatched_fstab: bool,
     pub dry_run: bool,
     pub yes: bool,
 }
@@ -109,13 +110,15 @@ fn token_spans(line: &str, max_tokens: usize) -> Vec<(usize, usize)> {
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
-/// `mount_uuids`, and synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
+/// `mount_uuids`, synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
 /// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
-/// preserving blank lines, comments, and column formatting verbatim.
-pub fn rewrite_fstab_uuids_and_fstypes(
+/// and optionally comments out unmatched real disk / swap block-device lines when
+/// `comment_unmatched == true`, preserving blank lines, comments, and column formatting verbatim.
+pub fn rewrite_fstab_with_options(
     original_fstab: &str,
     mount_uuids: &HashMap<String, String>,
     mount_fstypes: &HashMap<String, String>,
+    comment_unmatched: bool,
 ) -> (String, Vec<String>) {
     let mut output = String::with_capacity(original_fstab.len() + 128);
     let mut notes = Vec::new();
@@ -191,21 +194,50 @@ pub fn rewrite_fstab_uuids_and_fstypes(
             }
             output.push_str(&line[cursor..]);
             output.push_str(ending);
-        } else {
-            if is_swap_fs(fstype) && is_block_device_spec(spec) {
+        } else if is_swap_fs(fstype) && is_block_device_spec(spec) {
+            if comment_unmatched {
+                output.push_str("# commented by alpine-vault (unmatched on target): ");
+                output.push_str(raw_line);
+                notes.push(format!(
+                    "commented out unmatched swap partition in fstab: {norm_mp} ({spec})"
+                ));
+            } else {
                 notes.push(format!(
                     "unmatched swap partition in fstab (verify manually): {norm_mp} ({spec})"
                 ));
-            } else if is_block_device_spec(spec) && is_real_disk_fs(fstype) {
+                output.push_str(raw_line);
+            }
+        } else if is_block_device_spec(spec) && is_real_disk_fs(fstype) {
+            if comment_unmatched {
+                output.push_str("# commented by alpine-vault (unmatched on target): ");
+                output.push_str(raw_line);
+                notes.push(format!(
+                    "commented out unmatched partition in fstab: {norm_mp} ({spec})"
+                ));
+            } else {
                 notes.push(format!(
                     "unmatched partition in fstab (verify manually): {norm_mp} ({spec})"
                 ));
+                output.push_str(raw_line);
             }
+        } else {
             output.push_str(raw_line);
         }
     }
 
     (output, notes)
+}
+
+/// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
+/// `mount_uuids`, and synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
+/// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
+/// preserving blank lines, comments, and column formatting verbatim.
+pub fn rewrite_fstab_uuids_and_fstypes(
+    original_fstab: &str,
+    mount_uuids: &HashMap<String, String>,
+    mount_fstypes: &HashMap<String, String>,
+) -> (String, Vec<String>) {
+    rewrite_fstab_with_options(original_fstab, mount_uuids, mount_fstypes, false)
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
@@ -585,15 +617,65 @@ pub fn rewrite_update_extlinux_conf_root_uuid(conf: &str, new_root_uuid: &str) -
     rewrite_update_extlinux_conf_root_and_fstype(conf, new_root_uuid, None)
 }
 
-/// Pure-Rust GPT partition table header detection reading LBA 1 bytes `512..520` and checking for
-/// the standard `"EFI PART"` signature. Returns `None` if the device/file cannot be opened or read.
+/// Updates `rootfstype=<old>` -> `rootfstype=<new_root_fstype>` and appends `,<new_root_fstype>`
+/// to `modules=...` (if not already present) on non-comment `GRUB_CMDLINE_LINUX*` lines in
+/// `/etc/default/grub`, preserving all other lines and comments verbatim.
+pub fn rewrite_default_grub_fstype(conf: &str, new_root_fstype: &str) -> String {
+    let fs = new_root_fstype.trim();
+    if fs.is_empty() {
+        return conf.to_string();
+    }
+
+    let mut output = String::with_capacity(conf.len() + 32);
+    for raw_line in conf.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            output.push_str(raw_line);
+            continue;
+        }
+        let is_grub_cmdline = trimmed.split_once('=').is_some_and(|(key, _)| {
+            let k = key.trim();
+            k == "GRUB_CMDLINE_LINUX" || k.starts_with("GRUB_CMDLINE_LINUX_")
+        });
+        if !is_grub_cmdline || (!line.contains("rootfstype=") && !line.contains("modules=")) {
+            output.push_str(raw_line);
+            continue;
+        }
+
+        let mut updated = line.to_string();
+        if updated.contains("rootfstype=") {
+            updated = replace_rootfstype_tokens_in_line(&updated, fs);
+        }
+        if updated.contains("modules=") {
+            updated = append_fs_to_modules_tokens_in_line(&updated, fs);
+        }
+        output.push_str(&updated);
+        output.push_str(ending);
+    }
+
+    output
+}
+
+/// Pure-Rust GPT partition table header detection checking LBA 1 bytes `512..520` (512n/512e)
+/// AND `4096..4104` (4Kn native sector GPT when readable) for the standard `"EFI PART"` signature.
+/// Returns `None` if the device/file cannot be opened or is shorter than 520 bytes.
 pub fn detect_gpt_magic(disk_path: &Path) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(disk_path).ok()?;
     file.seek(SeekFrom::Start(512)).ok()?;
     let mut buf = [0u8; 8];
     file.read_exact(&mut buf).ok()?;
-    Some(&buf == b"EFI PART")
+    if &buf == b"EFI PART" {
+        return Some(true);
+    }
+    if file.seek(SeekFrom::Start(4096)).is_ok()
+        && file.read_exact(&mut buf).is_ok()
+        && &buf == b"EFI PART"
+    {
+        return Some(true);
+    }
+    Some(false)
 }
 
 /// Parses `UUID="..."` or `UUID='...'` from BusyBox `blkid <dev>` output
@@ -876,6 +958,18 @@ fn find_meta_dir_with_markers(paths: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// Returns ONLY the tiny KB-sized metadata files needed for Alpine restore validation and dry-run
+/// preview so multi-GB `volume_archives/` or `db_dumps/` are NEVER extracted into Live ISO RAM `/tmp`.
+fn alpine_small_metadata_includes(meta_dir: &str) -> Vec<String> {
+    let norm = normalize_posix_path(meta_dir);
+    let prefix = if norm == "/" { "" } else { norm.as_str() };
+    vec![
+        format!("{prefix}/system.json"),
+        format!("{prefix}/manifest.json"),
+        format!("{prefix}/disks.json"),
+    ]
+}
+
 fn try_restore_and_load_system_info(
     repo: &ResticRepo<'_>,
     snapshot: &str,
@@ -886,7 +980,8 @@ fn try_restore_and_load_system_info(
     if norm_meta.is_empty() {
         return Ok(None);
     }
-    if let Err(err) = repo.restore(snapshot, staging, std::slice::from_ref(&norm_meta)) {
+    let includes = alpine_small_metadata_includes(&norm_meta);
+    if let Err(err) = repo.restore(snapshot, staging, &includes) {
         warn!(
             meta_dir = %norm_meta,
             error = %err,
@@ -973,16 +1068,13 @@ fn resolve_and_load_system_info(
         );
     };
 
-    repo.restore(
-        snapshot,
-        staging,
-        std::slice::from_ref(&discovered_meta_dir),
-    )
-    .with_context(|| {
-        format!(
-            "failed to restore discovered metadata directory '{discovered_meta_dir}' from snapshot '{snapshot}'"
-        )
-    })?;
+    let discovered_includes = alpine_small_metadata_includes(&discovered_meta_dir);
+    repo.restore(snapshot, staging, &discovered_includes)
+        .with_context(|| {
+            format!(
+                "failed to restore small metadata files from discovered directory '{discovered_meta_dir}' in snapshot '{snapshot}'"
+            )
+        })?;
 
     let extracted_dir = join_snapshot_rel_path(staging, &discovered_meta_dir);
     let extracted_file = extracted_dir.join("system.json");
@@ -1321,6 +1413,121 @@ fn resolve_efi_chroot_path(opts: &AlpineRestoreOptions, canonical_target: &Path)
     }
 }
 
+fn detect_bus_feature_for_block_name(raw: &str) -> Option<&'static str> {
+    let name = raw.trim().strip_prefix("/dev/").unwrap_or(raw.trim());
+    if name.starts_with("nvme") {
+        Some("nvme")
+    } else if name.starts_with("vd") {
+        Some("virtio")
+    } else if name.starts_with("mmcblk") {
+        Some("mmc")
+    } else if name.starts_with("sd") {
+        Some("scsi")
+    } else {
+        None
+    }
+}
+
+fn push_unique_feature(features: &mut Vec<&'static str>, feat: &'static str) {
+    if !features.contains(&feat) {
+        features.push(feat);
+    }
+}
+
+fn infer_mkinitfs_features(
+    mount_sources: &HashMap<String, String>,
+    mount_fstypes: &HashMap<String, String>,
+    sys_block_names: &[String],
+    crypttab_content: Option<&str>,
+) -> Vec<&'static str> {
+    let mut required_features: Vec<&'static str> = Vec::new();
+
+    // Physical storage bus features: scan ALL mount sources AND /sys/block entries independently
+    // so logical layers (/dev/mapper/*, /dev/md*) never mask underlying nvme/virtio/mmc/scsi buses.
+    for dev in mount_sources.values() {
+        if let Some(bus) = detect_bus_feature_for_block_name(dev) {
+            push_unique_feature(&mut required_features, bus);
+        }
+    }
+    for blk_name in sys_block_names {
+        if let Some(bus) = detect_bus_feature_for_block_name(blk_name) {
+            push_unique_feature(&mut required_features, bus);
+        }
+    }
+
+    // Logical storage stack features (independent of physical bus detection).
+    if let Some(root_dev) = mount_sources.get("/") {
+        if root_dev.starts_with("/dev/mapper/") {
+            push_unique_feature(&mut required_features, "lvm");
+            let lower = root_dev.to_ascii_lowercase();
+            if lower.contains("crypt") || lower.contains("luks") {
+                push_unique_feature(&mut required_features, "cryptsetup");
+            }
+        }
+        if root_dev.starts_with("/dev/md") {
+            push_unique_feature(&mut required_features, "raid");
+        }
+    }
+    if let Some(crypttab) = crypttab_content {
+        let has_active_crypttab = crypttab.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        });
+        if has_active_crypttab {
+            push_unique_feature(&mut required_features, "cryptsetup");
+        }
+    }
+
+    // Root filesystem feature.
+    if let Some(root_fs) = mount_fstypes.get("/") {
+        match root_fs.to_ascii_lowercase().as_str() {
+            "btrfs" => push_unique_feature(&mut required_features, "btrfs"),
+            "xfs" => push_unique_feature(&mut required_features, "xfs"),
+            "ext4" | "ext3" | "ext2" => push_unique_feature(&mut required_features, "ext4"),
+            "f2fs" => push_unique_feature(&mut required_features, "f2fs"),
+            _ => {}
+        }
+    }
+
+    required_features
+}
+
+fn verify_grub_target_dir(target: &Path, grub_target: &str) -> Result<()> {
+    let grub_lib = target.join("usr").join("lib").join("grub");
+    if grub_lib.is_dir() && !grub_lib.join(grub_target).is_dir() {
+        bail!(
+            "GRUB target directory '/usr/lib/grub/{grub_target}' is missing in target system; \
+             install the matching package inside chroot (e.g. 'apk add grub-efi' or 'apk add grub-bios') \
+             or pass --skip-bootloader"
+        );
+    }
+    Ok(())
+}
+
+fn update_default_grub_for_root_fstype(
+    target: &Path,
+    mount_fstypes: &HashMap<String, String>,
+    fstab_notes: &mut Vec<String>,
+) -> Result<()> {
+    if let Some(root_fs) = mount_fstypes.get("/") {
+        let default_grub_path = target.join("etc").join("default").join("grub");
+        if default_grub_path.is_file() {
+            let original = fs::read_to_string(&default_grub_path)
+                .with_context(|| format!("failed to read '{}'", default_grub_path.display()))?;
+            let updated = rewrite_default_grub_fstype(&original, root_fs);
+            if updated != original {
+                fs::write(&default_grub_path, updated).with_context(|| {
+                    format!("failed to write '{}'", default_grub_path.display())
+                })?;
+                fstab_notes.push(format!(
+                    "updated /etc/default/grub for root filesystem '{root_fs}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// RAII guard that removes a temporary disk-backed Restic cache directory on drop.
 struct TempDirCleanupGuard(PathBuf);
 
@@ -1414,11 +1621,14 @@ pub fn run_restore_alpine(
 
     // Create disk-backed Restic cache on the mounted target ONCE for real restores (reused by
     // both Stage 0 metadata loading and the full rootfs restore), or use `--no-cache` during
-    // `--dry-run` so Live ISO RAM `/tmp` is never filled with Restic cache data.
+    // `--dry-run` so Live ISO RAM `/tmp` is never filled with Restic cache data. Always pass
+    // `--no-lock` so read-only media (`mount -o ro /dev/sdb1 /mnt/usb`) works seamlessly.
     let (_cache_guard, repo) = if opts.dry_run {
         (
             None,
-            ResticRepo::new(runner, &opts.repo, &opts.password_file, None).with_no_cache(true),
+            ResticRepo::new(runner, &opts.repo, &opts.password_file, None)
+                .with_no_cache(true)
+                .with_no_lock(true),
         )
     } else {
         let disk_cache_dir = canonical_target.join(".alpine-vault-restic-cache");
@@ -1434,7 +1644,8 @@ pub fn run_restore_alpine(
             &opts.repo,
             &opts.password_file,
             Some(disk_cache_dir.to_string_lossy().into_owned()),
-        );
+        )
+        .with_no_lock(true);
         (Some(guard), repo)
     };
 
@@ -1487,8 +1698,12 @@ pub fn run_restore_alpine(
         if let Ok(disks_raw) = fs::read_to_string(&disks_json_path) {
             if let Ok(disks_val) = serde_json::from_str::<serde_json::Value>(&disks_raw) {
                 if let Some(orig_fstab) = disks_val.get("fstab").and_then(|v| v.as_str()) {
-                    let (_, notes) =
-                        rewrite_fstab_uuids_and_fstypes(orig_fstab, &mount_uuids, &mount_fstypes);
+                    let (_, notes) = rewrite_fstab_with_options(
+                        orig_fstab,
+                        &mount_uuids,
+                        &mount_fstypes,
+                        opts.comment_unmatched_fstab,
+                    );
                     preview_notes = notes;
                 }
             }
@@ -1564,8 +1779,12 @@ pub fn run_restore_alpine(
         })?;
         let original = fs::read_to_string(&fstab_path)
             .with_context(|| format!("failed to read '{}'", fstab_path.display()))?;
-        let (rewritten, notes) =
-            rewrite_fstab_uuids_and_fstypes(&original, &mount_uuids, &mount_fstypes);
+        let (rewritten, notes) = rewrite_fstab_with_options(
+            &original,
+            &mount_uuids,
+            &mount_fstypes,
+            opts.comment_unmatched_fstab,
+        );
         fs::write(&fstab_path, rewritten)
             .with_context(|| format!("failed to write updated '{}'", fstab_path.display()))?;
         notes
@@ -1618,37 +1837,37 @@ pub fn run_restore_alpine(
         }
 
         // Ensure `/etc/mkinitfs/mkinitfs.conf` includes required storage & filesystem features
-        // for the restored target hardware (e.g. NVMe/virtio/mmc/scsi/lvm/raid or changed root fstype).
+        // for the restored target hardware (e.g. NVMe/virtio/mmc/scsi + lvm/raid/cryptsetup + root fs).
         let mkinitfs_conf_path = canonical_target
             .join("etc")
             .join("mkinitfs")
             .join("mkinitfs.conf");
         if mkinitfs_conf_path.is_file() {
-            let mut required_features: Vec<&str> = Vec::new();
-            if let Some(dev) = mount_sources.get("/") {
-                if dev.starts_with("/dev/nvme") {
-                    required_features.push("nvme");
-                } else if dev.starts_with("/dev/vd") {
-                    required_features.push("virtio");
-                } else if dev.starts_with("/dev/mmcblk") {
-                    required_features.push("mmc");
-                } else if dev.starts_with("/dev/sd") {
-                    required_features.push("scsi");
-                } else if dev.starts_with("/dev/mapper/") {
-                    required_features.push("lvm");
-                } else if dev.starts_with("/dev/md") {
-                    required_features.push("raid");
+            let sys_block_names: Vec<String> = {
+                #[cfg(target_os = "linux")]
+                {
+                    fs::read_dir("/sys/block")
+                        .ok()
+                        .map(|rd| {
+                            rd.flatten()
+                                .map(|e| e.file_name().to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
                 }
-            }
-            if let Some(root_fs) = mount_fstypes.get("/") {
-                match root_fs.to_ascii_lowercase().as_str() {
-                    "btrfs" => required_features.push("btrfs"),
-                    "xfs" => required_features.push("xfs"),
-                    "ext4" | "ext3" | "ext2" => required_features.push("ext4"),
-                    "f2fs" => required_features.push("f2fs"),
-                    _ => {}
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Vec::new()
                 }
-            }
+            };
+            let crypttab_content =
+                fs::read_to_string(canonical_target.join("etc").join("crypttab")).ok();
+            let required_features = infer_mkinitfs_features(
+                &mount_sources,
+                &mount_fstypes,
+                &sys_block_names,
+                crypttab_content.as_deref(),
+            );
             if !required_features.is_empty() {
                 let original_conf = fs::read_to_string(&mkinitfs_conf_path).with_context(|| {
                     format!("failed to read '{}'", mkinitfs_conf_path.display())
@@ -1685,6 +1904,7 @@ pub fn run_restore_alpine(
                 } else {
                     "x86_64-efi"
                 };
+                verify_grub_target_dir(&canonical_target, grub_target)?;
                 let efi_rel = resolve_efi_chroot_path(opts, &canonical_target);
                 let target_flag = format!("--target={grub_target}");
                 let efi_flag = format!("--efi-directory={efi_rel}");
@@ -1736,6 +1956,12 @@ pub fn run_restore_alpine(
                     );
                 }
 
+                update_default_grub_for_root_fstype(
+                    &canonical_target,
+                    &mount_fstypes,
+                    &mut fstab_notes,
+                )?;
+
                 run_checked_chroot(
                     runner,
                     &canonical_target,
@@ -1768,10 +1994,16 @@ pub fn run_restore_alpine(
             }
             BootloaderChoice::BiosGrub => {
                 let boot_disk = opts.boot_disk.as_deref().unwrap_or("").trim();
+                verify_grub_target_dir(&canonical_target, "i386-pc")?;
                 run_checked_chroot(
                     runner,
                     &canonical_target,
                     &["grub-install", "--target=i386-pc", boot_disk],
+                )?;
+                update_default_grub_for_root_fstype(
+                    &canonical_target,
+                    &mount_fstypes,
+                    &mut fstab_notes,
                 )?;
                 run_checked_chroot(
                     runner,
@@ -2296,6 +2528,7 @@ root=\"/dev/sda3\"
             boot_disk: None,
             efi_dir: None,
             skip_bootloader: true,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -2326,6 +2559,7 @@ root=\"/dev/sda3\"
             boot_disk: None,
             efi_dir: None,
             skip_bootloader: true,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -2455,17 +2689,34 @@ root=\"/dev/sda3\"
         assert!(summary.dry_run);
         assert!(!summary.bootloader_repaired);
         assert!(fs::read_dir(&target).unwrap().next().is_none());
-        // Dry-run must use `--no-cache` so Live ISO RAM `/tmp` is never filled with Restic cache
+        // Dry-run must use `--no-cache` and `--no-lock` AND only stage small metadata files
         let dry_restic_calls: Vec<_> = dry_inner
             .calls()
             .into_iter()
             .filter(|c| c.program == "restic")
             .collect();
         assert!(!dry_restic_calls.is_empty());
-        assert!(dry_restic_calls
+        assert!(dry_restic_calls.iter().all(|c| {
+            c.args.contains(&"--no-cache".to_string())
+                && c.args.contains(&"--no-lock".to_string())
+                && !c.args.contains(&"--cache-dir".to_string())
+        }));
+        let dry_meta_restore = dry_restic_calls
             .iter()
-            .all(|c| c.args.contains(&"--no-cache".to_string())
-                && !c.args.contains(&"--cache-dir".to_string())));
+            .find(|c| c.args.contains(&"restore".to_string()))
+            .expect("expected metadata restore call");
+        assert!(dry_meta_restore
+            .args
+            .contains(&"/var/backups/alpine-vault/meta/system.json".to_string()));
+        assert!(dry_meta_restore
+            .args
+            .contains(&"/var/backups/alpine-vault/meta/manifest.json".to_string()));
+        assert!(dry_meta_restore
+            .args
+            .contains(&"/var/backups/alpine-vault/meta/disks.json".to_string()));
+        assert!(!dry_meta_restore
+            .args
+            .contains(&"/var/backups/alpine-vault/meta".to_string()));
     }
 
     #[test]
@@ -2525,6 +2776,7 @@ root=\"/dev/sda3\"
             boot_disk: None,
             efi_dir: Some(uefi_target.join("boot/efi")),
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -2649,6 +2901,7 @@ root=\"/dev/sda3\"
             boot_disk: Some("/dev/sda".into()),
             efi_dir: None,
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -2750,6 +3003,7 @@ root=\"/dev/sda3\"
             boot_disk: None,
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -2807,14 +3061,15 @@ root=\"/dev/sda3\"
                 k == "PATH" && v == "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             })
         }));
-        // Verify Stage 0 AND main restore both used the disk-backed cache on target
+        // Verify Stage 0 AND main restore both used the disk-backed cache on target AND `--no-lock`
         let restic_restore_calls: Vec<_> = calls
             .iter()
             .filter(|c| c.program == "restic" && c.args.contains(&"restore".to_string()))
             .collect();
         assert!(restic_restore_calls.len() >= 2);
         assert!(restic_restore_calls.iter().all(|c| {
-            c.args.contains(&"--cache-dir".to_string())
+            c.args.contains(&"--no-lock".to_string())
+                && c.args.contains(&"--cache-dir".to_string())
                 && c.args
                     .iter()
                     .any(|a| a.contains(".alpine-vault-restic-cache"))
@@ -3011,6 +3266,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             boot_disk: None,
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -3092,6 +3348,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             boot_disk: Some("/dev/sda".into()),
             efi_dir: None,
             skip_bootloader: false,
+            comment_unmatched_fstab: false,
             dry_run: false,
             yes: true,
         };
@@ -3102,5 +3359,136 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
                 && c.args.contains(&"--target=i386-pc".to_string())
                 && c.args.contains(&"/dev/sda".to_string())
         }));
+    }
+
+    #[test]
+    fn test_detect_gpt_magic_supports_4kn_offset_4096() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 4Kn native sector GPT: zeros at offset 512, "EFI PART" at offset 4096
+        let gpt_4kn = dir.path().join("gpt_4kn.img");
+        let mut bytes = vec![0u8; 8192];
+        bytes[4096..4104].copy_from_slice(b"EFI PART");
+        fs::write(&gpt_4kn, &bytes).unwrap();
+        assert_eq!(detect_gpt_magic(&gpt_4kn), Some(true));
+
+        // 4Kn MBR-only disk (8192 bytes of zeros) -> Some(false)
+        let mbr_4kn = dir.path().join("mbr_4kn.img");
+        fs::write(&mbr_4kn, vec![0u8; 8192]).unwrap();
+        assert_eq!(detect_gpt_magic(&mbr_4kn), Some(false));
+    }
+
+    #[test]
+    fn test_rewrite_default_grub_fstype_updates_rootfstype_and_modules() {
+        let conf = "\
+# /etc/default/grub
+# GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,ext4 rootfstype=ext4\"
+GRUB_TIMEOUT=2
+GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4\"
+GRUB_CMDLINE_LINUX=\"rootfstype=ext4 modules=sd-mod,btrfs\"
+OTHER_VAR=\"rootfstype=ext4 modules=ext4\"
+";
+        let updated = rewrite_default_grub_fstype(conf, "btrfs");
+
+        assert!(updated
+            .contains("# GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,ext4 rootfstype=ext4\"\n"));
+        assert!(updated.contains(
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,usb-storage,ext4,btrfs quiet rootfstype=btrfs\"\n"
+        ));
+        // Does not duplicate btrfs when already present in modules=
+        assert!(
+            updated.contains("GRUB_CMDLINE_LINUX=\"rootfstype=btrfs modules=sd-mod,btrfs\"\n")
+        );
+        // Non-GRUB_CMDLINE_LINUX* lines untouched
+        assert!(updated.contains("OTHER_VAR=\"rootfstype=ext4 modules=ext4\"\n"));
+    }
+
+    #[test]
+    fn test_rewrite_fstab_comments_unmatched_disk_and_swap_when_enabled() {
+        let original = "\
+# /etc/fstab
+UUID=old-root / ext4 rw,relatime 0 1
+/dev/sdb1 /data xfs defaults 0 2
+UUID=old-swap none swap sw 0 0
+tmpfs /tmp tmpfs nosuid,nodev 0 0
+";
+        let mut uuids = HashMap::new();
+        uuids.insert("/".to_string(), "new-root".to_string());
+
+        let (rewritten, notes) =
+            rewrite_fstab_with_options(original, &uuids, &HashMap::new(), true);
+
+        assert!(rewritten.contains("UUID=new-root / ext4 rw,relatime 0 1\n"));
+        assert!(rewritten.contains(
+            "# commented by alpine-vault (unmatched on target): /dev/sdb1 /data xfs defaults 0 2\n"
+        ));
+        assert!(rewritten.contains(
+            "# commented by alpine-vault (unmatched on target): UUID=old-swap none swap sw 0 0\n"
+        ));
+        // Virtual pseudo-filesystems stay active and uncommented
+        assert!(rewritten.contains("tmpfs /tmp tmpfs nosuid,nodev 0 0\n"));
+        assert!(!rewritten.contains("# commented by alpine-vault (unmatched on target): tmpfs"));
+
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("commented out unmatched partition") && n.contains("/data")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("commented out unmatched swap partition") && n.contains("old-swap")));
+    }
+
+    #[test]
+    fn test_infer_mkinitfs_features_independent_bus_lvm_raid_and_cryptsetup() {
+        let mut sources = HashMap::new();
+        sources.insert("/".to_string(), "/dev/mapper/vg0-cryptroot".to_string());
+        sources.insert("/boot".to_string(), "/dev/nvme0n1p1".to_string());
+        let mut fstypes = HashMap::new();
+        fstypes.insert("/".to_string(), "btrfs".to_string());
+        let sys_blocks = vec!["vda".to_string(), "nvme0n1".to_string()];
+
+        let features = infer_mkinitfs_features(
+            &sources,
+            &fstypes,
+            &sys_blocks,
+            Some("# comment\ncryptdata UUID=1234 none luks\n"),
+        );
+        for expected in ["nvme", "virtio", "lvm", "cryptsetup", "btrfs"] {
+            assert!(
+                features.contains(&expected),
+                "expected '{expected}' in {features:?}"
+            );
+        }
+
+        // Also test /dev/md0 + /etc/crypttab + scsi from /sys/block
+        let mut raid_sources = HashMap::new();
+        raid_sources.insert("/".to_string(), "/dev/md0".to_string());
+        let raid_features = infer_mkinitfs_features(
+            &raid_sources,
+            &HashMap::new(),
+            &["sda".to_string()],
+            Some("luks_root UUID=abcd none luks\n"),
+        );
+        for expected in ["scsi", "raid", "cryptsetup"] {
+            assert!(
+                raid_features.contains(&expected),
+                "expected '{expected}' in {raid_features:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_grub_target_dir_checks_missing_target_when_grub_lib_present() {
+        let dir = tempfile::tempdir().unwrap();
+        // No /usr/lib/grub -> Ok (keeps mock tests working)
+        assert!(verify_grub_target_dir(dir.path(), "x86_64-efi").is_ok());
+
+        // /usr/lib/grub exists with only i386-pc -> x86_64-efi must fail with actionable message
+        fs::create_dir_all(dir.path().join("usr/lib/grub/i386-pc")).unwrap();
+        assert!(verify_grub_target_dir(dir.path(), "i386-pc").is_ok());
+        let err = verify_grub_target_dir(dir.path(), "x86_64-efi").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("/usr/lib/grub/x86_64-efi"));
+        assert!(msg.contains("apk add grub-efi"));
+        assert!(msg.contains("--skip-bootloader"));
     }
 }

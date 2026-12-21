@@ -9,16 +9,22 @@
     launchctl list | grep com.alpine-vault.backup
 
   Important macOS notes:
-    1. TCC Full Disk Access: /usr/local/bin/alpine-vault is invoked directly (NOT wrapped by
+    1. TCC Full Disk Access & recompilation: /usr/local/bin/alpine-vault is invoked directly (NOT wrapped by
        /usr/bin/caffeinate) so macOS TCC attributes permissions cleanly to alpine-vault itself.
        If backing up ~/Documents, ~/Desktop, or ~/Downloads, grant Full Disk Access (完全磁盘访问权限)
        to /usr/local/bin/alpine-vault in System Settings -> Privacy & Security -> Full Disk Access.
-    2. Sleep & CloudDrive2 reconnect: alpine-vault spawns `/usr/bin/caffeinate -i -w <pid>`
+       After recompiling/replacing an unsigned local binary, its ad-hoc CDHash changes and you must
+       re-grant (remove and re-add or toggle off/on) Full Disk Access in System Settings.
+    2. Headless Mac mini servers (LaunchDaemon): a user LaunchAgent only fires while a GUI session is
+       logged in. For headless Mac mini servers without auto-login, install this plist into
+       /Library/LaunchDaemons/com.alpine-vault.backup.plist with <key>UserName</key><string>YOUR_USERNAME</string>
+       and bootstrap it via `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist`.
+    3. Sleep & CloudDrive2 reconnect: alpine-vault spawns `/usr/bin/caffeinate -i -w <pid>`
        internally during backups to prevent idle sleep (note: closing a MacBook lid on battery
        still sleeps the system). If the Mac wakes right at backup time before CloudDrive2 reconnects,
        local-mirror mode still completes the local snapshot safely and you can push later via
        `alpine-vault sync` (which automatically updates last-run.json).
-    3. Log rotation: install deploy/newsyslog-alpine-vault.conf into /etc/newsyslog.d/alpine-vault.conf
+    4. Log rotation: install deploy/newsyslog-alpine-vault.conf into /etc/newsyslog.d/alpine-vault.conf
        (scheduled Wednesday 04:00 so it never collides with Sunday 03:00 backups).
 -->
 <plist version="1.0">
