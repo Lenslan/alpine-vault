@@ -16,6 +16,8 @@ use crate::runner::{CommandRunner, CommandSpec};
 const PROBE_TIMEOUT_SECS: u64 = 30;
 const DOCKER_ROOT_PROBE_TIMEOUT_SECS: u64 = 15;
 const BREW_BUNDLE_TIMEOUT_SECS: u64 = 180;
+const DOCKER_INSPECT_BATCH_SIZE: usize = 100;
+const META_DIR_MARKER: &str = ".alpine-vault-meta";
 
 fn default_docker_root_dir() -> String {
     "/var/lib/docker".to_string()
@@ -119,11 +121,37 @@ fn set_unix_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_unix_mode(_path: &Path, _mode: u32) {}
 
+/// Verifies that `meta_dir` is either empty or already owned by alpine-vault (contains
+/// `.alpine-vault-meta`, `manifest.json`, or `system.json`) before wiping its contents.
+fn ensure_safe_to_clean_meta_dir(dir: &Path) -> Result<()> {
+    let mut rd = fs::read_dir(dir)
+        .with_context(|| format!("failed to inspect metadata directory '{}'", dir.display()))?;
+    let first = rd.next().transpose()?;
+    if first.is_none() {
+        return Ok(());
+    }
+    if dir.join(META_DIR_MARKER).is_file()
+        || dir.join("manifest.json").is_file()
+        || dir.join("system.json").is_file()
+    {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to clean non-empty metadata directory '{}' because it does not contain '{}' or 'manifest.json'/'system.json'; \
+         point repository.meta_dir to a dedicated empty directory to prevent accidental data loss",
+        dir.display(),
+        META_DIR_MARKER
+    );
+}
+
 fn clean_dir_contents(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir)
         .with_context(|| format!("failed to read directory '{}'", dir.display()))?
     {
         let entry = entry?;
+        if entry.file_name().to_str() == Some(META_DIR_MARKER) {
+            continue;
+        }
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_dir() {
@@ -167,22 +195,16 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     }
 }
 
-/// Runs `docker inspect` across all container IDs, resilient to a container vanishing between
-/// `docker ps -aq` and `docker inspect`:
-/// 1. If batch `docker inspect` exits non-zero but still wrote a non-empty valid JSON array
-///    of surviving containers to stdout, uses that stdout directly.
-/// 2. Otherwise falls back to inspecting each container ID individually, logging a warning
-///    for vanished IDs and returning the serialized surviving array.
-fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Option<String> {
+fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -> Vec<Value> {
     if ids.is_empty() {
-        return None;
+        return Vec::new();
     }
     let inspect_spec = CommandSpec::new("docker")
         .arg("inspect")
         .args(ids.iter().cloned())
         .timeout_secs(PROBE_TIMEOUT_SECS);
     match runner.run(&inspect_spec) {
-        Ok(out) if out.success() => Some(out.stdout),
+        Ok(out) if out.success() => serde_json::from_str::<Vec<Value>>(out.stdout.trim()).unwrap_or_default(),
         Ok(out) => {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
                 if !arr.is_empty() {
@@ -193,7 +215,7 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
                         stderr = %out.stderr.trim(),
                         "docker inspect exited non-zero (container likely vanished mid-batch); using surviving containers from stdout"
                     );
-                    return Some(out.stdout);
+                    return arr;
                 }
             }
             tracing::warn!(
@@ -236,16 +258,97 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
                     }
                 }
             }
-            if surviving.is_empty() {
-                None
-            } else {
-                serde_json::to_string_pretty(&surviving).ok()
-            }
+            surviving
         }
         Err(err) => {
             tracing::debug!(error = %err, "docker inspect command failed to run");
-            None
+            Vec::new()
         }
+    }
+}
+
+/// Runs `docker inspect` across all container IDs (chunked in batches of `DOCKER_INSPECT_BATCH_SIZE`
+/// to avoid `ARG_MAX` and single-call timeouts on hosts with hundreds of historical containers),
+/// resilient to a container vanishing between `docker ps -aq` and `docker inspect`.
+fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    if ids.len() <= DOCKER_INSPECT_BATCH_SIZE {
+        // Fast single-batch path preserves exact raw stdout when the batch succeeds.
+        let inspect_spec = CommandSpec::new("docker")
+            .arg("inspect")
+            .args(ids.iter().cloned())
+            .timeout_secs(PROBE_TIMEOUT_SECS);
+        match runner.run(&inspect_spec) {
+            Ok(out) if out.success() => return Some(out.stdout),
+            Ok(out) => {
+                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
+                    if !arr.is_empty() {
+                        tracing::warn!(
+                            exit_code = out.status_code,
+                            surviving = arr.len(),
+                            requested = ids.len(),
+                            stderr = %out.stderr.trim(),
+                            "docker inspect exited non-zero (container likely vanished mid-batch); using surviving containers from stdout"
+                        );
+                        return Some(out.stdout);
+                    }
+                }
+                tracing::warn!(
+                    exit_code = out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "batch docker inspect failed without usable stdout; falling back to per-container inspect"
+                );
+                let mut surviving: Vec<Value> = Vec::new();
+                for id in ids {
+                    let single_spec = CommandSpec::new("docker")
+                        .args(["inspect", id])
+                        .timeout_secs(PROBE_TIMEOUT_SECS);
+                    match runner.run(&single_spec) {
+                        Ok(single_out) if single_out.success() => {
+                            if let Ok(entries) =
+                                serde_json::from_str::<Vec<Value>>(single_out.stdout.trim())
+                            {
+                                surviving.extend(entries);
+                            }
+                        }
+                        Ok(single_out) => {
+                            tracing::warn!(
+                                container_id = %id,
+                                exit_code = single_out.status_code,
+                                stderr = %single_out.stderr.trim(),
+                                "container vanished or failed individual docker inspect; skipping"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                container_id = %id,
+                                error = %err,
+                                "individual docker inspect failed to execute; skipping"
+                            );
+                        }
+                    }
+                }
+                return (!surviving.is_empty())
+                    .then(|| serde_json::to_string_pretty(&surviving).ok())
+                    .flatten();
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "docker inspect command failed to run");
+                return None;
+            }
+        }
+    }
+
+    let mut all_entries = Vec::new();
+    for chunk in ids.chunks(DOCKER_INSPECT_BATCH_SIZE) {
+        all_entries.extend(inspect_docker_containers_batch(runner, chunk));
+    }
+    if all_entries.is_empty() {
+        None
+    } else {
+        serde_json::to_string_pretty(&all_entries).ok()
     }
 }
 
@@ -526,14 +629,24 @@ pub fn collect_inventory(
     meta_dir: &Path,
 ) -> Result<Manifest> {
     // P1-4a: Keep `meta_dir` itself intact (never `remove_dir_all(meta_dir)`) so dedicated
-    // mountpoints never fail with EBUSY; lock down permissions to 0700 before writing anything.
+    // mountpoints never fail with EBUSY; verify it is empty or already an alpine-vault meta_dir
+    // before cleaning so a misconfigured `meta_dir` can never wipe unrelated user files.
     fs::create_dir_all(meta_dir).with_context(|| {
         format!(
             "failed to create metadata directory '{}'",
             meta_dir.display()
         )
     })?;
+    ensure_safe_to_clean_meta_dir(meta_dir)?;
     set_unix_mode(meta_dir, 0o700);
+    // Write ownership marker BEFORE cleaning so a crash mid-cleanup never leaves a non-empty
+    // `meta_dir` without a marker (which would brick future scheduled backups).
+    fs::write(meta_dir.join(META_DIR_MARKER), b"alpine-vault-meta-v1\n").with_context(|| {
+        format!(
+            "failed to write metadata directory marker in '{}'",
+            meta_dir.display()
+        )
+    })?;
     clean_dir_contents(meta_dir).with_context(|| {
         format!(
             "failed to clean existing metadata directory contents '{}'",
@@ -596,6 +709,16 @@ pub fn collect_inventory(
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    fs::read_to_string("/etc/os-release").ok().and_then(|raw| {
+                        raw.lines().find_map(|line| {
+                            line.trim()
+                                .strip_prefix("PRETTY_NAME=")
+                                .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
+                                .filter(|v| !v.is_empty())
+                        })
+                    })
+                })
                 .or_else(|| {
                     run_stdout_opt(
                         runner,
@@ -698,6 +821,12 @@ pub fn collect_inventory(
             )
             .is_some();
             has_brewfile = brew_dump_ok && brewfile_path.exists();
+            if !has_brewfile {
+                tracing::warn!(
+                    path = %brewfile_path.display(),
+                    "failed to dump Homebrew Brewfile (brew unavailable or `brew bundle dump` exited non-zero)"
+                );
+            }
 
             let brew_services_raw = run_stdout_opt(
                 runner,
@@ -1018,8 +1147,9 @@ enabled = false
     fn test_collect_inventory_alpine_with_docker() {
         let dir = tempdir().expect("create tempdir");
         let meta_dir = dir.path().join("meta");
-        // Seed a stale file to verify `collect_inventory` cleans `meta_dir`.
+        // Seed a stale file alongside an alpine-vault marker to verify `collect_inventory` cleans `meta_dir`.
         fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(meta_dir.join(META_DIR_MARKER), "alpine-vault-meta-v1\n").unwrap();
         fs::write(meta_dir.join("stale.txt"), "old").unwrap();
 
         let mock = MockRunner::new();
@@ -1573,5 +1703,50 @@ enabled = false
             .calls()
             .iter()
             .any(|c| c.program == "docker" && c.args == ["network", "inspect", "transient_net"]));
+    }
+
+    #[test]
+    fn test_collect_inventory_refuses_to_wipe_unrelated_non_empty_meta_dir_and_batches_inspect() {
+        // 1. Unrelated non-empty meta_dir without marker must be refused without deleting user files
+        let dir = tempdir().unwrap();
+        let meta_dir = dir.path().join("unrelated_dir");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let user_file = meta_dir.join("precious-user-data.db");
+        fs::write(&user_file, b"do-not-delete").unwrap();
+
+        let mock = MockRunner::new();
+        let cfg = sample_alpine_config();
+        let err = collect_inventory(&mock, &cfg, TargetOs::Alpine, &meta_dir)
+            .expect_err("unrelated non-empty meta_dir must be refused")
+            .to_string();
+        assert!(
+            err.contains("refusing to clean non-empty metadata directory"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            user_file.is_file(),
+            "user file inside misconfigured meta_dir must remain untouched"
+        );
+
+        // 1b. clean_dir_contents preserves `.alpine-vault-meta` so mid-clean crash never bricks future runs
+        let clean_dir = dir.path().join("clean_preserve");
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(clean_dir.join(META_DIR_MARKER), b"marker").unwrap();
+        fs::write(clean_dir.join("old.json"), b"old").unwrap();
+        clean_dir_contents(&clean_dir).unwrap();
+        assert!(clean_dir.join(META_DIR_MARKER).is_file());
+        assert!(!clean_dir.join("old.json").exists());
+
+        // 2. inspect_docker_containers batches > 100 IDs into multiple docker inspect calls
+        let batch_mock = MockRunner::new();
+        let ids: Vec<String> = (0..105).map(|i| format!("cid{i:03}")).collect();
+        batch_mock.push_response("docker", CommandOutput::ok(sample_inspect_json()));
+        batch_mock.push_response("docker", CommandOutput::ok("[]"));
+        let res = inspect_docker_containers(&batch_mock, &ids);
+        assert!(res.is_some());
+        let calls = batch_mock.calls();
+        assert_eq!(calls.len(), 2, "105 containers should be split into 2 batches (100 + 5)");
+        assert_eq!(calls[0].args.len(), 101); // "inspect" + 100 IDs
+        assert_eq!(calls[1].args.len(), 6);   // "inspect" + 5 IDs
     }
 }

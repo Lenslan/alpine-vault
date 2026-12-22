@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -25,8 +25,21 @@ const MIRROR_OWNER_FILE: &str = ".alpine-vault-mirror-owner";
 const PROTECTED_TMP_SUFFIX: &str = ".alpine-vault-tmp";
 const MOUNT_CHECK_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_FLUSH_TIMEOUT_SECS: u64 = 3600;
-const PHASE_STREAMING: u8 = 0;
-const PHASE_FLUSH_CLOSE: u8 = 1;
+/// Bit 63 of the packed upload watchdog `AtomicU64` marks `flush/sync/close` phase;
+/// bits `0..63` hold elapsed milliseconds since upload start. Packing both into one
+/// atomic word eliminates torn `(old_ms, new_phase)` reads across weak-memory CPUs.
+const PHASE_FLUSH_CLOSE_BIT: u64 = 1u64 << 63;
+const PROGRESS_MS_MASK: u64 = !PHASE_FLUSH_CLOSE_BIT;
+
+#[inline]
+fn pack_progress(elapsed_ms: u64, flush_close: bool) -> u64 {
+    (elapsed_ms & PROGRESS_MS_MASK) | if flush_close { PHASE_FLUSH_CLOSE_BIT } else { 0 }
+}
+
+#[inline]
+fn unpack_progress(packed: u64) -> (u64, bool) {
+    (packed & PROGRESS_MS_MASK, (packed & PHASE_FLUSH_CLOSE_BIT) != 0)
+}
 
 thread_local! {
     static FORCE_NEXT_MOUNT_CHECK: Cell<bool> = const { Cell::new(false) };
@@ -50,6 +63,10 @@ impl Drop for ForceMountCheckGuard {
 #[derive(Debug, Clone)]
 pub struct MountToken {
     pub mount_root: PathBuf,
+    /// Exact mountpoint path matched in `/proc/mounts` or `mount` output (resolving symlinks
+    /// once at pre-flight so `DirectCloudMountMonitor` and `assert_mount_still_alive` never
+    /// false-positive on symlinked `cloud.mount_root` paths).
+    pub matched_mount_root: PathBuf,
     pub target_repo: PathBuf,
     #[cfg(unix)]
     pub dev_id: u64,
@@ -134,6 +151,20 @@ impl VerifyDiff {
     }
 }
 
+/// Sleeps for `duration` in 250ms slices, returning immediately if a termination signal
+/// (`SIGINT`/`SIGTERM`) is received so retry backoff and `post_upload_settle_secs` never stall shutdown.
+pub fn interruptible_sleep(duration: Duration) {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        if crate::lock::is_shutdown_requested() {
+            return;
+        }
+        let step = remaining.min(Duration::from_millis(250));
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
 /// Runs a potentially blocking FUSE I/O closure on a worker thread guarded by a hard timeout.
 pub(crate) fn run_with_timeout<T, F>(timeout_secs: u64, label: &str, f: F) -> Result<T>
 where
@@ -201,10 +232,15 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
         if trimmed.is_empty() {
             continue;
         }
-        let Some(on_idx) = trimmed.find(" on ") else {
+        // Prefer ` on /` because macOS mountpoints are always absolute paths starting with `/`,
+        // avoiding misparses when a FUSE volume source name contains ` on `.
+        let after_on = if let Some(idx) = trimmed.find(" on /") {
+            &trimmed[idx + 4..]
+        } else if let Some(idx) = trimmed.find(" on ") {
+            &trimmed[idx + 4..]
+        } else {
             continue;
         };
-        let after_on = &trimmed[on_idx + 4..];
         let Some(opts_idx) = after_on.rfind(" (") else {
             continue;
         };
@@ -232,6 +268,11 @@ pub fn is_mounted_in_macos_mount_output(mount_output: &str, mount_root: &str) ->
 /// `sudo`, `crond`, `launchd`, and interactive shells on the same machine always produce the
 /// exact same probe filename.
 fn host_probe_filename() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED.get_or_init(compute_host_probe_filename).clone()
+}
+
+fn compute_host_probe_filename() -> String {
     let mut hasher = Sha256::new();
     let mut found_os_ident = false;
 
@@ -273,6 +314,23 @@ fn host_probe_filename() -> String {
             hasher.update(trimmed.as_bytes());
             hasher.update(b"\n");
             found_os_ident = true;
+        } else if let Ok(trimmed) = run_with_timeout(5, "macOS hostname probe", || {
+            let out = std::process::Command::new("hostname")
+                .output()
+                .context("failed to execute `hostname`")?;
+            if !out.status.success() {
+                bail!("`hostname` exited non-zero");
+            }
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if name.is_empty() {
+                bail!("`hostname` returned empty output");
+            }
+            Ok(name)
+        }) {
+            hasher.update(b"macos_hostname=");
+            hasher.update(trimmed.as_bytes());
+            hasher.update(b"\n");
+            found_os_ident = true;
         }
     }
 
@@ -311,10 +369,74 @@ pub fn compute_mirror_owner_id(host_id: &str, local_repo: &str) -> String {
     finalize_sha256_hex(hasher)
 }
 
-/// Verifies (or initializes when absent) `.alpine-vault-mirror-owner` inside `remote_repo`
-/// under a FUSE watchdog timeout so two different `local-mirror` hosts/repos can never sync onto
-/// the same cloud directory and delete each other's snapshots.
-pub fn check_or_write_mirror_owner(
+/// Verifies that `remote_repo` is eligible to receive a brand-new `.alpine-vault-mirror-owner`
+/// marker for `local_repo`:
+/// - If `remote_repo/config` exists, its SHA-256 MUST match `local_repo/config` (preventing a
+///   misconfigured alien host from planting its owner marker on another host's pre-existing repo
+///   and locking the legitimate owner out).
+/// - If `remote_repo/config` does not exist, `remote_repo` MUST not contain unrelated non-ignored
+///   files/directories.
+fn verify_remote_eligible_for_new_owner_marker(local_repo: &Path, remote_repo: &Path) -> Result<()> {
+    let remote_cfg = remote_repo.join("config");
+    match fs::metadata(&remote_cfg) {
+        Ok(meta) if meta.is_file() => {
+            let local_cfg = local_repo.join("config");
+            let local_hash = sha256_file(&local_cfg).with_context(|| {
+                format!(
+                    "failed to read local Restic config '{}' before initializing remote mirror owner marker",
+                    local_cfg.display()
+                )
+            })?;
+            let remote_hash = sha256_file(&remote_cfg).with_context(|| {
+                format!(
+                    "failed to read remote Restic config '{}' before initializing remote mirror owner marker",
+                    remote_cfg.display()
+                )
+            })?;
+            if local_hash != remote_hash {
+                bail!(
+                    "remote repository '{}' has a different Restic 'config' than local repository '{}' (different repo ID / keys); refusing to claim mirror ownership or sync",
+                    remote_repo.display(),
+                    local_repo.display()
+                );
+            }
+            Ok(())
+        }
+        Ok(_) => {
+            bail!(
+                "remote path '{}' exists but is not a regular file; refusing to claim mirror ownership",
+                remote_cfg.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Fresh remote directory without `config`: ensure it has no unrelated non-ignored entries.
+            for entry_res in fs::read_dir(remote_repo).with_context(|| {
+                format!(
+                    "failed to inspect remote directory '{}' before writing mirror owner marker",
+                    remote_repo.display()
+                )
+            })? {
+                let entry = entry_res?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_ignored_rel_path(&name) {
+                    bail!(
+                        "refusing to write mirror owner marker into non-empty non-Restic remote directory '{}' (found '{}' without Restic 'config')",
+                        remote_repo.display(),
+                        name
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(anyhow::Error::new(err).context(format!(
+            "failed to stat remote Restic config '{}' before writing mirror owner marker",
+            remote_cfg.display()
+        ))),
+    }
+}
+
+fn check_or_write_mirror_owner_inner(
+    local_repo: Option<&Path>,
     remote_repo: &Path,
     expected_owner: &str,
     io_timeout_secs: u64,
@@ -324,6 +446,7 @@ pub fn check_or_write_mirror_owner(
     if expected.is_empty() {
         bail!("mirror owner identifier must not be empty");
     }
+    let local_owned = local_repo.map(Path::to_path_buf);
     let remote_owned = remote_repo.to_path_buf();
     let marker_owned = remote_repo.join(MIRROR_OWNER_FILE);
 
@@ -342,6 +465,9 @@ pub fn check_or_write_mirror_owner(
                         );
                     }
                     if existing.is_empty() && !dry_run {
+                        if let Some(ref local_dir) = local_owned {
+                            verify_remote_eligible_for_new_owner_marker(local_dir, &remote_owned)?;
+                        }
                         fs::write(&marker_owned, format!("{expected}\n")).with_context(|| {
                             format!(
                                 "failed to write mirror owner marker '{}'",
@@ -351,13 +477,38 @@ pub fn check_or_write_mirror_owner(
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if !dry_run && remote_owned.exists() {
-                        fs::write(&marker_owned, format!("{expected}\n")).with_context(|| {
-                            format!(
-                                "failed to write mirror owner marker '{}'",
-                                marker_owned.display()
-                            )
-                        })?;
+                    if !dry_run {
+                        match fs::metadata(&remote_owned) {
+                            Ok(meta) if meta.is_dir() => {
+                                if let Some(ref local_dir) = local_owned {
+                                    verify_remote_eligible_for_new_owner_marker(
+                                        local_dir,
+                                        &remote_owned,
+                                    )?;
+                                }
+                                fs::write(&marker_owned, format!("{expected}\n")).with_context(
+                                    || {
+                                        format!(
+                                            "failed to write mirror owner marker '{}'",
+                                            marker_owned.display()
+                                        )
+                                    },
+                                )?;
+                            }
+                            Ok(_) => {
+                                bail!(
+                                    "remote repository path '{}' exists but is not a directory",
+                                    remote_owned.display()
+                                );
+                            }
+                            Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
+                            Err(meta_err) => {
+                                return Err(anyhow::Error::new(meta_err).context(format!(
+                                    "failed to stat remote repository '{}' before writing mirror owner marker",
+                                    remote_owned.display()
+                                )));
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -372,16 +523,52 @@ pub fn check_or_write_mirror_owner(
     )
 }
 
+/// Verifies (or initializes when absent) `.alpine-vault-mirror-owner` inside `remote_repo`
+/// under a FUSE watchdog timeout so two different `local-mirror` hosts/repos can never sync onto
+/// the same cloud directory and delete each other's snapshots.
+pub fn check_or_write_mirror_owner(
+    remote_repo: &Path,
+    expected_owner: &str,
+    io_timeout_secs: u64,
+    dry_run: bool,
+) -> Result<()> {
+    check_or_write_mirror_owner_inner(None, remote_repo, expected_owner, io_timeout_secs, dry_run)
+}
+
+/// Same as [`check_or_write_mirror_owner`], additionally verifying `local_repo/config` vs
+/// `remote_repo/config` identity (or confirming an empty fresh remote directory) BEFORE writing
+/// a new owner marker so a misconfigured host can never lock out the legitimate repo owner.
+pub fn check_or_write_mirror_owner_for_repo(
+    local_repo: &Path,
+    remote_repo: &Path,
+    expected_owner: &str,
+    io_timeout_secs: u64,
+    dry_run: bool,
+) -> Result<()> {
+    check_or_write_mirror_owner_inner(
+        Some(local_repo),
+        remote_repo,
+        expected_owner,
+        io_timeout_secs,
+        dry_run,
+    )
+}
+
 /// Checks whether a mount-table matcher accepts either the raw `mount_root` path OR its
 /// canonicalized target (computed inside a watchdog timeout so symlinked mountpoints such as
-/// macOS `/tmp/...` -> `/private/tmp/...` match without risking an unbounded FUSE hang).
-fn mount_table_matches_path<F>(mount_root: &Path, timeout_secs: u64, mut matcher: F) -> bool
+/// macOS `/tmp/...` -> `/private/tmp/...` or Linux `/data/cd` -> `/mnt/clouddrive` match
+/// without risking an unbounded FUSE hang). Returns `Some(matched_path)` when matched.
+fn mount_table_matches_path<F>(
+    mount_root: &Path,
+    timeout_secs: u64,
+    mut matcher: F,
+) -> Option<PathBuf>
 where
     F: FnMut(&str) -> bool,
 {
     let raw_str = mount_root.to_string_lossy();
     if matcher(&raw_str) {
-        return true;
+        return Some(mount_root.to_path_buf());
     }
     let owned = mount_root.to_path_buf();
     if let Ok(canon) = run_with_timeout(
@@ -391,21 +578,28 @@ where
     ) {
         let canon_str = canon.to_string_lossy();
         if canon_str != raw_str && matcher(&canon_str) {
-            return true;
+            return Some(canon);
         }
     }
-    false
+    None
 }
 
 fn probe_cloud_mount_io(
     mount_root: &Path,
+    matched_mount_root: &Path,
     target_repo: &Path,
     require_writable: bool,
     write_probe: bool,
 ) -> Result<MountToken> {
-    if !mount_root.exists() || !mount_root.is_dir() {
+    let mount_meta = fs::metadata(mount_root).with_context(|| {
+        format!(
+            "failed to stat cloud mount root '{}'",
+            mount_root.display()
+        )
+    })?;
+    if !mount_meta.is_dir() {
         bail!(
-            "cloud mount root '{}' does not exist or is not a directory",
+            "cloud mount root '{}' is not a directory",
             mount_root.display()
         );
     }
@@ -413,23 +607,48 @@ fn probe_cloud_mount_io(
     #[cfg(unix)]
     let dev_id = {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(mount_root)
-            .with_context(|| {
-                format!(
-                    "failed to stat cloud mount root '{}'",
-                    mount_root.display()
-                )
-            })?
-            .dev()
+        mount_meta.dev()
     };
 
-    // Verify readability on target_repo (or its parent / mount_root if target_repo doesn't exist yet).
-    let dir_to_read = if target_repo.exists() {
-        target_repo
-    } else if let Some(parent) = target_repo.parent().filter(|p| p.exists()) {
-        parent
-    } else {
-        mount_root
+    // Verify readability on target_repo (falling back to parent / mount_root ONLY on NotFound;
+    // any EIO/ENOTCONN/EACCES on target_repo or its parent MUST fail immediately instead of
+    // being masked as "missing" by Path::exists()).
+    let dir_to_read = match fs::metadata(target_repo) {
+        Ok(meta) if meta.is_dir() => target_repo,
+        Ok(_) => {
+            bail!(
+                "cloud target repository '{}' exists but is not a directory",
+                target_repo.display()
+            );
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = target_repo.parent() {
+                match fs::metadata(parent) {
+                    Ok(meta) if meta.is_dir() => parent,
+                    Ok(_) => {
+                        bail!(
+                            "cloud target repository parent '{}' exists but is not a directory",
+                            parent.display()
+                        );
+                    }
+                    Err(parent_err) if parent_err.kind() == io::ErrorKind::NotFound => mount_root,
+                    Err(parent_err) => {
+                        return Err(anyhow::Error::new(parent_err).context(format!(
+                            "cloud directory '{}' is inaccessible (FUSE mount or cloud backend error)",
+                            parent.display()
+                        )));
+                    }
+                }
+            } else {
+                mount_root
+            }
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "cloud target repository '{}' is inaccessible (FUSE mount or cloud backend error)",
+                target_repo.display()
+            )));
+        }
     };
     fs::read_dir(dir_to_read).with_context(|| {
         format!(
@@ -440,6 +659,7 @@ fn probe_cloud_mount_io(
 
     let token = MountToken {
         mount_root: mount_root.to_path_buf(),
+        matched_mount_root: matched_mount_root.to_path_buf(),
         target_repo: target_repo.to_path_buf(),
         #[cfg(unix)]
         dev_id,
@@ -554,17 +774,18 @@ pub fn verify_cloud_mount_health(
     io_timeout_secs: u64,
 ) -> Result<MountToken> {
     let timeout_secs = io_timeout_secs.max(1);
-    if os.is_linux() {
+    let matched_mount_root = if os.is_linux() {
         let content = fs::read_to_string("/proc/mounts")
             .context("failed to read /proc/mounts while verifying CloudDrive2 mount")?;
-        if !mount_table_matches_path(mount_root, timeout_secs, |p| {
+        let Some(matched) = mount_table_matches_path(mount_root, timeout_secs, |p| {
             is_mounted_in_proc_mounts(&content, p)
-        }) {
+        }) else {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in /proc/mounts); refusing to access local root disk",
                 mount_root.display()
             );
-        }
+        };
+        matched
     } else if os == TargetOs::MacOs {
         let out = runner
             .run(&CommandSpec::new("mount").timeout_secs(timeout_secs))
@@ -576,21 +797,25 @@ pub fn verify_cloud_mount_health(
                 out.stderr.trim()
             );
         }
-        if !mount_table_matches_path(mount_root, timeout_secs, |p| {
+        let Some(matched) = mount_table_matches_path(mount_root, timeout_secs, |p| {
             is_mounted_in_macos_mount_output(&out.stdout, p)
-        }) {
+        }) else {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in `mount` output); refusing to access local root disk",
                 mount_root.display()
             );
-        }
-    }
+        };
+        matched
+    } else {
+        mount_root.to_path_buf()
+    };
 
     let mount_root_owned = mount_root.to_path_buf();
     let target_repo_owned = target_repo.to_path_buf();
     run_with_timeout(timeout_secs, "CloudDrive2 mount health probe", move || {
         probe_cloud_mount_io(
             &mount_root_owned,
+            &matched_mount_root,
             &target_repo_owned,
             require_writable,
             write_probe,
@@ -735,9 +960,13 @@ pub fn assert_mount_still_alive(
         let content = fs::read_to_string("/proc/mounts").context(
             "failed to read /proc/mounts while verifying CloudDrive2 mount is still alive",
         )?;
-        if !mount_table_matches_path(&token.mount_root, io_timeout_secs.max(1), |p| {
-            is_mounted_in_proc_mounts(&content, p)
-        }) {
+        let matched_str = token.matched_mount_root.to_string_lossy();
+        let still_mounted = is_mounted_in_proc_mounts(&content, &matched_str)
+            || mount_table_matches_path(&token.mount_root, io_timeout_secs.max(1), |p| {
+                is_mounted_in_proc_mounts(&content, p)
+            })
+            .is_some();
+        if !still_mounted {
             bail!(
                 "CloudDrive2 mount at '{}' disappeared from /proc/mounts mid-sync; aborting immediately to protect local disk",
                 token.mount_root.display()
@@ -882,7 +1111,12 @@ fn read_dir_with_retry(
                 let mut iter_err = None;
                 for item in iter {
                     match item {
-                        Ok(entry) => entries.push(entry),
+                        Ok(entry) => {
+                            // Refresh heartbeat per entry so paginated FUSE READDIR loops
+                            // across thousands of entries never falsely stall out.
+                            progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            entries.push(entry);
+                        }
                         Err(err) => {
                             iter_err = Some(err);
                             break;
@@ -934,6 +1168,59 @@ fn read_dir_with_retry(
         .context(format!("failed to read directory '{}' after {MAX_ATTEMPTS} attempts", dir.display())))
 }
 
+fn retry_fuse_entry_op<T, F>(
+    path: &Path,
+    op_name: &str,
+    progress: &AtomicU64,
+    started: Instant,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    const RETRY_DELAYS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+    const MAX_ATTEMPTS: usize = RETRY_DELAYS_MS.len() + 1;
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if crate::lock::is_shutdown_requested() {
+            bail!("repository scan interrupted by termination signal");
+        }
+        progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if attempt < MAX_ATTEMPTS {
+                    warn!(
+                        path = %path.display(),
+                        op = op_name,
+                        attempt,
+                        max_attempts = MAX_ATTEMPTS,
+                        error = %err,
+                        "transient FUSE metadata error while scanning remote repository; retrying"
+                    );
+                    let mut wait = Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]);
+                    while !wait.is_zero() {
+                        if crate::lock::is_shutdown_requested() {
+                            bail!("repository scan interrupted by termination signal");
+                        }
+                        let step = wait.min(Duration::from_millis(250));
+                        progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        std::thread::sleep(step);
+                        progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        wait = wait.saturating_sub(step);
+                    }
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| io::Error::other("unknown FUSE entry error"));
+    Err(anyhow::Error::new(err).context(format!(
+        "failed to {op_name} for '{}' after {MAX_ATTEMPTS} attempts",
+        path.display()
+    )))
+}
+
 fn scan_repo_files_recursive_with_progress(
     root: &Path,
     progress: &AtomicU64,
@@ -963,9 +1250,13 @@ fn scan_repo_files_recursive_with_progress(
                 continue;
             }
             let path = entry.path();
-            let ft = entry.file_type().with_context(|| {
-                format!("failed to inspect file type for '{}'", path.display())
-            })?;
+            let ft = retry_fuse_entry_op(
+                &path,
+                "inspect file type",
+                progress,
+                started,
+                || entry.file_type(),
+            )?;
             if ft.is_dir() {
                 stack.push((path, depth + 1));
             } else if ft.is_file() {
@@ -973,9 +1264,13 @@ fn scan_repo_files_recursive_with_progress(
                 if is_ignored_rel_path(&rel) {
                     continue;
                 }
-                let meta = entry.metadata().with_context(|| {
-                    format!("failed to read metadata for '{}'", path.display())
-                })?;
+                let meta = retry_fuse_entry_op(
+                    &path,
+                    "read metadata",
+                    progress,
+                    started,
+                    || entry.metadata(),
+                )?;
                 files.insert(rel, meta.len());
             }
         }
@@ -1000,10 +1295,24 @@ fn scan_repo_files_with_heartbeat(root: &Path, io_timeout_secs: u64) -> Result<B
 
     std::thread::spawn(move || {
         let res = (|| {
-            if !root_owned.exists() {
+            // Distinguish genuine NotFound (brand-new remote repo -> empty map) from transient
+            // FUSE EIO/ENOTCONN/EACCES (must retry and error out, NEVER silently return empty map
+            // and bypass config SHA-256 identity / snapshot-wipe guards).
+            let maybe_meta = retry_fuse_entry_op(
+                &root_owned,
+                "stat remote repository root",
+                &progress_worker,
+                start,
+                || match fs::metadata(&root_owned) {
+                    Ok(m) => Ok(Some(m)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e),
+                },
+            )?;
+            let Some(meta) = maybe_meta else {
                 return Ok(BTreeMap::new());
-            }
-            if !root_owned.is_dir() {
+            };
+            if !meta.is_dir() {
                 bail!(
                     "remote repository path '{}' exists but is not a directory",
                     root_owned.display()
@@ -1084,12 +1393,20 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(files)
 }
 
-fn plan_sync_internal(
+#[allow(clippy::too_many_arguments)]
+fn plan_sync_internal<F>(
     local_repo: &Path,
     remote_repo: &Path,
     verify_existing: bool,
     io_timeout_secs: Option<u64>,
-) -> Result<SyncPlan> {
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+    sleep_fn: &mut F,
+) -> Result<SyncPlan>
+where
+    F: FnMut(Duration),
+{
     if !local_repo.exists() || !local_repo.is_dir() {
         bail!(
             "local repository '{}' does not exist or is not a directory",
@@ -1100,22 +1417,41 @@ fn plan_sync_internal(
     let local_files = scan_repo_files(local_repo)?;
     let remote_files = if let Some(timeout_secs) = io_timeout_secs {
         scan_repo_files_with_heartbeat(remote_repo, timeout_secs)?
-    } else if remote_repo.exists() {
-        if !remote_repo.is_dir() {
-            bail!(
-                "remote repository path '{}' exists but is not a directory",
-                remote_repo.display()
-            );
-        }
-        scan_repo_files(remote_repo)?
     } else {
-        BTreeMap::new()
+        match fs::metadata(remote_repo) {
+            Ok(meta) if meta.is_dir() => scan_repo_files(remote_repo)?,
+            Ok(_) => {
+                bail!(
+                    "remote repository path '{}' exists but is not a directory",
+                    remote_repo.display()
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to stat remote repository '{}'",
+                    remote_repo.display()
+                )));
+            }
+        }
     };
 
     if !local_files.contains_key("config") && !remote_files.is_empty() {
         bail!(
             "refusing to sync uninitialized or empty local repository '{}' (missing 'config') onto non-empty remote repository '{}'",
             local_repo.display(),
+            remote_repo.display()
+        );
+    }
+
+    // Refuse syncing onto a non-empty remote directory that lacks Restic `config` (e.g. a
+    // misconfigured `cloud.target_repo` pointing at an unrelated user folder containing `data/`
+    // or `keys/`, or a damaged remote repository whose `config` disappeared).
+    if !remote_files.is_empty() && !remote_files.contains_key("config") {
+        bail!(
+            "refusing to sync onto non-empty remote directory '{}' that is missing Restic 'config' \
+             (may be an unrelated cloud folder or a damaged Restic repository); \
+             point cloud.target_repo to a dedicated empty directory or restore remote 'config' first",
             remote_repo.display()
         );
     }
@@ -1171,18 +1507,19 @@ fn plan_sync_internal(
                     let local_path = join_rel_posix(local_repo, rel);
                     let remote_path = join_rel_posix(remote_repo, rel);
                     let local_digest = sha256_file(&local_path)?;
-                    // P0-5: Use progress-heartbeat watchdog instead of fixed total timeout so
-                    // slow 64–128 MiB packs on throttled BaiduNetdisk never falsely time out
-                    // while actively making read progress.
-                    let remote_digest = if let Some(timeout_secs) = io_timeout_secs {
-                        sha256_file_with_watchdog(
-                            &remote_path,
-                            timeout_secs,
-                            &format!("FUSE remote SHA-256 verification '{rel}'"),
-                        )?
-                    } else {
-                        sha256_file(&remote_path)?
-                    };
+                    // P0-5: Use progress-heartbeat watchdog + mount_check + retry on transient
+                    // FUSE read errors so slow 64–128 MiB packs on throttled BaiduNetdisk neither
+                    // falsely time out nor abort a multi-hour `--verify-existing` run on one 429/EIO.
+                    let remote_digest = sha256_remote_with_retry(
+                        &remote_path,
+                        rel,
+                        "FUSE remote SHA-256 verification",
+                        io_timeout_secs,
+                        mount_check,
+                        max_retries,
+                        retry_base_delay_secs,
+                        sleep_fn,
+                    )?;
                     let matches = local_digest == remote_digest;
                     if !matches {
                         warn!(
@@ -1239,13 +1576,31 @@ fn plan_sync_internal(
 /// and refuses to sync an uninitialized/empty local repository (missing `config`) onto
 /// a non-empty remote repository. Uses fast size-based change detection for remaining files.
 pub fn plan_sync(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
-    plan_sync_internal(local_repo, remote_repo, false, None)
+    plan_sync_internal(
+        local_repo,
+        remote_repo,
+        false,
+        None,
+        None,
+        1,
+        0,
+        &mut |_| {},
+    )
 }
 
 /// Same as [`plan_sync`], but also compares SHA-256 digests for same-size existing
 /// remote files so silently corrupted remote files are re-queued for upload and healed.
 pub fn plan_sync_with_hash_repair(local_repo: &Path, remote_repo: &Path) -> Result<SyncPlan> {
-    plan_sync_internal(local_repo, remote_repo, true, None)
+    plan_sync_internal(
+        local_repo,
+        remote_repo,
+        true,
+        None,
+        None,
+        1,
+        0,
+        &mut |_| {},
+    )
 }
 
 fn finalize_sha256_hex(hasher: Sha256) -> String {
@@ -1280,7 +1635,10 @@ fn sha256_file_with_progress(
         }
         hasher.update(&buf[..n]);
         if let Some((hb, started)) = progress {
-            hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            hb.store(
+                pack_progress(started.elapsed().as_millis() as u64, false),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -1301,7 +1659,6 @@ fn stream_copy_with_hash<F>(
     compute_hash: bool,
     bandwidth_bytes_per_sec: Option<f64>,
     progress: Option<(&AtomicU64, Instant)>,
-    phase: Option<&AtomicU8>,
     sleep_fn: &mut F,
 ) -> Result<(u64, Option<String>)>
 where
@@ -1332,7 +1689,10 @@ where
             .with_context(|| format!("failed to write remote file '{}'", dst.display()))?;
         total_written = total_written.saturating_add(n as u64);
         if let Some((hb, started)) = progress {
-            hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            hb.store(
+                pack_progress(started.elapsed().as_millis() as u64, false),
+                Ordering::Relaxed,
+            );
         }
 
         if let Some(rate) = bytes_per_sec {
@@ -1347,20 +1707,23 @@ where
         }
     }
 
-    // Enter flush/sync/close phase: slow FUSE backends may block during sync_all() / release()
-    // while draining buffered bytes over residential uplinks.
-    if let Some(p) = phase {
-        p.store(PHASE_FLUSH_CLOSE, Ordering::SeqCst);
-    }
+    // Enter flush/sync/close phase atomically with fresh timestamp: slow FUSE backends may block
+    // during sync_all() / close(2) while draining buffered bytes over residential uplinks.
     if let Some((hb, started)) = progress {
-        hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        hb.store(
+            pack_progress(started.elapsed().as_millis() as u64, true),
+            Ordering::SeqCst,
+        );
     }
 
     dst_file
         .flush()
         .with_context(|| format!("failed to flush remote file '{}'", dst.display()))?;
     if let Some((hb, started)) = progress {
-        hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        hb.store(
+            pack_progress(started.elapsed().as_millis() as u64, true),
+            Ordering::SeqCst,
+        );
     }
 
     match dst_file.sync_all() {
@@ -1383,16 +1746,20 @@ where
         }
     }
     if let Some((hb, started)) = progress {
-        hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        hb.store(
+            pack_progress(started.elapsed().as_millis() as u64, true),
+            Ordering::SeqCst,
+        );
     }
 
     drop(dst_file);
 
-    if let Some(p) = phase {
-        p.store(PHASE_STREAMING, Ordering::SeqCst);
-    }
+    // Atomically leave flush/sync/close phase AND advance timestamp in a single word store.
     if let Some((hb, started)) = progress {
-        hb.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        hb.store(
+            pack_progress(started.elapsed().as_millis() as u64, false),
+            Ordering::SeqCst,
+        );
     }
 
     Ok((total_written, hasher.map(finalize_sha256_hex)))
@@ -1413,7 +1780,6 @@ fn copy_and_verify_file_with<F, H>(
     bandwidth_bytes_per_sec: Option<f64>,
     is_protected: bool,
     progress: Option<(&AtomicU64, Instant)>,
-    phase: Option<&AtomicU8>,
     cancelled: Option<&AtomicBool>,
     sleep_fn: &mut F,
     remote_hash_fn: H,
@@ -1431,7 +1797,16 @@ where
         })?;
     }
 
-    let existed_before = dst.exists();
+    let existed_before = match fs::metadata(dst) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "failed to stat remote destination '{}' before upload",
+                dst.display()
+            )));
+        }
+    };
     let safe_replace_protected = is_protected && existed_before;
     let write_target = if safe_replace_protected {
         let mut os_str = dst.as_os_str().to_os_string();
@@ -1454,8 +1829,19 @@ where
     // stage into `<dst>.alpine-vault-tmp` so the existing valid `dst` is NEVER truncated.
     if !is_protected && existed_before {
         let _ = fs::remove_file(dst);
-    } else if safe_replace_protected && write_target.exists() {
-        let _ = fs::remove_file(&write_target);
+    } else if safe_replace_protected {
+        match fs::metadata(&write_target) {
+            Ok(_) => {
+                let _ = fs::remove_file(&write_target);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to stat staging file '{}' before upload",
+                    write_target.display()
+                )));
+            }
+        }
     }
 
     let dst_file = File::create(&write_target).with_context(|| {
@@ -1474,7 +1860,6 @@ where
             verify_mode == VerifyMode::Sha256,
             bandwidth_bytes_per_sec,
             progress,
-            phase,
             sleep_fn,
         )?;
 
@@ -1591,10 +1976,8 @@ fn copy_and_verify_file_with_watchdog(
     let flush_timeout_secs =
         effective_flush_timeout_secs(stream_timeout_secs, expected_len, bandwidth_bytes_per_sec);
     let start = Instant::now();
-    let last_progress_ms = Arc::new(AtomicU64::new(0));
-    let progress_worker = Arc::clone(&last_progress_ms);
-    let phase = Arc::new(AtomicU8::new(PHASE_STREAMING));
-    let phase_worker = Arc::clone(&phase);
+    let packed_progress = Arc::new(AtomicU64::new(pack_progress(0, false)));
+    let progress_worker = Arc::clone(&packed_progress);
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancelled_worker = Arc::clone(&cancelled);
 
@@ -1611,7 +1994,10 @@ fn copy_and_verify_file_with_watchdog(
                 }
                 let step = rem.min(Duration::from_millis(250));
                 std::thread::sleep(step);
-                progress_worker.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+                progress_worker.store(
+                    pack_progress(start.elapsed().as_millis() as u64, false),
+                    Ordering::Relaxed,
+                );
                 rem = rem.saturating_sub(step);
             }
         };
@@ -1623,7 +2009,6 @@ fn copy_and_verify_file_with_watchdog(
             bandwidth_bytes_per_sec,
             is_protected,
             Some((&progress_worker, start)),
-            Some(&phase_worker),
             Some(&cancelled_worker),
             &mut throttle_sleep,
             move |remote_dst| sha256_file_with_progress(remote_dst, Some((&progress_for_hash, start))),
@@ -1643,9 +2028,9 @@ fn copy_and_verify_file_with_watchdog(
                     )));
                 }
                 let now_ms = start.elapsed().as_millis() as u64;
-                let last_ms = last_progress_ms.load(Ordering::Relaxed);
-                let active_phase = phase.load(Ordering::SeqCst);
-                let active_timeout_secs = if active_phase == PHASE_FLUSH_CLOSE {
+                let (last_ms, is_flush_close) =
+                    unpack_progress(packed_progress.load(Ordering::SeqCst));
+                let active_timeout_secs = if is_flush_close {
                     flush_timeout_secs
                 } else {
                     stream_timeout_secs
@@ -1653,7 +2038,7 @@ fn copy_and_verify_file_with_watchdog(
                 let active_timeout_ms = active_timeout_secs.saturating_mul(1000);
                 if now_ms.saturating_sub(last_ms) >= active_timeout_ms {
                     cancelled.store(true, Ordering::SeqCst);
-                    let stage_label = if active_phase == PHASE_FLUSH_CLOSE {
+                    let stage_label = if is_flush_close {
                         "flush/sync/close"
                     } else {
                         "upload"
@@ -1694,7 +2079,7 @@ pub fn execute_sync(
         false,
         false,
         None,
-        std::thread::sleep,
+        interruptible_sleep,
     )
 }
 
@@ -1749,6 +2134,10 @@ where
         remote_repo,
         verify_existing,
         Some(cfg.io_timeout_secs),
+        mount_check,
+        cfg.max_retries,
+        cfg.retry_base_delay_secs,
+        &mut sleep_fn,
     )?;
     let should_delete = !cfg.defer_delete || prune_remote;
 
@@ -1845,6 +2234,9 @@ where
                     last_err = Some(err);
                     if attempt < max_attempts {
                         sleep_fn(retry_backoff(cfg.retry_base_delay_secs, attempt));
+                        if crate::lock::is_shutdown_requested() {
+                            bail!("cloud sync interrupted by termination signal");
+                        }
                     }
                 }
             }
@@ -1870,13 +2262,25 @@ where
             );
         }
     } else {
-        if has_uploads && pending_deletes > 0 && cfg.post_upload_settle_secs > 0 {
-            info!(
-                settle_secs = cfg.post_upload_settle_secs,
-                pending_deletes,
-                "waiting post_upload_settle_secs before deleting stale remote files"
-            );
-            sleep_fn(Duration::from_secs(cfg.post_upload_settle_secs));
+        if has_uploads && pending_deletes > 0 {
+            if cfg.post_upload_settle_secs > 0 {
+                info!(
+                    settle_secs = cfg.post_upload_settle_secs,
+                    pending_deletes,
+                    "waiting post_upload_settle_secs before deleting stale remote files"
+                );
+                sleep_fn(Duration::from_secs(cfg.post_upload_settle_secs));
+                if crate::lock::is_shutdown_requested() {
+                    bail!("cloud sync interrupted by termination signal");
+                }
+            } else if cfg.defer_delete && prune_remote {
+                warn!(
+                    pending_deletes,
+                    "running --prune-remote in the same sync pass as new uploads with post_upload_settle_secs = 0; \
+                     prefer running `alpine-vault sync` first, confirming CloudDrive2's upload queue is empty, \
+                     and then running `alpine-vault sync --prune-remote`"
+                );
+            }
         }
 
         for rel in plan.batch3_delete.iter().chain(plan.batch4_delete.iter()) {
@@ -2018,6 +2422,74 @@ fn sha256_file_with_watchdog(path: &Path, io_timeout_secs: u64, label: &str) -> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sha256_remote_with_retry<F>(
+    remote_path: &Path,
+    rel: &str,
+    label_prefix: &str,
+    io_timeout_secs: Option<u64>,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+    sleep_fn: &mut F,
+) -> Result<String>
+where
+    F: FnMut(Duration),
+{
+    let attempts = max_retries.max(1);
+    let mut last_err = None;
+    for attempt in 1..=attempts {
+        if crate::lock::is_shutdown_requested() {
+            bail!("{label_prefix} interrupted by termination signal");
+        }
+        if let Some(check) = mount_check {
+            let _force = (attempt > 1).then(ForceMountCheckGuard::enter);
+            check().with_context(|| {
+                format!("cloud mount check failed before verifying '{rel}' (attempt {attempt})")
+            })?;
+        }
+        let hash_res = if let Some(timeout_secs) = io_timeout_secs {
+            sha256_file_with_watchdog(
+                remote_path,
+                timeout_secs,
+                &format!("{label_prefix} '{rel}'"),
+            )
+        } else {
+            sha256_file(remote_path)
+        };
+        match hash_res {
+            Ok(digest) => return Ok(digest),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if crate::lock::is_shutdown_requested()
+                    || msg.contains("stalled with no progress")
+                    || msg.contains("timed out")
+                {
+                    return Err(err);
+                }
+                warn!(
+                    file = %rel,
+                    attempt,
+                    max_attempts = attempts,
+                    error = %err,
+                    "transient remote SHA-256 verification error; retrying"
+                );
+                last_err = Some(err);
+                if attempt < attempts {
+                    sleep_fn(retry_backoff(retry_base_delay_secs, attempt));
+                    if crate::lock::is_shutdown_requested() {
+                        bail!("{label_prefix} interrupted by termination signal");
+                    }
+                }
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| anyhow::anyhow!("unknown SHA-256 read error"));
+    Err(err.context(format!(
+        "failed to verify remote SHA-256 for '{rel}' after {attempts} attempt(s)"
+    )))
+}
+
 /// Compares `local_repo` against `remote_repo` (ignoring `locks/`, probe files, and OS junk),
 /// always verifying existence and size of 100% of files (metadata-only `stat`).
 ///
@@ -2038,11 +2510,45 @@ pub fn verify_remote_mirror(
     data_sample: DataSample,
     io_timeout_secs: u64,
 ) -> Result<VerifyDiff> {
+    verify_remote_mirror_with_options(
+        local_repo,
+        remote_repo,
+        verify_mode,
+        data_sample,
+        io_timeout_secs,
+        None,
+        1,
+        0,
+        interruptible_sleep,
+    )
+}
+
+/// Same as [`verify_remote_mirror`], adding optional mid-verify `mount_check` and bounded
+/// retry backoff for transient CloudDrive2/BaiduNetdisk FUSE read errors during SHA-256 reads.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_remote_mirror_with_options<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    verify_mode: VerifyMode,
+    data_sample: DataSample,
+    io_timeout_secs: u64,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+    mut sleep_fn: F,
+) -> Result<VerifyDiff>
+where
+    F: FnMut(Duration),
+{
     if !local_repo.exists() || !local_repo.is_dir() {
         bail!(
             "local repository '{}' does not exist or is not a directory",
             local_repo.display()
         );
+    }
+
+    if let Some(check) = mount_check {
+        check().context("cloud mount check failed before mirror verification")?;
     }
 
     let local_files = scan_repo_files(local_repo)?;
@@ -2079,10 +2585,15 @@ pub fn verify_remote_mirror(
             let remote_path = join_rel_posix(remote_repo, rel);
             diff.hashed_files += 1;
             let local_digest = sha256_file(&local_path)?;
-            let remote_digest = sha256_file_with_watchdog(
+            let remote_digest = sha256_remote_with_retry(
                 &remote_path,
-                io_timeout_secs,
-                &format!("FUSE mirror SHA-256 verification '{rel}'"),
+                rel,
+                "FUSE mirror SHA-256 verification",
+                Some(io_timeout_secs),
+                mount_check,
+                max_retries,
+                retry_base_delay_secs,
+                &mut sleep_fn,
             )?;
             if local_digest != remote_digest {
                 diff.hash_mismatched.push(rel.clone());
@@ -2116,10 +2627,15 @@ pub fn verify_remote_mirror(
             let remote_path = join_rel_posix(remote_repo, rel);
             diff.hashed_files += 1;
             let local_digest = sha256_file(&local_path)?;
-            let remote_digest = sha256_file_with_watchdog(
+            let remote_digest = sha256_remote_with_retry(
                 &remote_path,
-                io_timeout_secs,
-                &format!("FUSE mirror SHA-256 verification '{rel}'"),
+                rel,
+                "FUSE mirror SHA-256 verification",
+                Some(io_timeout_secs),
+                mount_check,
+                max_retries,
+                retry_base_delay_secs,
+                &mut sleep_fn,
             )?;
             if local_digest != remote_digest {
                 diff.hash_mismatched.push(rel.clone());
@@ -2318,7 +2834,8 @@ mod tests {
         write_file(local.path(), "data/aa/blocked-pack", b"cannot-write-here");
         write_file(local.path(), "snapshots/new-snap", b"new-snap");
 
-        // Stale remote files that MUST NOT be deleted if upload fails
+        // Existing remote repo config + stale remote files that MUST NOT be deleted if upload fails
+        write_file(remote.path(), "config", b"repo-config");
         write_file(remote.path(), "snapshots/stale-snap", b"keep-me-batch3");
         write_file(remote.path(), "data/bb/stale-pack", b"keep-me-batch4");
 
@@ -2691,7 +3208,6 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             false,
             None,
             None,
-            None,
             &mut |_| {},
             |remote_dst| {
                 // Simulate silent same-size corruption on remote storage before verification reads it
@@ -2727,7 +3243,6 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             true,
             None,
             None,
-            None,
             &mut |_| {},
             |remote_dst| {
                 fs::write(remote_dst, b"corruptX-key-bytes").unwrap();
@@ -2749,7 +3264,6 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             VerifyMode::Sha256,
             None,
             false,
-            None,
             None,
             Some(&cancel_flag),
             &mut |_| {},
@@ -3445,7 +3959,6 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             true,
             None,
             None,
-            None,
             &mut |_| {},
             |staged_path| {
                 assert_eq!(
@@ -3475,7 +3988,6 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             VerifyMode::Sha256,
             None,
             true,
-            None,
             None,
             None,
             &mut |_| {},
@@ -3584,6 +4096,123 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "watchdog timeout must not sleep for wait_for_mount_secs"
+        );
+    }
+
+    #[test]
+    fn test_macos_mount_handles_source_containing_on_and_verify_existing_checks_mount() {
+        let mount_out = "\
+CloudDrive on Mac@macfuse0 on /Volumes/CloudDrive (macfuse, nodev, nosuid)
+";
+        assert!(is_mounted_in_macos_mount_output(
+            mount_out,
+            "/Volumes/CloudDrive"
+        ));
+
+        // Verify `verify_existing = true` invokes `mount_check` during planning and aborts if mount drops
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+        write_file(local.path(), "config", b"same-cfg");
+        write_file(local.path(), "snapshots/s1", b"snap-data");
+        write_file(remote.path(), "config", b"same-cfg");
+        write_file(remote.path(), "snapshots/s1", b"snap-data");
+
+        let cfg = CloudConfig {
+            max_retries: 2,
+            retry_base_delay_secs: 0,
+            ..Default::default()
+        };
+        let call_count = std::sync::atomic::AtomicUsize::new(0);
+        let check = || -> Result<()> {
+            let n = call_count.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(())
+            } else {
+                bail!("simulated mid-verify-existing FUSE unmount")
+            }
+        };
+        let err = execute_sync_with_options(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            true,
+            false,
+            Some(&check),
+            |_| {},
+        )
+        .expect_err("verify_existing must abort when mount_check fails mid-hash");
+        assert!(
+            format!("{err:#}").contains("simulated mid-verify-existing FUSE unmount"),
+            "unexpected error: {err:#}"
+        );
+
+        // Also verify `verify_remote_mirror_with_options` invokes `mount_check` and aborts cleanly
+        let verify_check_calls = std::sync::atomic::AtomicUsize::new(0);
+        let verify_check = || -> Result<()> {
+            let n = verify_check_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(())
+            } else {
+                bail!("simulated mid-verify-mirror FUSE unmount")
+            }
+        };
+        let v_err = verify_remote_mirror_with_options(
+            local.path(),
+            remote.path(),
+            VerifyMode::Sha256,
+            DataSample::All,
+            10,
+            Some(&verify_check),
+            2,
+            0,
+            |_| {},
+        )
+        .expect_err("verify_remote_mirror_with_options must abort when mount_check fails");
+        assert!(
+            format!("{v_err:#}").contains("simulated mid-verify-mirror FUSE unmount"),
+            "unexpected verify error: {v_err:#}"
+        );
+
+        // Verify atomic packed (phase, elapsed_ms) round-trip
+        assert_eq!(unpack_progress(pack_progress(0, false)), (0, false));
+        assert_eq!(unpack_progress(pack_progress(90_000, true)), (90_000, true));
+        assert_eq!(unpack_progress(pack_progress(90_001, false)), (90_001, false));
+
+        // Verify plan_sync refuses a non-empty non-Restic remote directory missing `config`
+        let non_restic_remote = TempDir::new().unwrap();
+        write_file(non_restic_remote.path(), "data/important.docx", b"user-doc");
+        let non_restic_err = plan_sync(local.path(), non_restic_remote.path())
+            .expect_err("non-empty remote directory missing Restic config must be refused")
+            .to_string();
+        assert!(
+            non_restic_err.contains("missing Restic 'config'"),
+            "unexpected error: {non_restic_err}"
+        );
+
+        // Verify check_or_write_mirror_owner_for_repo refuses to plant Host B's owner marker
+        // onto Host A's pre-existing repo (different `config` SHA-256) so Host A is never locked out
+        let host_a_remote = TempDir::new().unwrap();
+        write_file(host_a_remote.path(), "config", b"host-a-repo-config");
+        let host_b_local = TempDir::new().unwrap();
+        write_file(host_b_local.path(), "config", b"host-b-DIFFERENT-config");
+        let host_b_owner = compute_mirror_owner_id("host-b", "/var/backups/b");
+        let owner_err = check_or_write_mirror_owner_for_repo(
+            host_b_local.path(),
+            host_a_remote.path(),
+            &host_b_owner,
+            5,
+            false,
+        )
+        .expect_err("alien Host B must not claim ownership of Host A's remote repo")
+        .to_string();
+        assert!(
+            owner_err.contains("different Restic 'config'"),
+            "unexpected error: {owner_err}"
+        );
+        assert!(
+            !host_a_remote.path().join(MIRROR_OWNER_FILE).exists(),
+            "Host B must NOT have written .alpine-vault-mirror-owner onto Host A's repo"
         );
     }
 }

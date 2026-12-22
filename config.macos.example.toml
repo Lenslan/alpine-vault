@@ -38,6 +38,8 @@ host_id = ""                              # Optional stable Restic --host identi
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
+gogc = 0                                  # Optional Go GOGC target percentage passed to Restic (0 = default 100; e.g. 20 on low-RAM hosts)
+gomemlimit = ""                           # Optional Go GOMEMLIMIT soft cap passed to Restic (e.g. "512MiB", "1GiB"; empty = unset)
 
 [repository.retention]
 keep_last = 4

@@ -1,6 +1,7 @@
 # Install to /etc/logrotate.d/alpine-vault
 /var/log/alpine-vault.log {
     weekly
+    maxsize 50M
     rotate 8
     compress
     missingok

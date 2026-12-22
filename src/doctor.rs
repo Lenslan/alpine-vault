@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::backup::{
-    existing_quiesced_state_path, fallback_last_run_path, last_run_path, legacy_last_run_path,
+    existing_last_run_path, existing_quiesced_state_path, last_run_path, legacy_last_run_path,
     LastRunReport,
 };
 use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
@@ -194,14 +194,17 @@ pub fn run_doctor(
         }
     }
 
-    // 4. Local disk space check (both local_repo and meta_dir in local-mirror; meta_dir in direct-cloud)
+    // 4. Local disk space check (local_repo + meta_dir in local-mirror; meta_dir in direct-cloud; plus cache_dir if configured)
     let min_gib = cfg.backup.min_free_space_gib;
+    let cache_dir_trimmed = cfg.repository.cache_dir.trim();
+    let cache_space_res = (!cache_dir_trimmed.is_empty())
+        .then(|| available_space_gib(Path::new(cache_dir_trimmed)));
     match cfg.repository.storage_mode {
         StorageMode::LocalMirror => {
             let local_res = available_space_gib(Path::new(&cfg.repository.local_repo));
             let meta_res = available_space_gib(Path::new(&cfg.repository.meta_dir));
-            match (local_res, meta_res) {
-                (Ok(local_avail), Ok(meta_avail)) => {
+            match (local_res, meta_res, cache_space_res) {
+                (Ok(local_avail), Ok(meta_avail), None) => {
                     let ok = local_avail >= min_gib && meta_avail >= min_gib;
                     checks.push(DoctorCheck {
                         name: "disk_space".to_string(),
@@ -212,7 +215,19 @@ pub fn run_doctor(
                         ),
                     });
                 }
-                (Err(err), _) => {
+                (Ok(local_avail), Ok(meta_avail), Some(Ok(cache_avail))) => {
+                    let ok =
+                        local_avail >= min_gib && meta_avail >= min_gib && cache_avail >= min_gib;
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok,
+                        detail: format!(
+                            "{local_avail} GiB available for local_repo '{}', {meta_avail} GiB available for meta_dir '{}', and {cache_avail} GiB available for cache_dir '{}' (minimum required: {min_gib} GiB)",
+                            cfg.repository.local_repo, cfg.repository.meta_dir, cache_dir_trimmed
+                        ),
+                    });
+                }
+                (Err(err), _, _) => {
                     checks.push(DoctorCheck {
                         name: "disk_space".to_string(),
                         ok: false,
@@ -222,7 +237,7 @@ pub fn run_doctor(
                         ),
                     });
                 }
-                (_, Err(err)) => {
+                (_, Err(err), _) => {
                     checks.push(DoctorCheck {
                         name: "disk_space".to_string(),
                         ok: false,
@@ -232,12 +247,21 @@ pub fn run_doctor(
                         ),
                     });
                 }
+                (_, _, Some(Err(err))) => {
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
+                        ),
+                    });
+                }
             }
         }
         StorageMode::DirectCloud => {
             let space_path = &cfg.repository.meta_dir;
-            match available_space_gib(Path::new(space_path)) {
-                Ok(avail) => {
+            match (available_space_gib(Path::new(space_path)), cache_space_res) {
+                (Ok(avail), None) => {
                     let ok = avail >= min_gib;
                     checks.push(DoctorCheck {
                         name: "disk_space".to_string(),
@@ -247,11 +271,30 @@ pub fn run_doctor(
                         ),
                     });
                 }
-                Err(err) => {
+                (Ok(avail), Some(Ok(cache_avail))) => {
+                    let ok = avail >= min_gib && cache_avail >= min_gib;
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok,
+                        detail: format!(
+                            "{avail} GiB available for '{space_path}' and {cache_avail} GiB available for cache_dir '{cache_dir_trimmed}' (minimum required: {min_gib} GiB)"
+                        ),
+                    });
+                }
+                (Err(err), _) => {
                     checks.push(DoctorCheck {
                         name: "disk_space".to_string(),
                         ok: false,
                         detail: format!("failed to query free disk space for '{space_path}': {err}"),
+                    });
+                }
+                (_, Some(Err(err))) => {
+                    checks.push(DoctorCheck {
+                        name: "disk_space".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
+                        ),
                     });
                 }
             }
@@ -298,8 +341,13 @@ pub fn run_doctor(
 
     // 5. Active Restic repository initialization & snapshot IDs
     let cache_dir = optional_cache_dir(&cfg.repository.cache_dir);
-    let restic_timeout =
-        (cfg.repository.restic_timeout_secs > 0).then_some(cfg.repository.restic_timeout_secs);
+    let restic_timeout = if cfg.repository.restic_timeout_secs > 0 {
+        Some(cfg.repository.restic_timeout_secs)
+    } else if cfg.repository.storage_mode == StorageMode::DirectCloud {
+        Some(cfg.cloud.io_timeout_secs.max(180))
+    } else {
+        None
+    };
     let mut local_snapshot_ids: Option<BTreeSet<String>> = None;
 
     if !restic_ok {
@@ -316,6 +364,10 @@ pub fn run_doctor(
         });
     } else {
         let active_repo_path = cfg.active_repo_path();
+        let gomemlimit = {
+            let t = cfg.repository.gomemlimit.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
         let repo = ResticRepo::new(
             runner,
             active_repo_path,
@@ -324,7 +376,9 @@ pub fn run_doctor(
         )
         .with_no_lock(true)
         .with_timeout_secs(restic_timeout)
-        .with_gomaxprocs(cfg.repository.gomaxprocs);
+        .with_gomaxprocs(cfg.repository.gomaxprocs)
+        .with_gogc(cfg.repository.gogc)
+        .with_gomemlimit(gomemlimit);
         match repo.check_initialized() {
             Ok(false) => {
                 checks.push(DoctorCheck {
@@ -481,7 +535,12 @@ pub fn run_doctor(
                     .with_no_cache(true)
                     .with_no_lock(true)
                     .with_timeout_secs(Some(remote_timeout_secs))
-                    .with_gomaxprocs(cfg.repository.gomaxprocs);
+                    .with_gomaxprocs(cfg.repository.gomaxprocs)
+                    .with_gogc(cfg.repository.gogc)
+                    .with_gomemlimit(
+                        (!cfg.repository.gomemlimit.trim().is_empty())
+                            .then(|| cfg.repository.gomemlimit.trim().to_string()),
+                    );
                     match remote_repo.snapshots() {
                         Ok(remote_snaps) => {
                             let remote_ids: BTreeSet<String> =
@@ -588,26 +647,21 @@ pub fn run_doctor(
         }
     }
 
-    // 7. Last backup run status & freshness (`last-run-<hash12>.json`, checking fallback state dir
-    //    and legacy `last-run.json` when primary does not exist)
-    let primary_lr_path = last_run_path(&cfg);
-    let (lr_path, lr_read_res) = match fs::read_to_string(&primary_lr_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let fallback = fallback_last_run_path(&cfg);
-            if fallback != primary_lr_path && fallback.exists() {
-                let res = fs::read_to_string(&fallback);
-                (fallback, res)
-            } else {
-                let legacy = legacy_last_run_path(&cfg);
-                if legacy != primary_lr_path && legacy.exists() {
-                    let res = fs::read_to_string(&legacy);
-                    (legacy, res)
-                } else {
-                    (primary_lr_path, Err(err))
-                }
-            }
+    // 7. Last backup run status & freshness (`last-run-<hash12>.json`, picking the newest of
+    //    primary vs fallback state dir, and checking legacy `last-run.json` when neither exists)
+    let (lr_path, lr_read_res) = if let Some(found) = existing_last_run_path(&cfg) {
+        let res = fs::read_to_string(&found);
+        (found, res)
+    } else {
+        let primary_lr_path = last_run_path(&cfg);
+        let legacy = legacy_last_run_path(&cfg);
+        if legacy != primary_lr_path && legacy.exists() {
+            let res = fs::read_to_string(&legacy);
+            (legacy, res)
+        } else {
+            let res = fs::read_to_string(&primary_lr_path);
+            (primary_lr_path, res)
         }
-        other => (primary_lr_path, other),
     };
     match lr_read_res {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -731,6 +785,7 @@ pub fn run_doctor(
         }
         if !residual_sensitive.is_empty() {
             if let Some(last_check) = checks.last_mut() {
+                last_check.ok = false;
                 last_check.detail = format!(
                     "{}; WARNING: leftover plaintext sensitive metadata detected under '{}' ({}); remove these artifacts or re-run backup",
                     last_check.detail,
@@ -1459,8 +1514,13 @@ enabled = false
             .envs
             .contains(&("GOMAXPROCS".to_string(), "2".to_string())));
 
-        // Verify Check 7 surfaces leftover sensitive artifacts when cleanup_sensitive_meta_after_backup = true.
+        // Verify Check 7 FAILS (ok = false) and surfaces leftover sensitive artifacts when cleanup_sensitive_meta_after_backup = true.
         let lr_check = checks.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(
+            !lr_check.ok,
+            "leftover plaintext sensitive metadata must fail doctor Check 7 (ok = false), got ok=true: {}",
+            lr_check.detail
+        );
         assert!(
             lr_check.detail.contains("leftover plaintext sensitive metadata")
                 && lr_check.detail.contains("db_dumps")

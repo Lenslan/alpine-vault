@@ -17,7 +17,7 @@
 setup-interfaces -a && rc-service networking start
 setup-apkrepos -1
 sed -i '/community/s/^#//' /etc/apk/repositories && apk update
-apk add --no-cache restic util-linux findmnt lsblk blkid e2fsprogs dosfstools parted
+apk add --no-cache restic tar util-linux findmnt lsblk blkid e2fsprogs dosfstools parted
 # 按需安装可选文件系统/卷管理/UEFI 工具：
 # apk add --no-cache btrfs-progs xfsprogs lvm2 cryptsetup efibootmgr
 ```

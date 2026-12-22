@@ -143,6 +143,8 @@ pub struct ResticRepo<'a> {
     no_lock: bool,
     timeout_secs: Option<u64>,
     gomaxprocs: Option<u32>,
+    gogc: Option<u32>,
+    gomemlimit: Option<String>,
 }
 
 /// Parses the semantic version `(major, minor, patch)` from `restic version` output,
@@ -200,6 +202,8 @@ impl<'a> ResticRepo<'a> {
             no_lock: false,
             timeout_secs: None,
             gomaxprocs: None,
+            gogc: None,
+            gomemlimit: None,
         }
     }
 
@@ -223,6 +227,18 @@ impl<'a> ResticRepo<'a> {
         self
     }
 
+    pub fn with_gogc(mut self, gogc: u32) -> Self {
+        self.gogc = (gogc > 0).then_some(gogc);
+        self
+    }
+
+    pub fn with_gomemlimit(mut self, limit: Option<String>) -> Self {
+        self.gomemlimit = limit
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
     fn base_cmd(&self) -> CommandSpec {
         let mut cmd = CommandSpec::new("restic")
             .env("RESTIC_REPOSITORY", &self.repo_path)
@@ -230,6 +246,12 @@ impl<'a> ResticRepo<'a> {
             .grace_period_secs(10);
         if let Some(procs) = self.gomaxprocs.filter(|&n| n > 0) {
             cmd = cmd.env("GOMAXPROCS", procs.to_string());
+        }
+        if let Some(gogc) = self.gogc.filter(|&n| n > 0) {
+            cmd = cmd.env("GOGC", gogc.to_string());
+        }
+        if let Some(ref limit) = self.gomemlimit {
+            cmd = cmd.env("GOMEMLIMIT", limit);
         }
         if self.no_cache {
             cmd = cmd.arg("--no-cache");
@@ -1620,5 +1642,33 @@ mod tests {
             calls[1].priority_stdout_substrings,
             vec!["/srv/data".to_string(), "/var/backups/meta".to_string()]
         );
+    }
+
+    #[test]
+    fn test_with_gogc_and_gomemlimit_sets_env_vars() {
+        let mock = MockRunner::new();
+        mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+        mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None)
+            .with_gogc(20)
+            .with_gomemlimit(Some("512MiB".to_string()));
+        repo.snapshots().unwrap();
+
+        let repo_default =
+            ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None)
+                .with_gogc(0)
+                .with_gomemlimit(Some("   ".to_string()));
+        repo_default.snapshots().unwrap();
+
+        let calls = mock.calls();
+        assert!(calls[0]
+            .envs
+            .contains(&("GOGC".to_string(), "20".to_string())));
+        assert!(calls[0]
+            .envs
+            .contains(&("GOMEMLIMIT".to_string(), "512MiB".to_string())));
+        assert!(!calls[1].envs.iter().any(|(k, _)| k == "GOGC"));
+        assert!(!calls[1].envs.iter().any(|(k, _)| k == "GOMEMLIMIT"));
     }
 }

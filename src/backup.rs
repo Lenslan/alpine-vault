@@ -14,14 +14,14 @@ use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
 use crate::cloud_sync::{
-    check_or_write_mirror_owner, compute_mirror_owner_id, execute_sync_with_options,
-    is_mounted_in_proc_mounts, make_throttled_mount_check, parse_data_sample, run_with_timeout,
-    verify_cloud_mount_health, verify_cloud_mount_health_with_wait, verify_remote_mirror,
-    DataSample, MountToken, SyncStats, VerifyDiff,
+    check_or_write_mirror_owner_for_repo, compute_mirror_owner_id, execute_sync_with_options,
+    interruptible_sleep, is_mounted_in_proc_mounts, make_throttled_mount_check, parse_data_sample,
+    run_with_timeout, verify_cloud_mount_health, verify_cloud_mount_health_with_wait,
+    verify_remote_mirror_with_options, DataSample, MountToken, SyncStats, VerifyDiff,
 };
 use crate::config::{
-    canonicalize_best_effort, validate_config, BackupMode, Config, DumpTiming, StorageMode,
-    VerifyMode,
+    canonicalize_best_effort, exclude_matches_target, validate_config, BackupMode, Config,
+    DumpTiming, StorageMode, VerifyMode,
 };
 use crate::inventory::{collect_inventory, export_named_volumes};
 use crate::lock::{available_space_gib, FileLock, ShutdownFlag};
@@ -84,7 +84,7 @@ const SYSTEM_VIRTUAL_EXCLUDES: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a user-writable fallback state directory (`$XDG_STATE_HOME/alpine-vault`,
-/// `$HOME/.local/state/alpine-vault`, or `<temp_dir>/alpine-vault`).
+/// `$HOME/.local/state/alpine-vault`, or `<temp_dir>/alpine-vault[-uid-<euid>]`).
 pub(crate) fn fallback_state_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         let trimmed = xdg.trim();
@@ -101,7 +101,58 @@ pub(crate) fn fallback_state_dir() -> PathBuf {
                 .join("alpine-vault");
         }
     }
+    #[cfg(unix)]
+    if let Some(euid) = crate::platform::current_effective_uid() {
+        return std::env::temp_dir().join(format!("alpine-vault-uid-{euid}"));
+    }
     std::env::temp_dir().join("alpine-vault")
+}
+
+/// Creates `dir` if missing and verifies it is not a symlink or owned by an untrusted user
+/// (defense against `/tmp` symlink/pre-creation hijacking when falling back to temp directories).
+pub(crate) fn ensure_safe_state_dir(dir: &Path) -> Result<()> {
+    if let Ok(sym_meta) = fs::symlink_metadata(dir) {
+        if sym_meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use state directory '{}' because it is a symbolic link",
+                dir.display()
+            );
+        }
+        if !sym_meta.is_dir() {
+            bail!(
+                "state directory path '{}' exists and is not a directory",
+                dir.display()
+            );
+        }
+    } else {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create state directory '{}'", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir).with_context(|| {
+            format!("failed to inspect state directory '{}'", dir.display())
+        })?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to use state directory '{}' because it is a symbolic link",
+                dir.display()
+            );
+        }
+        if let Some(my_uid) = crate::platform::current_effective_uid() {
+            if meta.uid() != my_uid {
+                bail!(
+                    "refusing to use state directory '{}' owned by UID {} (expected current effective UID {})",
+                    dir.display(),
+                    meta.uid(),
+                    my_uid
+                );
+            }
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
@@ -110,17 +161,21 @@ fn dir_is_writable(dir: &Path) -> bool {
         ".alpine-vault-write-probe-{}-{seq}",
         std::process::id()
     ));
-    match fs::OpenOptions::new()
+    let ok = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
     {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
+        Ok(mut file) => {
+            // Write a small non-empty block so filesystems at 0 free blocks (ENOSPC)
+            // with free inodes still fail the probe and fall back cleanly.
+            let payload = [b'x'; 512];
+            file.write_all(&payload).is_ok() && file.flush().is_ok()
         }
         Err(_) => false,
-    }
+    };
+    let _ = fs::remove_file(&probe);
+    ok
 }
 
 /// Resolves a writable state file path:
@@ -200,17 +255,27 @@ pub fn last_run_path(cfg: &Config) -> PathBuf {
     }
 }
 
-/// Returns the first existing `last-run` state path, checking primary first then fallback.
+/// Returns the most recent existing `last-run` state path, comparing primary and fallback
+/// modification times when both exist so an older read-only primary file never masks a newer
+/// fallback report.
 pub(crate) fn existing_last_run_path(cfg: &Config) -> Option<PathBuf> {
     let primary = last_run_path(cfg);
-    if primary.exists() {
-        return Some(primary);
-    }
     let fallback = fallback_last_run_path(cfg);
-    if fallback != primary && fallback.exists() {
-        return Some(fallback);
+    let primary_exists = primary.exists();
+    let fallback_exists = fallback != primary && fallback.exists();
+    match (primary_exists, fallback_exists) {
+        (true, true) => {
+            let p_mtime = fs::metadata(&primary).and_then(|m| m.modified()).ok();
+            let f_mtime = fs::metadata(&fallback).and_then(|m| m.modified()).ok();
+            match (p_mtime, f_mtime) {
+                (Some(pt), Some(ft)) if ft > pt => Some(fallback),
+                _ => Some(primary),
+            }
+        }
+        (true, false) => Some(primary),
+        (false, true) => Some(fallback),
+        (false, false) => None,
     }
-    None
 }
 
 fn quiesced_state_filename(cfg: &Config) -> String {
@@ -255,6 +320,27 @@ fn optional_restic_timeout(cfg: &Config) -> Option<u64> {
     (cfg.repository.restic_timeout_secs > 0).then_some(cfg.repository.restic_timeout_secs)
 }
 
+fn optional_gomemlimit(cfg: &Config) -> Option<String> {
+    let trimmed = cfg.repository.gomemlimit.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn tighten_cache_dir_permissions(cfg: &Config) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let trimmed = cfg.repository.cache_dir.trim();
+        if !trimmed.is_empty() {
+            let dir = Path::new(trimmed);
+            if fs::create_dir_all(dir).is_ok() {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cfg;
+}
+
 fn active_restic_repo<'a>(runner: &'a dyn CommandRunner, cfg: &Config) -> ResticRepo<'a> {
     ResticRepo::new(
         runner,
@@ -264,6 +350,8 @@ fn active_restic_repo<'a>(runner: &'a dyn CommandRunner, cfg: &Config) -> Restic
     )
     .with_timeout_secs(optional_restic_timeout(cfg))
     .with_gomaxprocs(cfg.repository.gomaxprocs)
+    .with_gogc(cfg.repository.gogc)
+    .with_gomemlimit(optional_gomemlimit(cfg))
 }
 
 /// Resolves a stable Restic `--host` identifier used consistently across `backup` and
@@ -453,30 +541,76 @@ pub(crate) fn filter_safe_auto_include_binds(
             );
             continue;
         }
-        let canon = canonicalize_best_effort(&norm);
-        let in_virtual = SYSTEM_VIRTUAL_EXCLUDES
+        // Check lexical virtual paths and lexical protected paths (including CloudDrive2 FUSE
+        // `cloud.mount_root` / `cloud.target_repo`) BEFORE calling `canonicalize_best_effort`,
+        // so a wedged FUSE bind mount (e.g. CloudDrive2/media container mounting `/mnt/clouddrive`)
+        // never blocks the main thread while quiesced services are stopped.
+        let lexically_in_virtual = SYSTEM_VIRTUAL_EXCLUDES
             .iter()
-            .chain(std::iter::once(&"/tmp"))
-            .any(|v| {
-                path_is_same_or_under(&norm, v)
-                    || (!canon.is_empty() && path_is_same_or_under(&canon, v))
-            });
-        if in_virtual {
+            .chain(["/tmp", "/private/tmp"].iter())
+            .any(|v| path_is_same_or_under(&norm, v));
+        if lexically_in_virtual {
             warn!(
                 bind_source = %trimmed,
                 "skipping dangerous system/virtual Docker bind-mount source from auto_include_docker_binds"
             );
             continue;
         }
-        let overlaps_protected = protected_paths.iter().any(|p| {
-            paths_overlap(&norm, p) || (!canon.is_empty() && paths_overlap(&canon, p))
-        });
-        if overlaps_protected {
+        if cfg
+            .backup
+            .extra_excludes
+            .iter()
+            .any(|ex| exclude_matches_target(&norm, ex))
+        {
+            warn!(
+                bind_source = %trimmed,
+                "skipping Docker bind-mount source matched by backup.extra_excludes from auto_include_docker_binds"
+            );
+            continue;
+        }
+        if protected_paths.iter().any(|p| paths_overlap(&norm, p)) {
             warn!(
                 bind_source = %trimmed,
                 "skipping Docker bind-mount source overlapping repository/cloud/key/meta path from auto_include_docker_binds"
             );
             continue;
+        }
+
+        let canon = canonicalize_best_effort(&norm);
+        if !canon.is_empty() && canon != norm {
+            let canon_in_virtual = SYSTEM_VIRTUAL_EXCLUDES
+                .iter()
+                .chain(["/tmp", "/private/tmp"].iter())
+                .any(|v| path_is_same_or_under(&canon, v));
+            if canon_in_virtual {
+                warn!(
+                    bind_source = %trimmed,
+                    canonical = %canon,
+                    "skipping dangerous system/virtual Docker bind-mount source (via symlink) from auto_include_docker_binds"
+                );
+                continue;
+            }
+            if cfg
+                .backup
+                .extra_excludes
+                .iter()
+                .any(|ex| exclude_matches_target(&canon, ex))
+            {
+                warn!(
+                    bind_source = %trimmed,
+                    canonical = %canon,
+                    "skipping Docker bind-mount source matched by backup.extra_excludes (via symlink) from auto_include_docker_binds"
+                );
+                continue;
+            }
+            if protected_paths.iter().any(|p| paths_overlap(&canon, p)) {
+                warn!(
+                    bind_source = %trimmed,
+                    canonical = %canon,
+                    "skipping Docker bind-mount source overlapping repository/cloud/key/meta path (via symlink) from auto_include_docker_binds"
+                );
+                continue;
+            }
         }
         safe.push(trimmed.to_string());
     }
@@ -738,10 +872,23 @@ struct BackupProgress {
 
 fn write_last_run_report(cfg: &Config, report: &LastRunReport) {
     let fallback_name = last_run_filename(cfg);
-    let path = resolve_writable_state_path(last_run_path(cfg), &fallback_name);
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        if let Err(err) = fs::create_dir_all(dir) {
+    let preferred = last_run_path(cfg);
+    let path = resolve_writable_state_path(preferred.clone(), &fallback_name);
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path != preferred {
+        if let Err(err) = ensure_safe_state_dir(parent_dir) {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "fallback state directory failed safety check; skipping last-run.json write"
+            );
+            return;
+        }
+    } else if parent_dir != Path::new(".") {
+        if let Err(err) = fs::create_dir_all(parent_dir) {
             warn!(
                 path = %path.display(),
                 error = %err,
@@ -763,48 +910,51 @@ fn write_last_run_report(cfg: &Config, report: &LastRunReport) {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("last-run.json");
-    let tmp_name = format!(".{base_name}.{}.tmp", std::process::id());
-    let tmp_path = match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
+
+    let mut tmp = match tempfile::Builder::new()
+        .prefix(&format!(".{base_name}."))
+        .suffix(".tmp")
+        .tempfile_in(parent_dir)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            warn!(
+                dir = %parent_dir.display(),
+                error = %err,
+                "failed to create exclusive temporary last-run.json file"
+            );
+            return;
+        }
     };
 
     let write_res: std::io::Result<()> = (|| {
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            let _ = tmp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
         }
-        file.write_all(json.as_bytes())?;
-        file.sync_all()?;
+        tmp.as_file_mut().write_all(json.as_bytes())?;
+        tmp.as_file_mut().flush()?;
+        tmp.as_file().sync_all()?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
         warn!(
-            path = %tmp_path.display(),
+            path = %tmp.path().display(),
             error = %err,
             "failed to write and fsync temporary last-run.json file"
         );
         return;
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) = tmp.persist(&path) {
         warn!(
-            tmp = %tmp_path.display(),
             path = %path.display(),
-            error = %err,
-            "failed to atomically rename temporary last-run.json into place"
+            error = %err.error,
+            "failed to atomically persist temporary last-run.json into place"
         );
     }
 }
@@ -916,7 +1066,8 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
                 let owner_host =
                     resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
                 let owner_id = compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
-                check_or_write_mirror_owner(
+                check_or_write_mirror_owner_for_repo(
+                    Path::new(&cfg.repository.local_repo),
                     target_repo,
                     &owner_id,
                     cfg.cloud.io_timeout_secs,
@@ -932,7 +1083,7 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
                     false,
                     false,
                     Some(&mount_check),
-                    std::thread::sleep,
+                    interruptible_sleep,
                 )
                 .context("failed to sync initialized repository metadata to cloud target")?;
                 lines.push(format!(
@@ -988,9 +1139,10 @@ impl DirectCloudMountMonitor {
         shutdown: &ShutdownFlag,
     ) -> Self {
         let mount_root = token.mount_root.clone();
+        let matched_mount_root = token.matched_mount_root.clone();
         #[cfg(unix)]
         let expected_dev = token.dev_id;
-        let probe_timeout_secs = io_timeout_secs.clamp(2, 10);
+        let probe_timeout_secs = io_timeout_secs.max(2);
 
         Self::start_with_probe(
             Duration::from_secs(2),
@@ -1000,10 +1152,15 @@ impl DirectCloudMountMonitor {
                 if os.is_linux() {
                     match fs::read_to_string("/proc/mounts") {
                         Ok(content) => {
-                            let root_str = mount_root.to_string_lossy();
-                            if !is_mounted_in_proc_mounts(&content, &root_str) {
+                            let matched_str = matched_mount_root.to_string_lossy();
+                            let raw_str = mount_root.to_string_lossy();
+                            let still_mounted = is_mounted_in_proc_mounts(&content, &matched_str)
+                                || (raw_str != matched_str
+                                    && is_mounted_in_proc_mounts(&content, &raw_str));
+                            if !still_mounted {
                                 error!(
                                     mount_root = %mount_root.display(),
+                                    matched_mount_root = %matched_mount_root.display(),
                                     "CloudDrive2 FUSE mount disappeared from /proc/mounts during direct-cloud operation; requesting immediate shutdown"
                                 );
                                 return false;
@@ -1115,7 +1272,7 @@ impl DirectCloudMountMonitor {
                     let already_stopped = lock.lock().map(|g| *g).unwrap_or(false);
                     if !already_stopped {
                         lost_clone.store(true, Ordering::SeqCst);
-                        shutdown_clone.request();
+                        shutdown_clone.request_immediate();
                     }
                     break;
                 }
@@ -1297,12 +1454,22 @@ fn execute_backup_stages(
                 };
                 for tcc_dir in tcc_children {
                     let child = p.join(tcc_dir);
+                    let child_str = child.to_string_lossy();
+                    let is_excluded = cfg
+                        .backup
+                        .extra_excludes
+                        .iter()
+                        .any(|ex| exclude_matches_target(&child_str, ex));
+                    if is_excluded {
+                        continue;
+                    }
                     if child.is_dir() {
                         if let Err(err) = fs::read_dir(&child) {
                             if err.kind() == std::io::ErrorKind::PermissionDenied {
                                 bail!(
                                     "permission denied reading macOS TCC-protected directory '{}' (under include_paths entry '{}'): \
-                                     grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access",
+                                     grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access \
+                                     (or exclude this directory in backup.extra_excludes)",
                                     child.display(),
                                     trimmed
                                 );
@@ -1346,15 +1513,15 @@ fn execute_backup_stages(
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    let msg = format!(
-                        "failed to recover orphaned quiesced services from '{}': {err}",
+                    bail!(
+                        "failed to recover orphaned quiesced services from '{}' before starting backup: {err}; \
+                         refusing to proceed because Stage 3 would overwrite the retained quiesce state file (run 'alpine-vault recover-services' or restart the services manually first)",
                         qstate.display()
                     );
-                    warn!("{msg}");
-                    progress.warnings.push(msg);
                 }
             }
         }
+        tighten_cache_dir_permissions(cfg);
     }
 
     if cfg.backup.min_free_space_gib > 0 {
@@ -1598,8 +1765,14 @@ fn execute_backup_stages(
     }
 
     check_shutdown(shutdown, "stage3_service_quiesce")?;
+    let preferred_qstate = quiesced_state_path(cfg);
     let qstate_path =
-        resolve_writable_state_path(quiesced_state_path(cfg), &quiesced_state_filename(cfg));
+        resolve_writable_state_path(preferred_qstate.clone(), &quiesced_state_filename(cfg));
+    if qstate_path != preferred_qstate {
+        if let Some(parent) = qstate_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_safe_state_dir(parent)?;
+        }
+    }
     let service_guard = ServiceGuard::quiesce_with_state_file(
         runner,
         &cfg.quiesce,
@@ -1669,12 +1842,25 @@ fn execute_backup_stages(
         if !uncovered_binds.is_empty() {
             if cfg.backup.auto_include_docker_binds {
                 let safe_binds = filter_safe_auto_include_binds(cfg, &uncovered_binds);
-                if !safe_binds.is_empty() {
+                let mut existing_safe_binds = Vec::with_capacity(safe_binds.len());
+                for bind_path in safe_binds {
+                    if Path::new(&bind_path).exists() {
+                        existing_safe_binds.push(bind_path);
+                    } else {
+                        let warning = format!(
+                            "skipping nonexistent Docker bind-mount source '{bind_path}' from auto_include_docker_binds \
+                             (may belong to a stopped container or macOS Docker VM internal path)"
+                        );
+                        warn!("{warning}");
+                        progress.warnings.push(warning);
+                    }
+                }
+                if !existing_safe_binds.is_empty() {
                     info!(
-                        bind_mounts = ?safe_binds,
+                        bind_mounts = ?existing_safe_binds,
                         "auto-including uncovered Docker bind-mount sources in backup paths"
                     );
-                    auto_included_binds = safe_binds;
+                    auto_included_binds = existing_safe_binds;
                 }
             } else {
                 let warning = format!(
@@ -1765,8 +1951,9 @@ fn execute_backup_stages(
 
     // #1.2 [P0]: Immediately restart quiesced services as soon as restic backup completes or fails —
     // ALWAYS BEFORE stopping/joining the FUSE mount monitor so a hung FUSE probe can NEVER block
-    // or deadlock service recovery.
-    drop(service_guard);
+    // or deadlock service recovery. Use explicit `resume()` so failure is returned directly
+    // in-memory even if writing `qstate_path` failed with ENOSPC.
+    let resume_res = service_guard.resume();
 
     let mount_lost = mount_monitor
         .map(DirectCloudMountMonitor::stop_and_join)
@@ -1778,11 +1965,8 @@ fn execute_backup_stages(
     drop(sensitive_cleanup);
 
     if mount_lost {
-        if qstate_path.exists() {
-            progress.warnings.push(format!(
-                "one or more quiesced services also failed to restart (retained state at '{}'); run 'alpine-vault recover-services' immediately",
-                qstate_path.display()
-            ));
+        if let Err(ref resume_err) = resume_res {
+            progress.warnings.push(format!("{resume_err}"));
         }
         bail!(
             "CloudDrive2 FUSE mount at '{}' disappeared or changed device ID during direct-cloud Stage 4 backup; aborted to protect local disk",
@@ -1793,25 +1977,17 @@ fn execute_backup_stages(
     let outcome = match backup_res {
         Ok(outcome) => outcome,
         Err(err) => {
-            if qstate_path.exists() {
-                progress.warnings.push(format!(
-                    "one or more quiesced services also failed to restart after backup failure (retained state at '{}'); run 'alpine-vault recover-services' immediately",
-                    qstate_path.display()
-                ));
+            if let Err(ref resume_err) = resume_res {
+                progress.warnings.push(format!("{resume_err}"));
             }
             return Err(err).context("stage 4 (restic backup) failed");
         }
     };
     progress.snapshot_id = Some(outcome.snapshot_id);
 
-    // #1.1: Fail backup loudly if ServiceGuard::drop could not restart one or more quiesced services
+    // #1.1: Fail backup loudly if any quiesced service failed to restart
     // (preserving snapshot_id above so last-run.json records both snapshot_id and status="failure").
-    if qstate_path.exists() {
-        bail!(
-            "one or more quiesced services failed to restart after backup (retained state at '{}'); run 'alpine-vault recover-services' immediately!",
-            qstate_path.display()
-        );
-    }
+    resume_res?;
 
     if let Some(warning) = outcome.partial_warning {
         let failed_top_level = outcome.error_paths.iter().find(|ep| {
@@ -1937,8 +2113,14 @@ fn execute_backup_stages(
             .context("stage 6 CloudDrive2 mount health check failed")?;
             let owner_host = host_id.as_deref().unwrap_or("unknown-host");
             let owner_id = compute_mirror_owner_id(owner_host, &cfg.repository.local_repo);
-            check_or_write_mirror_owner(target_repo, &owner_id, cfg.cloud.io_timeout_secs, false)
-                .context("stage 6 CloudDrive2 mirror owner check failed")?;
+            check_or_write_mirror_owner_for_repo(
+                Path::new(&cfg.repository.local_repo),
+                target_repo,
+                &owner_id,
+                cfg.cloud.io_timeout_secs,
+                false,
+            )
+            .context("stage 6 CloudDrive2 mirror owner check failed")?;
             let mount_check =
                 make_throttled_mount_check(mount_token, os, cfg.cloud.io_timeout_secs);
             execute_sync_with_options(
@@ -1949,7 +2131,7 @@ fn execute_backup_stages(
                 false,
                 false,
                 Some(&mount_check),
-                std::thread::sleep,
+                interruptible_sleep,
             )
             .context("stage 6 CloudDrive2 incremental sync failed")
         })();
@@ -2032,7 +2214,8 @@ impl Drop for MacOsCaffeinateGuard {
 
 /// Pure Linux battery-power detector operating on `(supply_type, online)` pairs parsed from
 /// `/sys/class/power_supply/*`. Returns `true` iff at least one `"Battery"` supply exists and
-/// at least one `"Mains"` supply exists with ALL `"Mains"` supplies reporting `online == Some(0)`.
+/// at least one external power supply (`"Mains"`, `"USB"`, `"USB_PD"`, `"USB_C"`) exists with
+/// ALL external supplies reporting `online == Some(0)`.
 pub(crate) fn is_linux_on_battery_from_supplies(supplies: &[(&str, Option<u8>)]) -> bool {
     let has_battery = supplies
         .iter()
@@ -2040,12 +2223,18 @@ pub(crate) fn is_linux_on_battery_from_supplies(supplies: &[(&str, Option<u8>)])
     if !has_battery {
         return false;
     }
-    let mains: Vec<Option<u8>> = supplies
+    let external: Vec<Option<u8>> = supplies
         .iter()
-        .filter(|(kind, _)| kind.trim().eq_ignore_ascii_case("Mains"))
+        .filter(|(kind, _)| {
+            let k = kind.trim();
+            k.eq_ignore_ascii_case("Mains")
+                || k.eq_ignore_ascii_case("USB")
+                || k.eq_ignore_ascii_case("USB_PD")
+                || k.eq_ignore_ascii_case("USB_C")
+        })
         .map(|(_, online)| *online)
         .collect();
-    !mains.is_empty() && mains.iter().all(|online| *online == Some(0))
+    !external.is_empty() && external.iter().all(|online| *online == Some(0))
 }
 
 fn is_running_on_battery(runner: &dyn CommandRunner, os: TargetOs) -> bool {
@@ -2065,11 +2254,27 @@ fn is_running_on_battery(runner: &dyn CommandRunner, os: TargetOs) -> bool {
             return false;
         };
         let mut owned: Vec<(String, Option<u8>)> = Vec::new();
+        let mut any_battery_discharging = false;
+        let mut has_external_supply = false;
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(kind) = fs::read_to_string(path.join("type")) else {
                 continue;
             };
+            let k_trimmed = kind.trim();
+            if k_trimmed.eq_ignore_ascii_case("Battery") {
+                if let Ok(status) = fs::read_to_string(path.join("status")) {
+                    if status.trim().eq_ignore_ascii_case("Discharging") {
+                        any_battery_discharging = true;
+                    }
+                }
+            } else if k_trimmed.eq_ignore_ascii_case("Mains")
+                || k_trimmed.eq_ignore_ascii_case("USB")
+                || k_trimmed.eq_ignore_ascii_case("USB_PD")
+                || k_trimmed.eq_ignore_ascii_case("USB_C")
+            {
+                has_external_supply = true;
+            }
             let online = fs::read_to_string(path.join("online"))
                 .ok()
                 .and_then(|s| s.trim().parse::<u8>().ok());
@@ -2077,7 +2282,10 @@ fn is_running_on_battery(runner: &dyn CommandRunner, os: TargetOs) -> bool {
         }
         let borrowed: Vec<(&str, Option<u8>)> =
             owned.iter().map(|(k, o)| (k.as_str(), *o)).collect();
-        return is_linux_on_battery_from_supplies(&borrowed);
+        if has_external_supply {
+            return is_linux_on_battery_from_supplies(&borrowed);
+        }
+        return any_battery_discharging;
     }
     false
 }
@@ -2325,7 +2533,13 @@ pub fn run_sync(
             cfg.cloud.io_timeout_secs,
             cfg.cloud.wait_for_mount_secs,
         )?;
-        check_or_write_mirror_owner(target_repo, &owner_id, cfg.cloud.io_timeout_secs, dry_run)?;
+        check_or_write_mirror_owner_for_repo(
+            Path::new(&cfg.repository.local_repo),
+            target_repo,
+            &owner_id,
+            cfg.cloud.io_timeout_secs,
+            dry_run,
+        )?;
         let mount_check = make_throttled_mount_check(mount_token, os, cfg.cloud.io_timeout_secs);
         execute_sync_with_options(
             Path::new(&cfg.repository.local_repo),
@@ -2335,7 +2549,7 @@ pub fn run_sync(
             verify_existing,
             prune_remote,
             Some(&mount_check),
-            std::thread::sleep,
+            interruptible_sleep,
         )
     })();
 
@@ -2473,7 +2687,7 @@ pub fn run_verify(
     {
         let mount_root = Path::new(&cfg.cloud.mount_root);
         let target_repo = Path::new(&cfg.cloud.target_repo);
-        verify_cloud_mount_health(
+        let mount_token = verify_cloud_mount_health(
             runner,
             os,
             mount_root,
@@ -2482,6 +2696,8 @@ pub fn run_verify(
             cfg.cloud.write_probe,
             cfg.cloud.io_timeout_secs,
         )?;
+        let mount_check =
+            make_throttled_mount_check(mount_token, os, cfg.cloud.io_timeout_secs);
         let data_sample = if full_hash {
             DataSample::All
         } else {
@@ -2492,12 +2708,16 @@ pub fn run_verify(
         } else {
             cfg.cloud.verify_mode
         };
-        Some(verify_remote_mirror(
+        Some(verify_remote_mirror_with_options(
             Path::new(&cfg.repository.local_repo),
             target_repo,
             effective_verify_mode,
             data_sample,
             cfg.cloud.io_timeout_secs,
+            Some(&mount_check),
+            cfg.cloud.max_retries,
+            cfg.cloud.retry_base_delay_secs,
+            interruptible_sleep,
         )?)
     } else {
         None
@@ -2549,7 +2769,9 @@ pub fn run_list(
         .with_no_cache(true)
         .with_no_lock(true)
         .with_timeout_secs(Some(cloud_timeout))
-        .with_gomaxprocs(cfg.repository.gomaxprocs);
+        .with_gomaxprocs(cfg.repository.gomaxprocs)
+        .with_gogc(cfg.repository.gogc)
+        .with_gomemlimit(optional_gomemlimit(cfg));
         return cloud_repo.snapshots();
     }
 
@@ -2658,6 +2880,8 @@ mod tests {
                 retention_tag: String::new(),
                 restic_timeout_secs: 0,
                 gomaxprocs: 0,
+                gogc: 0,
+                gomemlimit: String::new(),
                 retention: RetentionConfig::default(),
             },
             cloud: CloudConfig {
@@ -3476,15 +3700,20 @@ mod tests {
         cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
         cfg.cloud.enabled = false;
 
-        let inspect_json = r#"[{
+        let real_bind_dir = tmp.path().join("uncovered_bind");
+        fs::create_dir_all(&real_bind_dir).unwrap();
+        let real_bind_str = real_bind_dir.to_string_lossy().replace('\\', "/");
+        let inspect_json = format!(
+            r#"[{{
             "Name": "/web",
-            "Config": { "Image": "nginx:alpine", "Env": ["SECRET=1"] },
-            "HostConfig": { "NetworkMode": "bridge" },
+            "Config": {{ "Image": "nginx:alpine", "Env": ["SECRET=1"] }},
+            "HostConfig": {{ "NetworkMode": "bridge" }},
             "Mounts": [
-                { "Type": "bind", "Source": "/srv/uncovered_bind", "Destination": "/data", "RW": true }
+                {{ "Type": "bind", "Source": "{real_bind_str}", "Destination": "/data", "RW": true }}
             ],
-            "NetworkSettings": { "Networks": {} }
-        }]"#;
+            "NetworkSettings": {{ "Networks": {{}} }}
+        }}]"#
+        );
 
         let make_mock = || {
             let mock = MockRunner::new();
@@ -3492,7 +3721,7 @@ mod tests {
             mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
             mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
             mock.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
-            mock.push_response("docker inspect cid1", CommandOutput::ok(inspect_json));
+            mock.push_response("docker inspect cid1", CommandOutput::ok(inspect_json.clone()));
             mock.push_response(
                 "restic",
                 CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"bind1111\"}\n"),
@@ -3507,7 +3736,7 @@ mod tests {
         assert!(report_warn
             .warnings
             .iter()
-            .any(|w| w.contains("/srv/uncovered_bind")));
+            .any(|w| w.contains(&real_bind_str)));
         let warn_backup_call = mock_warn
             .calls()
             .into_iter()
@@ -3516,7 +3745,7 @@ mod tests {
         assert!(!warn_backup_call
             .args
             .iter()
-            .any(|a| a == "/srv/uncovered_bind"));
+            .any(|a| a == &real_bind_str));
         assert!(!Path::new(&cfg.repository.meta_dir)
             .join("docker")
             .join("containers-inspect.json")
@@ -3526,7 +3755,7 @@ mod tests {
             .join("docker-compose.generated.yml")
             .exists());
 
-        // 2. auto_include_docker_binds=true appends bind path without warning;
+        // 2. auto_include_docker_binds=true appends existing bind path without warning;
         //    cleanup_sensitive_meta_after_backup=false retains containers-inspect.json & docker-compose.generated.yml
         cfg.backup.auto_include_docker_binds = true;
         cfg.backup.cleanup_sensitive_meta_after_backup = false;
@@ -3541,7 +3770,48 @@ mod tests {
         assert!(auto_backup_call
             .args
             .iter()
-            .any(|a| a == "/srv/uncovered_bind"));
+            .any(|a| a == &real_bind_str));
+
+        // 3. Nonexistent bind-mount source (e.g. stopped container or macOS Docker VM internal path)
+        //    is skipped with a warning instead of being passed to `restic backup` and failing Stage 4.
+        let missing_inspect = r#"[{
+            "Name": "/vm-agent",
+            "Config": { "Image": "promtail:latest" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+                { "Type": "bind", "Source": "/nonexistent/docker-vm-internal/path", "Destination": "/vm", "RW": false }
+            ],
+            "NetworkSettings": { "Networks": {} }
+        }]"#;
+        let mock_missing = MockRunner::new();
+        mock_missing.allow_bin("restic");
+        mock_missing.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_missing.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock_missing.push_response("docker ps -aq", CommandOutput::ok("cid2\n"));
+        mock_missing.push_response("docker inspect cid2", CommandOutput::ok(missing_inspect));
+        mock_missing.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"bind2222\"}\n"),
+        );
+        let report_missing = run_backup(&mock_missing, &cfg, TargetOs::Other, true, false).unwrap();
+        assert!(
+            report_missing
+                .warnings
+                .iter()
+                .any(|w| w.contains("nonexistent Docker bind-mount source")
+                    && w.contains("/nonexistent/docker-vm-internal/path")),
+            "expected warning for nonexistent auto-included bind, got: {:?}",
+            report_missing.warnings
+        );
+        let missing_backup_call = mock_missing
+            .calls()
+            .into_iter()
+            .find(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("backup"))
+            .unwrap();
+        assert!(!missing_backup_call
+            .args
+            .iter()
+            .any(|a| a == "/nonexistent/docker-vm-internal/path"));
         assert!(Path::new(&cfg.repository.meta_dir)
             .join("docker")
             .join("containers-inspect.json")
@@ -4163,6 +4433,7 @@ enabled = false
             "/dev/null".to_string(),
             "/run/docker.sock".to_string(),
             "/tmp/build-cache".to_string(),
+            "/private/tmp/mac-scratch".to_string(),
             local_repo,
             local_repo_sub,
             repo_parent,
@@ -4275,6 +4546,7 @@ enabled = false
         let tmp = TempDir::new().unwrap();
         let token = MountToken {
             mount_root: tmp.path().to_path_buf(),
+            matched_mount_root: tmp.path().to_path_buf(),
             target_repo: tmp.path().join("repo"),
             #[cfg(unix)]
             dev_id: {
@@ -4537,5 +4809,58 @@ enabled = false
                 "virtual filesystem '{locked}' must remain hard-locked in excludes: {excludes:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_stage1_aborts_when_orphaned_quiesce_recovery_fails_and_usb_pd_battery() {
+        // 1. USB-PD power supply online=1 means NOT on battery; online=0 means on battery
+        assert!(!is_linux_on_battery_from_supplies(&[
+            ("Battery", None),
+            ("Mains", Some(0)),
+            ("USB_PD", Some(1)),
+        ]));
+        assert!(is_linux_on_battery_from_supplies(&[
+            ("Battery", None),
+            ("USB", Some(0)),
+        ]));
+
+        // 2. Stage 1 orphaned quiesced service recovery failure MUST abort backup and preserve WAL file
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.cloud.enabled = false;
+        let qstate = quiesced_state_path(&cfg);
+        fs::create_dir_all(qstate.parent().unwrap()).unwrap();
+        fs::write(
+            &qstate,
+            r#"{"stopped_docker":["postgres-orphan"],"stopped_openrc":[],"stopped_brew":[],"created_at":"2026-12-20T03:00:00Z"}"#,
+        )
+        .unwrap();
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response(
+            "docker start postgres-orphan",
+            CommandOutput::err(1, "docker daemon unreachable"),
+        );
+
+        let err = run_backup(&mock, &cfg, TargetOs::Other, true, false)
+            .expect_err("failed orphaned service recovery in Stage 1 must abort backup")
+            .to_string();
+        assert!(
+            err.contains("failed to recover orphaned quiesced services")
+                && err.contains("Stage 3 would overwrite"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            qstate.is_file(),
+            "WAL file with unrecovered postgres-orphan must remain intact"
+        );
+        let retained = fs::read_to_string(&qstate).unwrap();
+        assert!(retained.contains("postgres-orphan"));
+        // Verify Stage 4 restic backup was NEVER invoked
+        assert!(!mock
+            .calls()
+            .iter()
+            .any(|c| c.program == "restic" && c.args.iter().any(|a| a == "backup")));
     }
 }

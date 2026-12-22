@@ -30,6 +30,7 @@ pub struct AlpineRestoreOptions {
     pub cleanup_archives: bool,
     pub cryptroot_uuid: Option<String>,
     pub resume_uuid: Option<String>,
+    pub volume_timeout_secs: u64,
     pub dry_run: bool,
     pub yes: bool,
 }
@@ -999,6 +1000,95 @@ fn strip_partition_suffix(dev: &str) -> Option<String> {
     None
 }
 
+/// Decodes hex escape sequences (`\xHH`, e.g. `\x20` for space) emitted by `findmnt -r`.
+pub fn unescape_findmnt_raw_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out_bytes = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out_bytes.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out_bytes.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out_bytes).into_owned()
+}
+
+/// Resolves underlying physical whole-disk `/dev/<disk>` paths for a block device name
+/// (including stacked LVM/LUKS `/dev/mapper/*`, `/dev/dm-*`, and RAID `/dev/md*`) by
+/// recursively traversing `<sys_block_root>/<name>/slaves/*`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_sys_block_slaves_at(sys_block_root: &Path, dev_name: &str) -> Vec<String> {
+    let mut disks = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![dev_name.to_string()];
+
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let dev_path = format!("/dev/{cur}");
+        if let Some(parent) = strip_partition_suffix(&dev_path) {
+            disks.insert(parent);
+            continue;
+        }
+        let slaves_dir = sys_block_root.join(&cur).join("slaves");
+        let mut found_slave = false;
+        if let Ok(rd) = fs::read_dir(&slaves_dir) {
+            for entry in rd.flatten() {
+                let slave_name = entry.file_name().to_string_lossy().into_owned();
+                if !slave_name.is_empty() {
+                    found_slave = true;
+                    stack.push(slave_name);
+                }
+            }
+        }
+        if !found_slave && !cur.starts_with("dm-") && !cur.starts_with("md") {
+            disks.insert(dev_path);
+        }
+    }
+
+    disks.into_iter().collect()
+}
+
+/// Resolves all physical whole-disk parent `/dev/...` paths backing `dev` (handling both
+/// direct partitions like `/dev/sda2` and stacked LVM/LUKS/MD devices via `/sys/block/*/slaves`).
+fn resolve_physical_parent_disks(dev: &str) -> Vec<String> {
+    let clean = strip_findmnt_subvol_suffix(dev);
+    if !clean.starts_with("/dev/") {
+        return Vec::new();
+    }
+    let resolved = if Path::new(clean).exists() {
+        fs::canonicalize(clean)
+            .ok()
+            .map(|p| path_for_mount_match(&p))
+            .unwrap_or_else(|| clean.to_string())
+    } else {
+        clean.to_string()
+    };
+    if let Some(parent) = strip_partition_suffix(&resolved) {
+        return vec![parent];
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(base) = Path::new(&resolved).file_name().and_then(|n| n.to_str()) {
+        let sys_block = Path::new("/sys/block");
+        if sys_block.join(base).join("slaves").is_dir() {
+            let from_slaves = resolve_sys_block_slaves_at(sys_block, base);
+            if !from_slaves.is_empty() {
+                return from_slaves;
+            }
+        }
+    }
+    Vec::new()
+}
+
 fn parent_disk_from_partition(dev: &str) -> Option<String> {
     let clean = strip_findmnt_subvol_suffix(dev);
     if !clean.starts_with("/dev/") {
@@ -1060,12 +1150,14 @@ pub fn parse_findmnt_pairs(output: &str, target_root: &str) -> HashMap<String, S
         let Some(raw_val) = parts.next() else {
             continue;
         };
-        let clean_val = strip_findmnt_subvol_suffix(raw_val);
+        let decoded_val = unescape_findmnt_raw_field(raw_val);
+        let clean_val = strip_findmnt_subvol_suffix(&decoded_val);
         if clean_val.is_empty() || clean_val == "-" {
             continue;
         }
 
-        let norm_target = normalize_posix_path(raw_target);
+        let decoded_target = unescape_findmnt_raw_field(raw_target);
+        let norm_target = normalize_posix_path(&decoded_target);
         if !path_is_same_or_under(&norm_target, &norm_root) {
             continue;
         }
@@ -2166,6 +2258,17 @@ fn is_dir_missing_or_empty(dir: &Path) -> bool {
     }
 }
 
+fn is_tar_numeric_owner_unsupported(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    let mentions_flag = lower.contains("numeric-owner");
+    let mentions_option_error = lower.contains("unrecognized option")
+        || lower.contains("unknown option")
+        || lower.contains("invalid option")
+        || lower.contains("illegal option")
+        || lower.contains("usage:");
+    mentions_flag && mentions_option_error
+}
+
 /// Restores Docker named volume `.tar` archives from `<target>/<meta_dir>/docker/volume_archives/`
 /// into `<target>/<docker_root>/volumes/<vol>/_data` whenever the restored `_data` directory is
 /// missing or empty (e.g. when `export_docker_volumes = "always"` excluded raw volume `_data` from
@@ -2174,6 +2277,8 @@ fn restore_docker_volume_archives(
     runner: &dyn CommandRunner,
     canonical_target: &Path,
     meta_dir_posix: &str,
+    volume_timeout_secs: Option<u64>,
+    cleanup_archives: bool,
     fstab_notes: &mut Vec<String>,
 ) -> Result<()> {
     let target_meta_dir = join_snapshot_rel_path(canonical_target, meta_dir_posix);
@@ -2234,43 +2339,147 @@ fn restore_docker_volume_archives(
             continue;
         }
 
-        let data_dir = join_snapshot_rel_path(canonical_target, &docker_root)
+        let vol_root = join_snapshot_rel_path(canonical_target, &docker_root)
             .join("volumes")
-            .join(vol)
-            .join("_data");
+            .join(vol);
+        let data_dir = vol_root.join("_data");
         if !is_dir_missing_or_empty(&data_dir) {
             continue;
         }
 
-        fs::create_dir_all(&data_dir).with_context(|| {
+        // Extract into a sibling staging directory and atomically rename into `_data` only
+        // after `tar` succeeds, so a mid-extraction failure or interrupt never leaves a
+        // half-extracted `_data` that would be silently skipped on retry.
+        let staging_dir = vol_root.join("_data.alpine-vault-extract");
+        if staging_dir.exists() {
+            fs::remove_dir_all(&staging_dir).with_context(|| {
+                format!(
+                    "failed to clean stale staging directory '{}' for Docker volume '{vol}'",
+                    staging_dir.display()
+                )
+            })?;
+        }
+        fs::create_dir_all(&staging_dir).with_context(|| {
             format!(
-                "failed to create Docker volume data directory '{}' for volume '{vol}'",
+                "failed to create staging directory '{}' for Docker volume '{vol}'",
+                staging_dir.display()
+            )
+        })?;
+        let staging_guard = TempDirCleanupGuard(staging_dir.clone());
+
+        let tar_str = tar_path.to_string_lossy().into_owned();
+        let staging_str = staging_dir.to_string_lossy().into_owned();
+        let mut spec = CommandSpec::new("tar").args([
+            "--numeric-owner",
+            "-xpf",
+            &tar_str,
+            "-C",
+            &staging_str,
+        ]);
+        if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
+            spec = spec.timeout_secs(secs);
+        }
+        let out = runner.run(&spec).with_context(|| {
+            format!(
+                "failed to execute `tar --numeric-owner -xpf {tar_str} -C {staging_str}` while restoring Docker volume '{vol}'"
+            )
+        })?;
+        let mut used_busybox_fallback = false;
+        if !out.success() {
+            if is_tar_numeric_owner_unsupported(&out.stderr) {
+                warn!(
+                    volume = %vol,
+                    stderr = %out.stderr.trim(),
+                    "host `tar` does not support `--numeric-owner` (likely BusyBox tar on Alpine Live ISO); retrying with `tar -xpf`"
+                );
+                // Reset staging directory before fallback extraction so no partial files linger.
+                if staging_dir.exists() {
+                    fs::remove_dir_all(&staging_dir).with_context(|| {
+                        format!(
+                            "failed to reset staging directory '{}' before fallback tar extraction for volume '{vol}'",
+                            staging_dir.display()
+                        )
+                    })?;
+                }
+                fs::create_dir_all(&staging_dir).with_context(|| {
+                    format!(
+                        "failed to recreate staging directory '{}' before fallback tar extraction for volume '{vol}'",
+                        staging_dir.display()
+                    )
+                })?;
+                let mut fallback_spec =
+                    CommandSpec::new("tar").args(["-xpf", &tar_str, "-C", &staging_str]);
+                if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
+                    fallback_spec = fallback_spec.timeout_secs(secs);
+                }
+                let fallback_out = runner.run(&fallback_spec).with_context(|| {
+                    format!(
+                        "failed to execute fallback `tar -xpf {tar_str} -C {staging_str}` while restoring Docker volume '{vol}'"
+                    )
+                })?;
+                if !fallback_out.success() {
+                    bail!(
+                        "failed to extract Docker volume archive '{}' into '{}' for volume '{vol}' (exit {}): {}; \
+                         refusing to continue with an empty database/application volume",
+                        tar_path.display(),
+                        data_dir.display(),
+                        fallback_out.status_code,
+                        fallback_out.stderr.trim()
+                    );
+                }
+                used_busybox_fallback = true;
+            } else {
+                bail!(
+                    "failed to extract Docker volume archive '{}' into '{}' for volume '{vol}' (exit {}): {}; \
+                     refusing to continue with an empty database/application volume",
+                    tar_path.display(),
+                    data_dir.display(),
+                    out.status_code,
+                    out.stderr.trim()
+                );
+            }
+        }
+
+        if data_dir.exists() {
+            fs::remove_dir(&data_dir).with_context(|| {
+                format!(
+                    "failed to replace empty Docker volume data directory '{}' for volume '{vol}'",
+                    data_dir.display()
+                )
+            })?;
+        }
+        fs::rename(&staging_dir, &data_dir).with_context(|| {
+            format!(
+                "failed to promote extracted Docker volume staging directory '{}' to '{}'",
+                staging_dir.display(),
                 data_dir.display()
             )
         })?;
-        let tar_str = tar_path.to_string_lossy().into_owned();
-        let data_str = data_dir.to_string_lossy().into_owned();
-        let spec = CommandSpec::new("tar")
-            .args(["--numeric-owner", "-xpf", &tar_str, "-C", &data_str])
-            .timeout_secs(1800);
-        let out = runner.run(&spec).with_context(|| {
-            format!(
-                "failed to execute `tar --numeric-owner -xpf {tar_str} -C {data_str}` while restoring Docker volume '{vol}'"
-            )
-        })?;
-        if !out.success() {
-            bail!(
-                "failed to extract Docker volume archive '{}' into '{}' for volume '{vol}' (exit {}): {}; \
-                 refusing to continue with an empty database/application volume",
-                tar_path.display(),
-                data_dir.display(),
-                out.status_code,
-                out.stderr.trim()
-            );
+        // Staging dir was renamed into `data_dir`; disarm guard (drop checks `.exists()`).
+        drop(staging_guard);
+
+        // Immediately reclaim each `.tar` archive once promoted into `_data` when
+        // `--cleanup-archives` is enabled, bounding peak extra disk usage to a single volume.
+        if cleanup_archives {
+            if let Err(err) = fs::remove_file(&tar_path) {
+                warn!(
+                    path = %tar_path.display(),
+                    error = %err,
+                    "failed to remove extracted Docker volume archive immediately (--cleanup-archives)"
+                );
+            }
         }
-        fstab_notes.push(format!(
-            "restored Docker volume '{vol}' from volume archive into {docker_root_prefix}/volumes/{vol}/_data"
-        ));
+
+        if used_busybox_fallback {
+            fstab_notes.push(format!(
+                "warning: restored Docker volume '{vol}' into {docker_root_prefix}/volumes/{vol}/_data without `--numeric-owner` \
+                 because Live ISO `tar` (BusyBox) rejected `--numeric-owner`; install GNU `tar` (`apk add tar`) or verify container UID/GID ownership"
+            ));
+        } else {
+            fstab_notes.push(format!(
+                "restored Docker volume '{vol}' from volume archive into {docker_root_prefix}/volumes/{vol}/_data"
+            ));
+        }
     }
 
     Ok(())
@@ -2356,21 +2565,27 @@ pub fn run_restore_alpine(
         };
 
         if let Some(repo_dev) = resolve_path_mount_source(runner, &opts.repo) {
-            let repo_parent_disk =
-                parent_disk_from_partition(&repo_dev).unwrap_or_else(|| repo_dev.clone());
-            let same_disk = repo_parent_disk == boot_disk_trimmed
-                || repo_parent_disk == canon_boot_str
-                || fs::canonicalize(&repo_parent_disk)
-                    .ok()
-                    .zip(fs::canonicalize(&canon_boot_str).ok())
-                    .is_some_and(|(a, b)| a == b);
-            if same_disk {
-                bail!(
-                    "refusing to write bootloader MBR to '--boot-disk {boot_disk_trimmed}': \
-                     backup repository '{}' resides on '{repo_dev}' (parent disk '{repo_parent_disk}'), \
-                     which is the same disk as --boot-disk",
-                    opts.repo
+            let mut repo_parent_disks = resolve_physical_parent_disks(&repo_dev);
+            if repo_parent_disks.is_empty() {
+                repo_parent_disks.push(
+                    parent_disk_from_partition(&repo_dev).unwrap_or_else(|| repo_dev.clone()),
                 );
+            }
+            for repo_parent_disk in &repo_parent_disks {
+                let same_disk = repo_parent_disk == boot_disk_trimmed
+                    || repo_parent_disk == &canon_boot_str
+                    || fs::canonicalize(repo_parent_disk)
+                        .ok()
+                        .zip(fs::canonicalize(&canon_boot_str).ok())
+                        .is_some_and(|(a, b)| a == b);
+                if same_disk {
+                    bail!(
+                        "refusing to write bootloader MBR to '--boot-disk {boot_disk_trimmed}': \
+                         backup repository '{}' resides on '{repo_dev}' (parent disk '{repo_parent_disk}'), \
+                         which is the same disk as --boot-disk",
+                        opts.repo
+                    );
+                }
             }
         }
         Some(canon_boot_str)
@@ -2409,7 +2624,7 @@ pub fn run_restore_alpine(
             let mut target_parent_disks: Vec<String> = Vec::new();
             for mp in ["/", "/boot"] {
                 if let Some(dev) = mount_sources.get(mp) {
-                    if let Some(parent) = parent_disk_from_partition(dev) {
+                    for parent in resolve_physical_parent_disks(dev) {
                         if !target_parent_disks.contains(&parent) {
                             target_parent_disks.push(parent);
                         }
@@ -2527,6 +2742,43 @@ pub fn run_restore_alpine(
                 snap_arch,
                 current_arch
             );
+        }
+    }
+
+    // Fail-fast bootloader prerequisite validation BEFORE both `--dry-run` return and full rootfs
+    // extraction when snapshot metadata already specifies a known bootloader kind (`grub` / `extlinux`).
+    if !opts.skip_bootloader {
+        let known_kind = system_info
+            .bootloader
+            .as_ref()
+            .map(|b| b.kind.trim().to_ascii_lowercase())
+            .is_some_and(|k| matches!(k.as_str(), "grub" | "extlinux"));
+        if known_kind {
+            let (pre_choice, _) =
+                detect_bootloader_choice(&system_info, opts, &canonical_target, &mount_uuids)?;
+            if pre_choice == BootloaderChoice::BiosGrub
+                && opts
+                    .boot_disk
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                bail!(
+                    "BIOS GRUB bootloader repair requires `--boot-disk` (e.g. `/dev/sda`); \
+                     or pass `--skip-bootloader` to install manually"
+                );
+            }
+            if pre_choice == BootloaderChoice::UefiGrub {
+                let efi_rel = resolve_efi_chroot_path(opts, &canonical_target);
+                let efi_norm = normalize_posix_path(&efi_rel);
+                if !mount_uuids.contains_key(&efi_norm) && !mount_fstypes.contains_key(&efi_norm) {
+                    bail!(
+                        "UEFI EFI System Partition '{}' is not mounted; mount your FAT32 ESP before restoring to avoid installing GRUB into the root filesystem",
+                        efi_norm
+                    );
+                }
+            }
         }
     }
 
@@ -2661,7 +2913,15 @@ pub fn run_restore_alpine(
     };
 
     // Auto-restore Docker named volume `.tar` archives when `_data` is missing or empty.
-    restore_docker_volume_archives(runner, &canonical_target, &resolved_meta_dir, &mut fstab_notes)?;
+    let vol_timeout = (opts.volume_timeout_secs > 0).then_some(opts.volume_timeout_secs);
+    restore_docker_volume_archives(
+        runner,
+        &canonical_target,
+        &resolved_meta_dir,
+        vol_timeout,
+        opts.cleanup_archives,
+        &mut fstab_notes,
+    )?;
     if opts.cleanup_archives {
         let archives_dir = join_snapshot_rel_path(&canonical_target, &resolved_meta_dir)
             .join("docker")
@@ -3033,8 +3293,11 @@ pub fn run_restore_alpine(
                         .filter(|s| !s.is_empty());
                     let is_gpt = match pttype.as_deref() {
                         Some("gpt") => true,
-                        Some(_) => false,
-                        None => detect_gpt_magic(Path::new(boot_disk)).unwrap_or(false),
+                        Some("dos" | "mbr") => false,
+                        // BusyBox `blkid` ignores `-s PTTYPE -o value` and may print `KEY=VAL`
+                        // stale whole-disk filesystem lines with exit 0; fall back to pure-Rust
+                        // LBA1/4Kn `"EFI PART"` magic inspection for anything other than exact tokens.
+                        _ => detect_gpt_magic(Path::new(boot_disk)).unwrap_or(false),
                     };
                     let mbr_bin = if is_gpt {
                         syslinux_dir.join("gptmbr.bin")
@@ -3482,6 +3745,7 @@ root=\"/dev/sda3\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -3516,6 +3780,7 @@ root=\"/dev/sda3\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -3736,6 +4001,7 @@ root=\"/dev/sda3\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -3864,6 +4130,7 @@ root=\"/dev/sda3\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -3969,6 +4236,7 @@ root=\"/dev/sda3\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -4235,6 +4503,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -4320,6 +4589,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -4700,6 +4970,7 @@ UUID=old-swap  none             swap   sw                 0 0
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -4887,6 +5158,7 @@ UUID=old-swap  none             swap   sw                 0 0
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -4910,14 +5182,14 @@ UUID=old-swap  none             swap   sw                 0 0
             "expected extlinux ext4 incompatibility warning: {:?}",
             summary.fstab_notes
         );
-        // Verify tar was called for pg_data with --numeric-owner and 1800s timeout and NOT for redis_data, and final sync ran
+        // Verify tar was called for pg_data with --numeric-owner and default unbounded timeout (0 -> None) and NOT for redis_data, and final sync ran
         let calls = inner.calls();
         assert!(calls.iter().any(|c| {
             c.program == "tar"
                 && c.args.first().map(String::as_str) == Some("--numeric-owner")
                 && c.args.get(1).map(String::as_str) == Some("-xpf")
                 && c.args.iter().any(|a| a.contains("pg_data.tar"))
-                && c.timeout_secs == Some(1800)
+                && c.timeout_secs.is_none()
         }));
         assert!(calls
             .iter()
@@ -4950,10 +5222,27 @@ UUID=old-swap  none             swap   sw                 0 0
             &fail_mock,
             &fail_target,
             "/var/backups/alpine-vault/meta",
+            Some(3600),
+            false,
             &mut notes,
         )
         .unwrap_err();
         assert!(tar_err.to_string().contains("failed to extract Docker volume archive"));
+        assert_eq!(fail_mock.calls()[0].timeout_secs, Some(3600));
+        // Failed extraction MUST NOT leave `_data` or `_data.alpine-vault-extract` behind,
+        // so a subsequent retry re-extracts instead of silently skipping a half-extracted volume!
+        assert!(
+            !fail_target
+                .join("var/lib/docker/volumes/pg_data/_data")
+                .exists(),
+            "failed tar extraction must not create partial `_data` dir"
+        );
+        assert!(
+            !fail_target
+                .join("var/lib/docker/volumes/pg_data/_data.alpine-vault-extract")
+                .exists(),
+            "failed tar extraction must clean up staging directory"
+        );
 
         // Also verify fail-fast on Restic wrong password during metadata discovery (only 1 restic call!)
         let auth_mock = MockRunner::new();
@@ -5158,6 +5447,7 @@ UUID=old-swap-c  none  swap  sw           0 0
             cleanup_archives: true,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 1800,
             dry_run: false,
             yes: true,
         };
@@ -5223,6 +5513,7 @@ UUID=old-swap-c  none  swap  sw           0 0
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: true,
         };
@@ -5246,6 +5537,164 @@ UUID=old-swap-c  none  swap  sw           0 0
         assert!(
             rel_err.to_string().contains("same disk as --boot-disk"),
             "relative --repo must not bypass repo-disk protection: {rel_err}"
+        );
+    }
+
+    #[test]
+    fn test_busybox_tar_fallback_findmnt_hex_unescape_and_sys_block_slaves() {
+        // 1. findmnt -r hex escape decoding (\x20 space)
+        assert_eq!(
+            unescape_findmnt_raw_field("/mnt/target/my\\x20data"),
+            "/mnt/target/my data"
+        );
+        let parsed = parse_findmnt_pairs(
+            "/mnt/target uuid-root\n/mnt/target/my\\x20data uuid-data\n",
+            "/mnt/target",
+        );
+        assert_eq!(parsed.get("/").map(String::as_str), Some("uuid-root"));
+        assert_eq!(parsed.get("/my data").map(String::as_str), Some("uuid-data"));
+
+        // 2. Stacked LVM -> LUKS -> partition resolution via sysfs slaves
+        let sys_tmp = tempfile::tempdir().unwrap();
+        // dm-1 (LVM LV) -> dm-0 (LUKS) -> nvme0n1p2 -> /dev/nvme0n1
+        fs::create_dir_all(sys_tmp.path().join("dm-1/slaves/dm-0")).unwrap();
+        fs::create_dir_all(sys_tmp.path().join("dm-0/slaves/nvme0n1p2")).unwrap();
+        let disks = resolve_sys_block_slaves_at(sys_tmp.path(), "dm-1");
+        assert_eq!(disks, vec!["/dev/nvme0n1".to_string()]);
+
+        // 3. BusyBox tar rejecting `--numeric-owner` falls back cleanly to `tar -xpf`
+        let target_tmp = tempfile::tempdir().unwrap();
+        let meta_dir = target_tmp.path().join("var/backups/alpine-vault/meta");
+        let archives_dir = meta_dir.join("docker/volume_archives");
+        fs::create_dir_all(&archives_dir).unwrap();
+        fs::write(archives_dir.join("pg_data.tar"), b"fake-tar-bytes").unwrap();
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-22T00:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: crate::config::BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["pg_data".into()],
+            bind_mount_sources: vec![],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+        fs::write(
+            meta_dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response(
+            "tar",
+            CommandOutput::err(1, "tar: unrecognized option: numeric-owner\nBusyBox v1.36.1"),
+        );
+        mock.push_response("tar", CommandOutput::ok(""));
+
+        let mut notes = Vec::new();
+        restore_docker_volume_archives(
+            &mock,
+            target_tmp.path(),
+            "/var/backups/alpine-vault/meta",
+            None,
+            true,
+            &mut notes,
+        )
+        .expect("BusyBox tar fallback should succeed");
+
+        // Verify per-volume cleanup deleted pg_data.tar immediately after promotion
+        assert!(
+            !archives_dir.join("pg_data.tar").exists(),
+            "pg_data.tar must be deleted immediately when cleanup_archives=true"
+        );
+        // Verify is_tar_numeric_owner_unsupported rejects unrelated errors (requires both flag + option error)
+        assert!(is_tar_numeric_owner_unsupported(
+            "tar: unrecognized option: numeric-owner"
+        ));
+        assert!(!is_tar_numeric_owner_unsupported("tar: invalid option -- 'Z'"));
+        assert!(!is_tar_numeric_owner_unsupported(
+            "tar: /path/with-numeric-owner.tar: short read"
+        ));
+
+        let tar_calls = mock.calls();
+        assert_eq!(tar_calls.len(), 2);
+        assert_eq!(tar_calls[0].args[0], "--numeric-owner");
+        assert_eq!(tar_calls[1].args[0], "-xpf");
+        assert!(
+            notes.iter().any(|n| n.contains("BusyBox") && n.contains("apk add tar")),
+            "expected BusyBox fallback warning note, got: {notes:?}"
+        );
+
+        // 4. UEFI GRUB snapshot with unmounted ESP fails fast even in `--dry-run` (BEFORE rootfs restore)
+        let dry_dir = tempfile::tempdir().unwrap();
+        let dry_target = dry_dir.path().join("target");
+        fs::create_dir_all(&dry_target).unwrap();
+        let dry_pw = dry_dir.path().join("restic.key");
+        fs::write(&dry_pw, "pw\n").unwrap();
+        let dry_canon = fs::canonicalize(&dry_target).unwrap();
+        let dry_match = path_for_mount_match(&dry_canon);
+
+        let dry_inner = MockRunner::new();
+        dry_inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        dry_inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!("{dry_match} uuid-root\n")),
+        );
+        dry_inner.push_response(
+            "findmnt -rno TARGET,SOURCE",
+            CommandOutput::ok(format!("{dry_match} /dev/sda2\n")),
+        );
+        dry_inner.push_response(
+            "findmnt -rno TARGET,FSTYPE",
+            CommandOutput::ok(format!("{dry_match} ext4\n")),
+        );
+        let dry_runner = RestoreMetaMockRunner {
+            inner: dry_inner,
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine-uefi".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: Some(BootloaderInfo {
+                    firmware: "uefi".into(),
+                    kind: "grub".into(),
+                }),
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+        let dry_opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: dry_pw.to_string_lossy().into_owned(),
+            target: dry_target,
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: None,
+            efi_dir: None,
+            skip_bootloader: false,
+            comment_unmatched_fstab: false,
+            cleanup_archives: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
+            volume_timeout_secs: 0,
+            dry_run: true,
+            yes: false,
+        };
+        let esp_err = run_restore_alpine(&dry_runner, &dry_opts)
+            .expect_err("UEFI GRUB dry-run without mounted ESP must fail fast")
+            .to_string();
+        assert!(
+            esp_err.contains("UEFI EFI System Partition") && esp_err.contains("not mounted"),
+            "unexpected ESP preflight error: {esp_err}"
         );
     }
 }

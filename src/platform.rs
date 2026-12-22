@@ -228,31 +228,62 @@ fn is_local_disk_fstype(fstype: &str) -> bool {
     )
 }
 
-/// Parses Linux `/proc/self/status` content and returns `Some(effective_uid == 0)`
+/// Parses Linux `/proc/self/status` content and returns the effective UID (`Some(euid)`)
 /// from the `Uid:\t<real>\t<effective>\t<saved>\t<fs>` line (zero `unsafe`, zero `libc`).
-pub fn is_linux_effective_root_from_status(proc_self_status: &str) -> Option<bool> {
+pub fn linux_effective_uid_from_status(proc_self_status: &str) -> Option<u32> {
     for line in proc_self_status.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
             let eff = rest.split_whitespace().nth(1)?;
-            let uid = eff.parse::<u32>().ok()?;
-            return Some(uid == 0);
+            return eff.parse::<u32>().ok();
         }
     }
     None
 }
 
-/// Returns `Some(true)` if the current Linux process has effective UID 0, `Some(false)` if
-/// non-root on Linux, or `None` on non-Linux platforms (or if `/proc/self/status` is unreadable).
-pub fn is_current_user_root() -> Option<bool> {
+/// Parses Linux `/proc/self/status` content and returns `Some(effective_uid == 0)`
+/// from the `Uid:\t<real>\t<effective>\t<saved>\t<fs>` line (zero `unsafe`, zero `libc`).
+pub fn is_linux_effective_root_from_status(proc_self_status: &str) -> Option<bool> {
+    linux_effective_uid_from_status(proc_self_status).map(|uid| uid == 0)
+}
+
+/// Returns the current process's effective UID on Unix platforms (zero `unsafe`, zero `libc`):
+/// - Linux: parsed directly from `/proc/self/status`.
+/// - macOS / other Unix: queried once via `/usr/bin/id -u` (falling back to `id -u`) and cached.
+/// - Non-Unix: returns `None`.
+pub fn current_effective_uid() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
         let content = std::fs::read_to_string("/proc/self/status").ok()?;
-        is_linux_effective_root_from_status(&content)
+        linux_effective_uid_from_status(&content)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::process::Command;
+        use std::sync::OnceLock;
+        static CACHED_EUID: OnceLock<Option<u32>> = OnceLock::new();
+        *CACHED_EUID.get_or_init(|| {
+            for bin in ["/usr/bin/id", "id"] {
+                if let Ok(out) = Command::new(bin).arg("-u").output() {
+                    if out.status.success() {
+                        if let Ok(uid) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                            return Some(uid);
+                        }
+                    }
+                }
+            }
+            None
+        })
+    }
+    #[cfg(not(unix))]
     {
         None
     }
+}
+
+/// Returns `Some(true)` if the current Unix process has effective UID 0, `Some(false)` if
+/// non-root on Unix, or `None` on non-Unix platforms (or if effective UID cannot be determined).
+pub fn is_current_user_root() -> Option<bool> {
+    current_effective_uid().map(|uid| uid == 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

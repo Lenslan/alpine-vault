@@ -26,6 +26,61 @@ fn is_lock_contended(err: &io::Error) -> bool {
     err.raw_os_error().is_some() && err.raw_os_error() == contended.raw_os_error()
 }
 
+fn ensure_safe_fallback_lock_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(sym_meta) = fs::symlink_metadata(dir) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use fallback lock directory '{}' because it is a symbolic link",
+                    dir.display()
+                ),
+            ));
+        }
+        if !sym_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "fallback lock directory '{}' exists and is not a directory",
+                    dir.display()
+                ),
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to use fallback lock directory '{}' because it is a symbolic link",
+                    dir.display()
+                ),
+            ));
+        }
+        if let Some(my_uid) = crate::platform::current_effective_uid() {
+            if meta.uid() != my_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to use fallback lock directory '{}' owned by UID {} (expected UID {})",
+                        dir.display(),
+                        meta.uid(),
+                        my_uid
+                    ),
+                ));
+            }
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
 fn try_acquire_at(path: &Path) -> std::result::Result<FileLock, LockAttemptError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -33,13 +88,26 @@ fn try_acquire_at(path: &Path) -> std::result::Result<FileLock, LockAttemptError
         }
     }
 
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(LockAttemptError::Io)?;
+    if let Ok(sym_meta) = fs::symlink_metadata(path) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(LockAttemptError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to open lock file '{}' because it is a symbolic link",
+                    path.display()
+                ),
+            )));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path).map_err(LockAttemptError::Io)?;
 
     match file.try_lock_exclusive() {
         Ok(()) => Ok(FileLock {
@@ -88,6 +156,15 @@ where
                 error = %primary_err,
                 "failed to open primary lock path, falling back"
             );
+            if let Some(fb_parent) = fallback.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Err(dir_err) = ensure_safe_fallback_lock_dir(fb_parent) {
+                    return Err(anyhow!(
+                        "failed to acquire lock at primary '{}' ({primary_err}) and fallback '{}' ({dir_err})",
+                        primary.display(),
+                        fallback.display()
+                    ));
+                }
+            }
             match try_acquire(fallback) {
                 Ok(lock) => Ok(lock),
                 Err(LockAttemptError::Contended(p)) => {
@@ -138,21 +215,39 @@ pub fn is_shutdown_requested() -> bool {
     GLOBAL_FLAG.get().is_some_and(ShutdownFlag::is_requested)
 }
 
-/// Thread-safe cooperative cancellation flag driven by OS signals (SIGINT/SIGTERM).
+/// Returns `true` if an immediate emergency abort (e.g. FUSE mount loss in `direct-cloud` mode)
+/// has been requested, signaling child runners to skip graceful SIGTERM wait and SIGKILL immediately.
+pub fn is_immediate_shutdown_requested() -> bool {
+    GLOBAL_FLAG
+        .get()
+        .is_some_and(ShutdownFlag::is_immediate_requested)
+}
+
+/// Thread-safe cooperative cancellation flag driven by OS signals (SIGINT/SIGTERM)
+/// and emergency mount-loss abort triggers.
 #[derive(Debug, Clone, Default)]
-pub struct ShutdownFlag(Arc<AtomicBool>);
+pub struct ShutdownFlag(Arc<AtomicBool>, Arc<AtomicBool>);
 
 impl ShutdownFlag {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)))
     }
 
     pub fn request(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
 
+    pub fn request_immediate(&self) {
+        self.1.store(true, Ordering::SeqCst);
+        self.0.store(true, Ordering::SeqCst);
+    }
+
     pub fn is_requested(&self) -> bool {
         self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn is_immediate_requested(&self) -> bool {
+        self.1.load(Ordering::SeqCst)
     }
 
     /// Installs a process-wide Ctrl-C / termination signal handler wired to a shared
@@ -419,5 +514,21 @@ mod tests {
         let f2 = ShutdownFlag::install_signal_handler().expect("second install");
         assert!(Arc::ptr_eq(&f1.0, &f2.0));
         assert!(!is_shutdown_requested());
+    }
+
+    #[test]
+    fn test_shutdown_flag_immediate_sets_both_requested_and_immediate() {
+        let flag = ShutdownFlag::new();
+        let cloned = flag.clone();
+        assert!(!flag.is_requested());
+        assert!(!flag.is_immediate_requested());
+
+        flag.request();
+        assert!(flag.is_requested());
+        assert!(!flag.is_immediate_requested());
+
+        flag.request_immediate();
+        assert!(cloned.is_requested());
+        assert!(cloned.is_immediate_requested());
     }
 }

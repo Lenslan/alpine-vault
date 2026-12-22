@@ -35,6 +35,7 @@ pub struct MacOsRestoreOptions {
     pub dry_run: bool,
     pub helper_image: String,
     pub overwrite_volumes: bool,
+    pub volume_timeout_secs: u64,
     pub extra_includes: Vec<String>,
 }
 
@@ -1231,6 +1232,8 @@ fn cleanup_newly_created_volume(runner: &dyn CommandRunner, vol: &str) {
     );
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn import_named_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
@@ -1239,6 +1242,31 @@ fn import_named_volumes(
     docker_root_dir: &str,
     helper_image: &str,
     overwrite_volumes: bool,
+) -> Result<VolumeImportResult> {
+    import_named_volumes_with_options(
+        runner,
+        volumes,
+        meta_dest,
+        fs_root,
+        docker_root_dir,
+        helper_image,
+        overwrite_volumes,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_named_volumes_with_options(
+    runner: &dyn CommandRunner,
+    volumes: &[String],
+    meta_dest: &Path,
+    fs_root: &Path,
+    docker_root_dir: &str,
+    helper_image: &str,
+    overwrite_volumes: bool,
+    cleanup_archives: bool,
+    volume_timeout_secs: Option<u64>,
 ) -> Result<VolumeImportResult> {
     if volumes.is_empty() {
         return Ok(VolumeImportResult {
@@ -1442,7 +1470,7 @@ fn import_named_volumes(
             if volume_exists && overwrite_volumes {
                 let verify_container = format!("alpine-vault-vol-chk-{pid}-{idx}");
                 let tar_in_container = format!("/src/{tar_name}");
-                let verify_spec = CommandSpec::new("docker")
+                let mut verify_spec = CommandSpec::new("docker")
                     .args([
                         "run",
                         "--rm",
@@ -1457,8 +1485,10 @@ fn import_named_volumes(
                         "_",
                         &tar_in_container,
                     ])
-                    .max_stdout_bytes(64 * 1024)
-                    .timeout_secs(1800);
+                    .max_stdout_bytes(64 * 1024);
+                if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
+                    verify_spec = verify_spec.timeout_secs(secs);
+                }
                 let verify_out = match runner.run(&verify_spec) {
                     Ok(out) => out,
                     Err(err) => {
@@ -1479,47 +1509,48 @@ fn import_named_volumes(
                     );
                 }
             }
-            let spec = if volume_exists && overwrite_volumes {
+            let mut spec = if volume_exists && overwrite_volumes {
+                // Use POSIX/BusyBox-compatible `find` (Alpine BusyBox `find` supports `-maxdepth`
+                // and `! -path` + `-exec rm -rf -- {} +`, whereas `-mindepth` is unsupported).
                 let cmd_str = format!(
-                    "rm -rf /dst/* /dst/.[!.]* /dst/..?* && tar -xpf /src/{tar_name} -C /dst"
+                    "find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {{}} + && tar -xpf /src/{tar_name} -C /dst"
                 );
-                CommandSpec::new("docker")
-                    .args([
-                        "run",
-                        "--rm",
-                        "--name",
-                        &container_name,
-                        "-v",
-                        &dst_mount,
-                        "-v",
-                        &src_mount,
-                        helper,
-                        "sh",
-                        "-c",
-                        &cmd_str,
-                    ])
-                    .timeout_secs(1800)
+                CommandSpec::new("docker").args([
+                    "run",
+                    "--rm",
+                    "--name",
+                    &container_name,
+                    "-v",
+                    &dst_mount,
+                    "-v",
+                    &src_mount,
+                    helper,
+                    "sh",
+                    "-c",
+                    &cmd_str,
+                ])
             } else {
                 let tar_in_container = format!("/src/{tar_name}");
-                CommandSpec::new("docker")
-                    .args([
-                        "run",
-                        "--rm",
-                        "--name",
-                        &container_name,
-                        "-v",
-                        &dst_mount,
-                        "-v",
-                        &src_mount,
-                        helper,
-                        "tar",
-                        "-xpf",
-                        &tar_in_container,
-                        "-C",
-                        "/dst",
-                    ])
-                    .timeout_secs(1800)
+                CommandSpec::new("docker").args([
+                    "run",
+                    "--rm",
+                    "--name",
+                    &container_name,
+                    "-v",
+                    &dst_mount,
+                    "-v",
+                    &src_mount,
+                    helper,
+                    "tar",
+                    "-xpf",
+                    &tar_in_container,
+                    "-C",
+                    "/dst",
+                ])
             };
+            if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
+                spec = spec.timeout_secs(secs);
+            }
             let out = match runner.run(&spec) {
                 Ok(out) => out,
                 Err(err) => {
@@ -1543,29 +1574,39 @@ fn import_named_volumes(
                     out.stderr.trim()
                 );
             }
+            if cleanup_archives {
+                if let Err(err) = fs::remove_file(&tar_path) {
+                    warn!(
+                        path = %tar_path.display(),
+                        error = %err,
+                        "failed to remove imported Docker volume archive immediately (--cleanup-archives)"
+                    );
+                }
+            }
             result.imported.push(vol.to_string());
         } else if let Some(src_data_str) = fallback_src_dir {
             let copy_cmd = if volume_exists && overwrite_volumes {
-                "rm -rf /dst/* /dst/.[!.]* /dst/..?* && cp -a /src/. /dst/"
+                "find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} + && cp -a /src/. /dst/"
             } else {
                 "cp -a /src/. /dst/"
             };
-            let spec = CommandSpec::new("docker")
-                .args([
-                    "run",
-                    "--rm",
-                    "--name",
-                    &container_name,
-                    "-v",
-                    &format!("{vol}:/dst"),
-                    "-v",
-                    &format!("{src_data_str}:/src:ro"),
-                    helper,
-                    "sh",
-                    "-c",
-                    copy_cmd,
-                ])
-                .timeout_secs(1800);
+            let mut spec = CommandSpec::new("docker").args([
+                "run",
+                "--rm",
+                "--name",
+                &container_name,
+                "-v",
+                &format!("{vol}:/dst"),
+                "-v",
+                &format!("{src_data_str}:/src:ro"),
+                helper,
+                "sh",
+                "-c",
+                copy_cmd,
+            ]);
+            if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
+                spec = spec.timeout_secs(secs);
+            }
             let out = match runner.run(&spec) {
                 Ok(out) => out,
                 Err(err) => {
@@ -1946,7 +1987,8 @@ pub fn run_restore_macos(
         }
     }
 
-    let vol_import = import_named_volumes(
+    let vol_timeout = (opts.volume_timeout_secs > 0).then_some(opts.volume_timeout_secs);
+    let vol_import = import_named_volumes_with_options(
         runner,
         &manifest.named_volumes,
         &meta_dest,
@@ -1954,6 +1996,8 @@ pub fn run_restore_macos(
         &manifest.docker_root_dir,
         &opts.helper_image,
         opts.overwrite_volumes,
+        opts.cleanup_archives,
+        vol_timeout,
     )?;
     let docker_ready = if !manifest.named_volumes.is_empty() {
         vol_import.docker_ready
@@ -2479,6 +2523,7 @@ services:
                 dry_run: true,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -2541,6 +2586,7 @@ services:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -2594,6 +2640,7 @@ services:
                 dry_run: false,
                 helper_image: "registry.local/alpine:3.20".into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec!["/data/extra".into()],
             },
         )
@@ -2705,7 +2752,8 @@ services:
             c.program == "docker"
                 && c.args.contains(&"my-mirror/alpine:3.20".to_string())
                 && c.args.iter().any(|a| {
-                    a.contains("rm -rf /dst/*") && a.contains("tar -xpf /src/pg_data.tar -C /dst")
+                    a.contains("find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} +")
+                        && a.contains("tar -xpf /src/pg_data.tar -C /dst")
                 })
         }));
     }
@@ -2971,6 +3019,7 @@ services:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -3079,6 +3128,7 @@ services:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -3177,6 +3227,7 @@ services:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -3257,6 +3308,7 @@ services:
                     dry_run: false,
                     helper_image: DEFAULT_HELPER_IMAGE.into(),
                     overwrite_volumes: false,
+                    volume_timeout_secs: 0,
                     extra_includes: vec![],
                 },
             )
@@ -3725,6 +3777,7 @@ networks:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -3865,6 +3918,7 @@ networks:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -4057,6 +4111,7 @@ networks:
                 dry_run: false,
                 helper_image: DEFAULT_HELPER_IMAGE.into(),
                 overwrite_volumes: false,
+                volume_timeout_secs: 0,
                 extra_includes: vec![],
             },
         )
@@ -4129,7 +4184,7 @@ networks:
         assert!(precheck.args.contains(&"_".to_string()));
         assert!(precheck.args.contains(&"/src/pg_data.tar".to_string()));
         assert_eq!(precheck.max_stdout_bytes, Some(64 * 1024));
-        assert_eq!(precheck.timeout_secs, Some(1800));
+        assert_eq!(precheck.timeout_secs, None);
 
         let extract_call = calls
             .iter()
@@ -4139,12 +4194,65 @@ networks:
                     && c.args.iter().any(|a| a.contains("tar -xpf /src/pg_data.tar -C /dst"))
             })
             .expect("expected tar extraction docker run call");
-        assert_eq!(extract_call.timeout_secs, Some(1800));
+        assert_eq!(extract_call.timeout_secs, None);
 
         // Also verify validate_docker_bind_host_dir rejects ':' in volume archive dir
         let err = validate_docker_bind_host_dir("/Users/alice/restore:2026/meta", "volume archive directory")
             .unwrap_err();
         assert!(err.to_string().contains("volume archive directory"));
         assert!(err.to_string().contains("':'"));
+    }
+
+    #[test]
+    fn test_cleanup_archives_deletes_each_tar_immediately_after_successful_volume_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::create_dir_all(&fs_root).unwrap();
+        let tar1 = archive_dir.join("vol_one.tar");
+        let tar2 = archive_dir.join("vol_two.tar");
+        fs::write(&tar1, b"tar-one").unwrap();
+        fs::write(&tar2, b"tar-two").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("ok"));
+        mock.push_response("docker volume inspect vol_one", CommandOutput::err(1, "no such volume"));
+        mock.push_response("docker volume inspect vol_two", CommandOutput::err(1, "no such volume"));
+        mock.push_response("docker image inspect alpine:latest", CommandOutput::ok("[]"));
+        mock.push_response("docker volume create vol_one", CommandOutput::ok("vol_one"));
+        // vol_one succeeds, vol_two fails -> tar1 MUST already have been removed while tar2 stays!
+        mock.push_response("docker", CommandOutput::ok("")); // vol_one import
+        mock.push_response("docker volume create vol_two", CommandOutput::ok("vol_two"));
+        mock.push_response("docker", CommandOutput::err(1, "simulated vol_two import failure"));
+
+        let err = import_named_volumes_with_options(
+            &mock,
+            &["vol_one".to_string(), "vol_two".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            false,
+            true,
+            Some(3600),
+        )
+        .expect_err("vol_two failure should propagate");
+        assert!(err.to_string().contains("vol_two"));
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("run") && c.timeout_secs == Some(3600)),
+            "explicit volume_timeout_secs must propagate to docker run"
+        );
+        assert!(
+            !tar1.exists(),
+            "vol_one.tar must be deleted immediately after vol_one succeeds when cleanup_archives=true"
+        );
+        assert!(
+            tar2.exists(),
+            "vol_two.tar must NOT be deleted when vol_two import fails"
+        );
     }
 }

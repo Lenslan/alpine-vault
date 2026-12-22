@@ -196,6 +196,10 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub gomaxprocs: u32,
     #[serde(default)]
+    pub gogc: u32,
+    #[serde(default)]
+    pub gomemlimit: String,
+    #[serde(default)]
     pub retention: RetentionConfig,
 }
 
@@ -526,12 +530,60 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
     let (cfg, mut report) = parse_and_validate_str(&raw, os, true);
     #[cfg(unix)]
     if let Some(ref parsed) = cfg {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+            if sym_meta.file_type().is_symlink() {
+                report.push_warn(
+                    "config_file",
+                    format!(
+                        "config file '{}' is a symbolic link; prefer a regular file owned by the executing user",
+                        path.display()
+                    ),
+                    Some(format!(
+                        "Replace symlink '{}' with a regular file owned by the executing user (mode 0600).",
+                        path.display()
+                    )),
+                );
+            }
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(parent_meta) = std::fs::metadata(parent) {
+                let pmode = parent_meta.permissions().mode();
+                if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+                    report.push_error(
+                        "config_file",
+                        format!(
+                            "parent directory '{}' of config file is world-writable without sticky bit (mode {:04o}), allowing local config replacement",
+                            parent.display(),
+                            pmode & 0o7777
+                        ),
+                        Some(format!("Run: chmod 700 {}", parent.display())),
+                    );
+                }
+            }
+        }
         if let Ok(meta) = std::fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode();
             let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
                 || !parsed.hooks.on_success_cmd.trim().is_empty()
                 || !parsed.hooks.on_failure_cmd.trim().is_empty();
+            if let Some(my_uid) = crate::platform::current_effective_uid() {
+                if meta.uid() != my_uid && meta.uid() != 0 {
+                    report.push_error(
+                        "config_file",
+                        format!(
+                            "config file '{}' is owned by untrusted UID {} (current effective UID is {}), allowing local privilege escalation via db_dumps/hooks",
+                            path.display(),
+                            meta.uid(),
+                            my_uid
+                        ),
+                        Some(format!(
+                            "Ensure '{}' is owned by UID {my_uid} (or root) and mode 0600.",
+                            path.display()
+                        )),
+                    );
+                }
+            }
             if (mode & 0o022) != 0 {
                 report.push_error(
                     "config_file",
@@ -944,6 +996,21 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                     ),
                 );
             }
+            for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+                if !inc.trim().is_empty() && path_is_same_or_under(inc, &cfg.cloud.mount_root) {
+                    report.push_error(
+                        format!("backup.include_paths[{idx}]"),
+                        format!(
+                            "'{inc}' must not be inside cloud.mount_root '{}' (backing up the FUSE cloud mount itself risks hung stat() calls and is always excluded at runtime)",
+                            cfg.cloud.mount_root
+                        ),
+                        Some(
+                            "Remove paths under 'cloud.mount_root' from 'backup.include_paths'."
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
         }
 
         if target_non_empty
@@ -990,7 +1057,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
     }
 }
 
-fn exclude_matches_target(target: &str, exclude: &str) -> bool {
+pub(crate) fn exclude_matches_target(target: &str, exclude: &str) -> bool {
     let norm_target = normalize_posix_path(target);
     let ex = exclude.trim();
     if norm_target.is_empty() || ex.is_empty() {
@@ -1242,6 +1309,17 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    if cfg.cloud.retry_base_delay_secs > 3600 {
+        report.push_error(
+            "cloud.retry_base_delay_secs",
+            format!(
+                "must be <= 3600 seconds (got {})",
+                cfg.cloud.retry_base_delay_secs
+            ),
+            Some("Set 'cloud.retry_base_delay_secs' to a reasonable backoff base (e.g. 5..=60).".to_string()),
+        );
+    }
+
     if cfg.cloud.io_timeout_secs < 5 {
         report.push_error(
             "cloud.io_timeout_secs",
@@ -1302,6 +1380,17 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
         );
     }
 
+    if !cfg.repository.gomemlimit.is_empty() && !is_valid_gomemlimit(&cfg.repository.gomemlimit) {
+        report.push_error(
+            "repository.gomemlimit",
+            format!(
+                "invalid Go GOMEMLIMIT value '{}'",
+                cfg.repository.gomemlimit
+            ),
+            Some("Use a positive integer with Go memory unit suffix such as '512MiB', '1GiB', or leave empty.".to_string()),
+        );
+    }
+
     if cfg.quiesce.command_timeout_secs < 10 {
         report.push_error(
             "quiesce.command_timeout_secs",
@@ -1332,6 +1421,29 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
                 cfg.quiesce.docker_stop_timeout_secs
             ),
             Some("Set 'quiesce.docker_stop_timeout_secs' to at least 5 (default: 60).".to_string()),
+        );
+    } else if cfg.quiesce.docker_stop_timeout_secs >= cfg.quiesce.command_timeout_secs {
+        report.push_warn(
+            "quiesce.docker_stop_timeout_secs",
+            format!(
+                "docker_stop_timeout_secs ({}) is >= command_timeout_secs ({}); runner timeout will automatically add +30s headroom, but raising command_timeout_secs is recommended for clarity",
+                cfg.quiesce.docker_stop_timeout_secs, cfg.quiesce.command_timeout_secs
+            ),
+            Some(format!(
+                "Set 'quiesce.command_timeout_secs' to at least {}.",
+                cfg.quiesce.docker_stop_timeout_secs.saturating_add(30)
+            )),
+        );
+    }
+
+    if cfg.quiesce.volume_export_timeout_secs > 0 && cfg.quiesce.volume_export_timeout_secs < 10 {
+        report.push_error(
+            "quiesce.volume_export_timeout_secs",
+            format!(
+                "must be 0 (no timeout) or >= 10 seconds (got {})",
+                cfg.quiesce.volume_export_timeout_secs
+            ),
+            Some("Set 'quiesce.volume_export_timeout_secs' to 0 or >= 10 (default: 1800).".to_string()),
         );
     }
 
@@ -1374,29 +1486,50 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
 
 fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     for (idx, svc) in cfg.quiesce.stop_openrc_services.iter().enumerate() {
-        if svc.trim().is_empty() {
+        let trimmed = svc.trim();
+        if trimmed.is_empty() {
             report.push_error(
                 format!("quiesce.stop_openrc_services[{idx}]"),
                 "service name must not be empty or whitespace-only",
                 Some("Remove the empty entry from 'quiesce.stop_openrc_services'.".to_string()),
             );
+        } else if trimmed.starts_with('-') {
+            report.push_error(
+                format!("quiesce.stop_openrc_services[{idx}]"),
+                format!("service name '{trimmed}' must not start with '-'"),
+                Some("Specify a valid OpenRC service name without a leading '-'.".to_string()),
+            );
         }
     }
     for (idx, svc) in cfg.quiesce.stop_brew_services.iter().enumerate() {
-        if svc.trim().is_empty() {
+        let trimmed = svc.trim();
+        if trimmed.is_empty() {
             report.push_error(
                 format!("quiesce.stop_brew_services[{idx}]"),
                 "service name must not be empty or whitespace-only",
                 Some("Remove the empty entry from 'quiesce.stop_brew_services'.".to_string()),
             );
+        } else if trimmed.starts_with('-') {
+            report.push_error(
+                format!("quiesce.stop_brew_services[{idx}]"),
+                format!("service name '{trimmed}' must not start with '-'"),
+                Some("Specify a valid Homebrew service name without a leading '-'.".to_string()),
+            );
         }
     }
     for (idx, c) in cfg.quiesce.stop_docker_containers.iter().enumerate() {
-        if c.trim().is_empty() {
+        let trimmed = c.trim();
+        if trimmed.is_empty() {
             report.push_error(
                 format!("quiesce.stop_docker_containers[{idx}]"),
                 "container name must not be empty or whitespace-only",
                 Some("Remove the empty entry from 'quiesce.stop_docker_containers'.".to_string()),
+            );
+        } else if trimmed.starts_with('-') {
+            report.push_error(
+                format!("quiesce.stop_docker_containers[{idx}]"),
+                format!("container name '{trimmed}' must not start with '-'"),
+                Some("Specify a valid Docker container name or ID without a leading '-'.".to_string()),
             );
         }
     }
@@ -1607,7 +1740,29 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
 
                     #[cfg(unix)]
                     {
-                        use std::os::unix::fs::PermissionsExt;
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        if let Ok(sym_meta) = std::fs::symlink_metadata(pw_path) {
+                            if sym_meta.file_type().is_symlink() {
+                                report.push_warn(
+                                    "repository.password_file",
+                                    format!(
+                                        "password file '{pw_str}' is a symbolic link; prefer a regular file with mode 0600"
+                                    ),
+                                    Some(format!("Replace symlink '{pw_str}' with a regular file (mode 0600).")),
+                                );
+                            }
+                        }
+                        if crate::platform::is_current_user_root() == Some(true) && meta.uid() != 0
+                        {
+                            report.push_error(
+                                "repository.password_file",
+                                format!(
+                                    "password file '{pw_str}' is owned by non-root UID {} while running as root",
+                                    meta.uid()
+                                ),
+                                Some(format!("Run: chown root:root {pw_str} && chmod 600 {pw_str}")),
+                            );
+                        }
                         let mode = meta.permissions().mode();
                         if (mode & 0o077) != 0 {
                             report.push_error(
@@ -1627,7 +1782,17 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
 
     for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
         let trimmed = inc.trim();
-        if !trimmed.is_empty() && !Path::new(trimmed).exists() {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cfg.cloud.enabled
+            && !cfg.cloud.mount_root.trim().is_empty()
+            && path_is_same_or_under(trimmed, &cfg.cloud.mount_root)
+        {
+            // Never call blocking `exists()` on FUSE cloud mount paths (already reported as Error).
+            continue;
+        }
+        if !Path::new(trimmed).exists() {
             report.push_warn(
                 format!("backup.include_paths[{idx}]"),
                 format!("path '{inc}' does not currently exist"),
@@ -1706,6 +1871,13 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
         if raw_inc.is_empty() {
             continue;
         }
+        if cfg.cloud.enabled
+            && !cfg.cloud.mount_root.trim().is_empty()
+            && path_is_same_or_under(raw_inc, &cfg.cloud.mount_root)
+        {
+            // Never canonicalize paths under FUSE cloud mount_root on the main thread.
+            continue;
+        }
         let canon_inc = canonicalize_best_effort(raw_inc);
         let check_targets = [
             ("repository.local_repo", raw_local, canon_local.as_str()),
@@ -1743,6 +1915,19 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
         return None;
     }
     s.parse::<u64>().ok()
+}
+
+/// Validates Go `GOMEMLIMIT` syntax (`<positive_int>[B|KiB|MiB|GiB|TiB]`, e.g. `"512MiB"`, `"2GiB"`).
+pub fn is_valid_gomemlimit(s: &str) -> bool {
+    if s.is_empty() || s != s.trim() {
+        return false;
+    }
+    for suffix in ["KiB", "MiB", "GiB", "TiB", "B"] {
+        if let Some(num) = s.strip_suffix(suffix) {
+            return parse_ascii_u64(num).is_some_and(|n| n >= 1);
+        }
+    }
+    parse_ascii_u64(s).is_some_and(|n| n >= 1)
 }
 
 /// Validates Restic `--read-data-subset` syntax:
@@ -1841,6 +2026,8 @@ host_id = ""                              # Optional stable Restic --host identi
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
+gogc = 0                                  # Optional Go GOGC target percentage passed to Restic (0 = default 100; e.g. 20 on low-RAM hosts)
+gomemlimit = ""                           # Optional Go GOMEMLIMIT soft cap passed to Restic (e.g. "512MiB", "1GiB"; empty = unset)
 
 [repository.retention]
 keep_last = 4
@@ -1924,6 +2111,8 @@ host_id = ""                              # Optional stable Restic --host identi
 retention_tag = ""                        # Optional custom Restic --tag isolating `forget --prune` when multiple configs share a repo (empty = "alpine-vault")
 restic_timeout_secs = 0                   # Optional hard timeout for Restic commands in seconds (0 = no timeout, or >= 60)
 gomaxprocs = 0                            # Optional GOMAXPROCS cap passed to Restic (0 = Restic default, all CPUs)
+gogc = 0                                  # Optional Go GOGC target percentage passed to Restic (0 = default 100; e.g. 20 on low-RAM hosts)
+gomemlimit = ""                           # Optional Go GOMEMLIMIT soft cap passed to Restic (e.g. "512MiB", "1GiB"; empty = unset)
 
 [repository.retention]
 keep_last = 4
@@ -3320,6 +3509,84 @@ output_filename = "mysql.sql"
                 .any(|d| d.field == "backup.extra_excludes[5]"),
             "unrelated relative exclude should not error:\n{}",
             report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_validates_gomemlimit_volume_timeout_retry_delay_and_leading_dash_services() {
+        assert!(is_valid_gomemlimit("512MiB"));
+        assert!(is_valid_gomemlimit("2GiB"));
+        assert!(is_valid_gomemlimit("1048576B"));
+        assert!(is_valid_gomemlimit("1000000"));
+        assert!(!is_valid_gomemlimit(""));
+        assert!(!is_valid_gomemlimit("0MiB"));
+        assert!(!is_valid_gomemlimit("512MB"));
+        assert!(!is_valid_gomemlimit(" 512MiB"));
+
+        let bad_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+gomemlimit = "512MB"
+
+[cloud]
+enabled = false
+retry_base_delay_secs = 9999
+
+[quiesce]
+stop_openrc_services = ["-evil"]
+stop_brew_services = ["--flag"]
+stop_docker_containers = ["-bad"]
+volume_export_timeout_secs = 3
+"#;
+        let (_, report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        for field in [
+            "repository.gomemlimit",
+            "cloud.retry_base_delay_secs",
+            "quiesce.stop_openrc_services[0]",
+            "quiesce.stop_brew_services[0]",
+            "quiesce.stop_docker_containers[0]",
+            "quiesce.volume_export_timeout_secs",
+        ] {
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error && d.field == field),
+                "expected error on {field}, got:\n{}",
+                report.format_human()
+            );
+        }
+
+        // include_paths inside cloud.mount_root must be rejected without touching FUSE
+        let cloud_inc_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/mnt/clouddrive/BaiduNetdisk/docs"]
+
+[repository]
+local_repo = "/var/backups/repo"
+meta_dir = "/var/backups/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+"#;
+        let (_, cloud_report) = parse_and_validate_str(cloud_inc_toml, TargetOs::Alpine, false);
+        assert!(
+            cloud_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Error
+                    && d.field == "backup.include_paths[0]"
+                    && d.message.contains("cloud.mount_root")
+            }),
+            "expected error rejecting include_paths under cloud.mount_root, got:\n{}",
+            cloud_report.format_human()
         );
     }
 }

@@ -270,6 +270,10 @@ pub enum Commands {
         #[arg(long)]
         resume_uuid: Option<String>,
 
+        /// Optional per-volume timeout in seconds for Docker volume tar extraction (0 = no timeout)
+        #[arg(long, default_value_t = 0)]
+        volume_timeout_secs: u64,
+
         /// Verify snapshot metadata and target mounts without modifying the target disk
         #[arg(long)]
         dry_run: bool,
@@ -333,6 +337,10 @@ pub enum Commands {
         /// Wipe and overwrite existing Docker named volumes instead of aborting
         #[arg(long)]
         overwrite_volumes: bool,
+
+        /// Optional per-volume timeout in seconds for Docker volume import/verification (0 = no timeout)
+        #[arg(long, default_value_t = 0)]
+        volume_timeout_secs: u64,
 
         /// Additional snapshot paths to extract into `<dest>/fs` (repeatable)
         #[arg(long = "include")]
@@ -545,6 +553,7 @@ pub(crate) fn execute_with_io(
             cleanup_archives,
             cryptroot_uuid,
             resume_uuid,
+            volume_timeout_secs,
             dry_run,
             yes,
         } => {
@@ -562,6 +571,7 @@ pub(crate) fn execute_with_io(
                 cleanup_archives,
                 cryptroot_uuid,
                 resume_uuid,
+                volume_timeout_secs,
                 dry_run,
                 yes,
             };
@@ -583,6 +593,13 @@ pub(crate) fn execute_with_io(
                         message: "restore aborted: confirmation did not match 'YES'".to_string(),
                         already_printed: true,
                     });
+                }
+                // Pin `--snapshot latest` to the exact resolved snapshot ID shown to the operator
+                // during confirmation so a concurrent backup in a shared repo cannot swap it (TOCTOU).
+                if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
+                    if let Some(snap) = resolved_snap.filter(|s| !s.id.trim().is_empty()) {
+                        opts.snapshot = snap.id;
+                    }
                 }
                 opts.yes = true;
             }
@@ -606,6 +623,7 @@ pub(crate) fn execute_with_io(
             dry_run,
             helper_image,
             overwrite_volumes,
+            volume_timeout_secs,
             extra_includes,
         } => {
             let opts = MacOsRestoreOptions {
@@ -622,6 +640,7 @@ pub(crate) fn execute_with_io(
                 dry_run,
                 helper_image,
                 overwrite_volumes,
+                volume_timeout_secs,
                 extra_includes,
             };
             let summary = restore_macos::run_restore_macos(runner, &opts)?;
@@ -1323,6 +1342,7 @@ mod tests {
                 cleanup_archives,
                 cryptroot_uuid,
                 resume_uuid,
+                volume_timeout_secs,
                 dry_run,
                 yes,
             } => {
@@ -1339,6 +1359,7 @@ mod tests {
                 assert!(cleanup_archives);
                 assert_eq!(cryptroot_uuid.as_deref(), Some("luks-1111"));
                 assert_eq!(resume_uuid.as_deref(), Some("swap-2222"));
+                assert_eq!(volume_timeout_secs, 0);
                 assert!(dry_run);
                 assert!(yes);
             }
@@ -1427,6 +1448,7 @@ mod tests {
                 dry_run,
                 helper_image,
                 overwrite_volumes,
+                volume_timeout_secs,
                 extra_includes,
             } => {
                 assert_eq!(repo, "/Volumes/CloudDrive/repo");
@@ -1442,6 +1464,7 @@ mod tests {
                 assert!(dry_run);
                 assert_eq!(helper_image, "registry.local/alpine:3.20");
                 assert!(overwrite_volumes);
+                assert_eq!(volume_timeout_secs, 0);
                 assert_eq!(
                     extra_includes,
                     vec!["/srv/extra".to_string(), "/opt/tools".to_string()]
@@ -1664,6 +1687,7 @@ enabled = false
             cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
+            volume_timeout_secs: 0,
             dry_run: false,
             yes: false,
         };

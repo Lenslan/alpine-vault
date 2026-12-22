@@ -161,12 +161,22 @@ pub trait CommandRunner: Send + Sync {
     }
 
     fn which(&self, program: &str) -> bool {
-        let probe = if cfg!(windows) {
-            CommandSpec::new("where").arg(program).timeout_secs(15)
-        } else {
-            CommandSpec::new("which").arg(program).timeout_secs(15)
-        };
-        self.run(&probe).map(|o| o.success()).unwrap_or(false)
+        if cfg!(windows) {
+            let probe = CommandSpec::new("where").arg(program).timeout_secs(15);
+            return self.run(&probe).map(|o| o.success()).unwrap_or(false);
+        }
+        let probe = CommandSpec::new("which").arg(program).timeout_secs(15);
+        match self.run(&probe) {
+            Ok(out) => out.success(),
+            Err(_) => {
+                // Minimal Linux distros (Fedora, RHEL/Rocky 9, Arch, minimal Debian) omit `which`;
+                // fall back to POSIX `sh -c 'command -v "$1" >/dev/null 2>&1' _ <program>`.
+                let fallback = CommandSpec::new("sh")
+                    .args(["-c", "command -v \"$1\" >/dev/null 2>&1", "_", program])
+                    .timeout_secs(15);
+                self.run(&fallback).map(|o| o.success()).unwrap_or(false)
+            }
+        }
     }
 }
 
@@ -232,12 +242,29 @@ fn read_line_capped<R: BufRead>(
 
 const DEFAULT_FILTERED_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
-fn matches_any_substring(line: &[u8], needles: &[String]) -> bool {
-    if needles.is_empty() {
+fn matches_priority_error_item(line: &[u8], priority_paths: &[String]) -> bool {
+    if priority_paths.is_empty() {
         return false;
     }
-    let s = String::from_utf8_lossy(line);
-    needles.iter().any(|n| !n.is_empty() && s.contains(n.as_str()))
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
+    };
+    let Some(item) = val
+        .get("item")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let norm_item = crate::platform::normalize_posix_path(item);
+    if norm_item.is_empty() {
+        return false;
+    }
+    priority_paths.iter().any(|p| {
+        let norm_p = crate::platform::normalize_posix_path(p);
+        !norm_p.is_empty() && norm_p == norm_item
+    })
 }
 
 #[derive(Default)]
@@ -257,7 +284,7 @@ impl BoundedStdoutState {
         if is_summary_json_line(line_buf) {
             append_bounded(&mut self.summary, line_buf, limit);
         } else if is_error_json_line(line_buf) {
-            if matches_any_substring(line_buf, priority_substrings) {
+            if matches_priority_error_item(line_buf, priority_substrings) {
                 append_bounded(&mut self.pinned_errors, line_buf, limit);
             } else {
                 append_bounded(&mut self.errors, line_buf, limit);
@@ -692,37 +719,67 @@ fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
     }
 }
 
+const POST_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn bounded_reap_after_kill(child: &mut Child) {
+    let deadline = Instant::now() + POST_KILL_REAP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    tracing::error!(
+                        pid = child.id(),
+                        timeout_secs = POST_KILL_REAP_TIMEOUT.as_secs(),
+                        "child process did not exit after SIGKILL within reap timeout (likely wedged in uninterruptible kernel/FUSE D-state); detaching so callers and ServiceGuard cleanup are not deadlocked"
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
     #[cfg(unix)]
     {
         let pgid = child.id();
         let neg_pgid = format!("-{pgid}");
-        send_pgid_signal("TERM", &neg_pgid);
 
         let grace_ms = grace_period_secs.map_or(5_000, |s| s.saturating_mul(1_000));
-        let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= grace_deadline {
-                        break;
+        if grace_ms > 0 {
+            send_pgid_signal("TERM", &neg_pgid);
+            let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        // Leader exited; still SIGKILL any lingering grandchildren in `-pgid`
+                        // that ignored SIGTERM (e.g. a pipeline child under `sh -ec`).
+                        send_pgid_signal("KILL", &neg_pgid);
+                        return;
                     }
-                    thread::sleep(Duration::from_millis(25));
+                    Ok(None) => {
+                        if Instant::now() >= grace_deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
 
         send_pgid_signal("KILL", &neg_pgid);
         let _ = child.kill();
-        let _ = child.wait();
+        bounded_reap_after_kill(child);
     }
     #[cfg(not(unix))]
     {
         let _ = grace_period_secs;
         let _ = child.kill();
-        let _ = child.wait();
+        bounded_reap_after_kill(child);
     }
 }
 
@@ -757,7 +814,12 @@ where
             Some(status) => return Ok(status),
             None => {
                 if !ignore_shutdown && shutdown_requested() {
-                    terminate_child(child, grace_period_secs);
+                    let effective_grace = if crate::lock::is_immediate_shutdown_requested() {
+                        Some(0)
+                    } else {
+                        grace_period_secs
+                    };
+                    terminate_child(child, effective_grace);
                     bail!("command '{program}' interrupted by termination signal");
                 }
                 let poll_interval = adaptive_poll_interval(started.elapsed());
@@ -1443,6 +1505,7 @@ mod tests {
     fn test_pipe_reader_preserves_partial_output_on_drain_timeout() {
         struct PartialThenBlockReader {
             first_chunk: Option<Vec<u8>>,
+            entered_block_tx: Option<mpsc::Sender<()>>,
             release_rx: mpsc::Receiver<()>,
         }
 
@@ -1453,6 +1516,9 @@ mod tests {
                     buf[..n].copy_from_slice(&chunk[..n]);
                     return Ok(n);
                 }
+                if let Some(tx) = self.entered_block_tx.take() {
+                    let _ = tx.send(());
+                }
                 let _ = self.release_rx.recv();
                 Ok(0)
             }
@@ -1462,11 +1528,14 @@ mod tests {
 
         // 1. Unbounded stdout preserves partial bytes on drain timeout
         let (tx1, rx1) = mpsc::channel();
+        let (ready_tx1, ready_rx1) = mpsc::channel();
         let reader1 = PartialThenBlockReader {
             first_chunk: Some(b"partial-unbounded-stdout\n".to_vec()),
+            entered_block_tx: Some(ready_tx1),
             release_rx: rx1,
         };
         let handle1 = spawn_stdout_reader(Some(reader1), None, &[], &[]);
+        ready_rx1.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial1 = join_pipe_reader_with_timeout(
             handle1,
             "test-cmd",
@@ -1481,12 +1550,15 @@ mod tests {
 
         // 2. Bounded stdout preserves summary JSON line on drain timeout
         let (tx2, rx2) = mpsc::channel();
+        let (ready_tx2, ready_rx2) = mpsc::channel();
         let summary = "{\"message_type\":\"summary\",\"snapshot_id\":\"partial99\"}\n";
         let reader2 = PartialThenBlockReader {
             first_chunk: Some(summary.as_bytes().to_vec()),
+            entered_block_tx: Some(ready_tx2),
             release_rx: rx2,
         };
         let handle2 = spawn_stdout_reader(Some(reader2), Some(1024), &[], &[]);
+        ready_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial2 = join_pipe_reader_with_timeout(
             handle2,
             "restic",
@@ -1502,11 +1574,14 @@ mod tests {
 
         // 3. Stderr pipe reader preserves partial rolling tail on drain timeout
         let (tx3, rx3) = mpsc::channel();
+        let (ready_tx3, ready_rx3) = mpsc::channel();
         let reader3 = PartialThenBlockReader {
             first_chunk: Some(b"partial-stderr-warning\n".to_vec()),
+            entered_block_tx: Some(ready_tx3),
             release_rx: rx3,
         };
         let handle3 = spawn_pipe_reader(Some(reader3), None);
+        ready_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial3 = join_pipe_reader_with_timeout(
             handle3,
             "test-cmd",
@@ -1680,5 +1755,40 @@ mod tests {
             spec.priority_stdout_substrings,
             vec!["/srv/critical-data".to_string(), "/etc".to_string()]
         );
+    }
+
+    #[test]
+    fn test_bounded_stdout_exact_item_matching_prevents_root_and_child_error_floods() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        // Flood > 64 KiB of child errors under `/srv/critical-data/...` AND under `/...`
+        for i in 0..1000 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"error\",\"during\":\"archival\",\"item\":\"/srv/critical-data/sub/child-{i:05}\",\"error\":\"permission denied\"}}\n"
+            ));
+        }
+        let top_level_error = r#"{"message_type":"error","during":"archival","item":"/srv/critical-data","error":"permission denied"}"#;
+        payload.push_str(top_level_error);
+        payload.push('\n');
+        let summary_line =
+            r#"{"message_type":"summary","total_files_processed":1000,"snapshot_id":"exact1234567890"}"#;
+        payload.push_str(summary_line);
+        payload.push('\n');
+
+        let limit = 1024;
+        // Both "/" (full-system) and "/srv/critical-data" (directories) are in priority list.
+        // Neither "/" nor "/srv/critical-data" should match child path "/srv/critical-data/sub/child-00000".
+        let priority = vec!["/".to_string(), "/srv/critical-data".to_string()];
+        let captured =
+            read_bounded_stdout_with_priority(Cursor::new(payload.as_bytes()), limit, &priority)
+                .unwrap();
+        let captured_str = String::from_utf8(captured).unwrap();
+
+        assert!(
+            captured_str.contains(top_level_error),
+            "exact top-level error must survive child-path error storm and '/' in priority list"
+        );
+        assert!(captured_str.contains(summary_line));
     }
 }

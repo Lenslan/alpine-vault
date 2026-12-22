@@ -26,8 +26,12 @@ impl QuiescedState {
 }
 
 fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> {
-    if let Some(parent) = state_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| {
+    let parent_dir = state_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent_dir != Path::new(".") {
+        std::fs::create_dir_all(parent_dir).with_context(|| {
             format!(
                 "failed to create parent directory for quiesce state file '{}'",
                 state_file.display()
@@ -40,69 +44,53 @@ fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("quiesced-services.json");
-    let tmp_name = format!(".{base_name}.{}.tmp", std::process::id());
-    let tmp_path = match state_file.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
 
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let write_res: Result<()> = (|| {
-            let mut file = opts.open(&tmp_path).with_context(|| {
-                format!(
-                    "failed to create temporary quiesce state file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(json.as_bytes()).with_context(|| {
-                format!(
-                    "failed to write temporary quiesce state file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            file.flush().with_context(|| {
-                format!(
-                    "failed to flush temporary quiesce state file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            file.sync_all().with_context(|| {
-                format!(
-                    "failed to fsync temporary quiesce state file '{}'",
-                    tmp_path.display()
-                )
-            })?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, state_file) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
+    use std::io::Write;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{base_name}."))
+        .suffix(".tmp")
+        .tempfile_in(parent_dir)
+        .with_context(|| {
             format!(
-                "failed to atomically rename quiesce state file '{}' to '{}'",
-                tmp_path.display(),
-                state_file.display()
+                "failed to create temporary quiesce state file in '{}'",
+                parent_dir.display()
             )
-        });
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
     }
+    tmp.as_file_mut()
+        .write_all(json.as_bytes())
+        .with_context(|| {
+            format!(
+                "failed to write temporary quiesce state file '{}'",
+                tmp.path().display()
+            )
+        })?;
+    tmp.as_file_mut().flush().with_context(|| {
+        format!(
+            "failed to flush temporary quiesce state file '{}'",
+            tmp.path().display()
+        )
+    })?;
+    tmp.as_file().sync_all().with_context(|| {
+        format!(
+            "failed to fsync temporary quiesce state file '{}'",
+            tmp.path().display()
+        )
+    })?;
+
+    tmp.persist(state_file).map_err(|err| {
+        anyhow::Error::new(err.error).context(format!(
+            "failed to atomically persist quiesce state file to '{}'",
+            state_file.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -398,7 +386,8 @@ struct BrewServiceEntry {
 }
 
 /// Parses `brew services list` stdout into a map of `service_name -> BrewServiceEntry`
-/// capturing both `Status` (2nd column) and optional `User` (3rd column).
+/// capturing both `Status` (2nd column) and optional `User` (3rd column, skipping any numeric
+/// exit-code token in `error <exit_code>` output from modern Homebrew).
 fn parse_brew_services_entries(stdout: &str) -> HashMap<String, BrewServiceEntry> {
     let mut entries = HashMap::new();
     for line in stdout.lines() {
@@ -409,7 +398,17 @@ fn parse_brew_services_entries(stdout: &str) -> HashMap<String, BrewServiceEntry
         if name == "Name" && status == "Status" {
             continue;
         }
-        let user = parts.next().map(ToString::to_string);
+        let mut next_tok = parts.next();
+        if status == "error"
+            && next_tok.is_some_and(|tok| {
+                !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            next_tok = parts.next();
+        }
+        let user = next_tok
+            .filter(|tok| !tok.starts_with('/') && !tok.starts_with("~/"))
+            .map(ToString::to_string);
         entries.insert(
             name.to_string(),
             BrewServiceEntry {
@@ -472,6 +471,11 @@ impl<'a> ServiceGuard<'a> {
         // 1. Docker containers
         let docker_stop_timeout = cfg.docker_stop_timeout_secs.to_string();
         for container in dedup_preserving_order(&cfg.stop_docker_containers) {
+            if container.starts_with('-') {
+                bail!(
+                    "invalid container name '{container}' in quiesce.stop_docker_containers: must not start with '-'"
+                );
+            }
             let inspect = CommandSpec::new("docker")
                 .args(["inspect", "-f", "{{.State.Running}}", &container])
                 .timeout_secs(timeout);
@@ -488,13 +492,22 @@ impl<'a> ServiceGuard<'a> {
             if inspect_out.stdout.trim() == "true" {
                 // WAL pre-write BEFORE calling stop so SIGKILL/OOM/power-loss during the
                 // stop wait window already has the service recorded for crash recovery.
-                // If stop fails, keep it in `guard` so Drop attempts clean restart/recovery.
+                // If WAL persistence fails (e.g. ENOSPC), pop and fail fast BEFORE stopping.
                 guard.stopped_docker.push(container.clone());
-                guard.persist_state();
+                if let Err(err) = guard.persist_state() {
+                    guard.stopped_docker.pop();
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to persist quiesce WAL before stopping Docker container '{container}'; refusing to stop service without crash-recovery WAL"
+                        )
+                    });
+                }
 
+                let stop_runner_timeout =
+                    timeout.max(cfg.docker_stop_timeout_secs.saturating_add(30));
                 let stop = CommandSpec::new("docker")
                     .args(["stop", "-t", &docker_stop_timeout, &container])
-                    .timeout_secs(timeout);
+                    .timeout_secs(stop_runner_timeout);
                 let stop_out = runner.run(&stop).with_context(|| {
                     format!("failed to execute docker stop for container '{container}'")
                 })?;
@@ -543,12 +556,23 @@ impl<'a> ServiceGuard<'a> {
                             // dependencies FIRST and cascaded dependents AFTER.
                             cascaded.append(&mut guard.stopped_openrc);
                             guard.stopped_openrc = cascaded;
-                            guard.persist_state();
+                            if let Err(err) = guard.persist_state() {
+                                tracing::error!(
+                                    error = %err,
+                                    "failed to persist cascaded OpenRC services to quiesce WAL (in-memory guard will still restart them)"
+                                );
+                            }
                         }
                     }
                 };
 
                 for svc in openrc_services {
+                    if svc.starts_with('-') {
+                        record_cascaded_openrc(&mut guard);
+                        bail!(
+                            "invalid OpenRC service name '{svc}' in quiesce.stop_openrc_services: must not start with '-'"
+                        );
+                    }
                     let status = CommandSpec::new("rc-service")
                         .args([&svc, "status"])
                         .timeout_secs(timeout);
@@ -570,9 +594,17 @@ impl<'a> ServiceGuard<'a> {
                                 "OpenRC service is currently starting (exit 16); treating as active and stopping"
                             );
                         }
-                        // WAL pre-write BEFORE calling stop; keep in guard on failure for Drop recovery.
+                        // WAL pre-write BEFORE calling stop; fail fast BEFORE stopping if WAL write fails.
                         guard.stopped_openrc.push(svc.clone());
-                        guard.persist_state();
+                        if let Err(err) = guard.persist_state() {
+                            guard.stopped_openrc.pop();
+                            record_cascaded_openrc(&mut guard);
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "failed to persist quiesce WAL before stopping OpenRC service '{svc}'; refusing to stop service without crash-recovery WAL"
+                                )
+                            });
+                        }
 
                         let stop = CommandSpec::new("rc-service")
                             .args([&svc, "stop"])
@@ -650,6 +682,11 @@ impl<'a> ServiceGuard<'a> {
                 let mut cached_current_user: Option<Option<String>> = None;
                 let mut cached_is_root: Option<bool> = None;
                 for svc in brew_services {
+                    if svc.starts_with('-') {
+                        bail!(
+                            "invalid Homebrew service name '{svc}' in quiesce.stop_brew_services: must not start with '-'"
+                        );
+                    }
                     match entries.get(&svc) {
                         Some(entry) if entry.status == "started" => {
                             if let Some(ref owner) = entry.user {
@@ -664,12 +701,25 @@ impl<'a> ServiceGuard<'a> {
                                         bail!(
                                             "Homebrew service '{svc}' is owned by '{owner}' and cannot be stopped by '{who}' (remove from stop_brew_services or run as '{owner}' / with root privileges)"
                                         );
+                                    } else if owner != "root" {
+                                        tracing::warn!(
+                                            service = %svc,
+                                            owner = %owner,
+                                            "running `brew services stop` as root for non-root user-owned service may fail under modern Homebrew; prefer running LaunchAgent as that user"
+                                        );
                                     }
                                 }
                             }
-                            // WAL pre-write BEFORE calling stop; keep in guard on failure for Drop recovery.
+                            // WAL pre-write BEFORE calling stop; fail fast BEFORE stopping if WAL write fails.
                             guard.stopped_brew.push(svc.clone());
-                            guard.persist_state();
+                            if let Err(err) = guard.persist_state() {
+                                guard.stopped_brew.pop();
+                                return Err(err).with_context(|| {
+                                    format!(
+                                        "failed to persist quiesce WAL before stopping Homebrew service '{svc}'; refusing to stop service without crash-recovery WAL"
+                                    )
+                                });
+                            }
 
                             let stop = CommandSpec::new("brew")
                                 .args(["services", "stop", &svc])
@@ -686,7 +736,14 @@ impl<'a> ServiceGuard<'a> {
                                 );
                             }
                         }
-                        Some(_) => {
+                        Some(entry) => {
+                            if entry.status == "error" {
+                                tracing::warn!(
+                                    service = %svc,
+                                    status = %entry.status,
+                                    "Homebrew service is in 'error' state (may be crash-looping under launchd during backup); skipping stop"
+                                );
+                            }
                             // Service exists in `brew services list` but is not started (e.g. "none"/"stopped").
                         }
                         None => {
@@ -702,9 +759,9 @@ impl<'a> ServiceGuard<'a> {
         Ok(guard)
     }
 
-    fn persist_state(&self) {
+    fn persist_state(&self) -> Result<()> {
         let Some(ref path) = self.state_file else {
-            return;
+            return Ok(());
         };
         let state = QuiescedState {
             stopped_docker: self.stopped_docker.clone(),
@@ -712,30 +769,10 @@ impl<'a> ServiceGuard<'a> {
             stopped_brew: self.stopped_brew.clone(),
             created_at: Utc::now().to_rfc3339(),
         };
-        if let Err(err) = write_quiesced_state(path, &state) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "failed to persist quiesced service state file"
-            );
-        }
+        write_quiesced_state(path, &state)
     }
 
-    pub fn stopped_docker(&self) -> &[String] {
-        &self.stopped_docker
-    }
-
-    pub fn stopped_openrc(&self) -> &[String] {
-        &self.stopped_openrc
-    }
-
-    pub fn stopped_brew(&self) -> &[String] {
-        &self.stopped_brew
-    }
-}
-
-impl Drop for ServiceGuard<'_> {
-    fn drop(&mut self) {
+    fn restart_and_update_state(&mut self) -> QuiescedState {
         let remaining = restart_services(
             self.runner,
             &self.stopped_brew,
@@ -743,6 +780,10 @@ impl Drop for ServiceGuard<'_> {
             &self.stopped_docker,
             self.command_timeout_secs,
         );
+        self.stopped_brew.clear();
+        self.stopped_openrc.clear();
+        self.stopped_docker.clear();
+
         if let Some(ref path) = self.state_file {
             if remaining.is_empty() {
                 if path.exists() {
@@ -771,7 +812,76 @@ impl Drop for ServiceGuard<'_> {
                 }
             }
         }
+        remaining
     }
+
+    /// Explicitly restarts all quiesced services in strict reverse order, updates/removes the WAL
+    /// state file, disarms `Drop`, and returns `Err(...)` directly in-memory if any service failed
+    /// to restart (even if writing the WAL file failed with ENOSPC).
+    pub fn resume(mut self) -> Result<()> {
+        let remaining = self.restart_and_update_state();
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            let state_hint = self
+                .state_file
+                .as_ref()
+                .map(|p| format!(" (retained state at '{}')", p.display()))
+                .unwrap_or_default();
+            bail!(
+                "one or more quiesced services failed to restart after backup{state_hint}: docker={:?} openrc={:?} brew={:?}; run 'alpine-vault recover-services' or restart them immediately!",
+                remaining.stopped_docker,
+                remaining.stopped_openrc,
+                remaining.stopped_brew
+            );
+        }
+    }
+
+    pub fn stopped_docker(&self) -> &[String] {
+        &self.stopped_docker
+    }
+
+    pub fn stopped_openrc(&self) -> &[String] {
+        &self.stopped_openrc
+    }
+
+    pub fn stopped_brew(&self) -> &[String] {
+        &self.stopped_brew
+    }
+}
+
+impl Drop for ServiceGuard<'_> {
+    fn drop(&mut self) {
+        if self.stopped_brew.is_empty()
+            && self.stopped_openrc.is_empty()
+            && self.stopped_docker.is_empty()
+        {
+            return;
+        }
+        let _ = self.restart_and_update_state();
+    }
+}
+
+/// Detects an empty gzip-compressed stream (RFC 1952 magic `1f 8b`, length 20..=128 bytes,
+/// trailing 4-byte little-endian `ISIZE == 0`) produced when an upstream command in a shell
+/// pipeline like `mysqldump ... | gzip` fails silently under POSIX `sh` without `pipefail`.
+fn is_empty_gzip_stream(path: &Path, len: u64) -> bool {
+    if !(20..=128).contains(&len) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.len() < 20 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return false;
+    }
+    let isize_bytes = &bytes[bytes.len() - 4..];
+    u32::from_le_bytes([
+        isize_bytes[0],
+        isize_bytes[1],
+        isize_bytes[2],
+        isize_bytes[3],
+    ]) == 0
 }
 
 fn validate_dump_filename(filename: &str) -> Result<&str> {
@@ -858,6 +968,14 @@ pub fn run_db_dumps(
             let _ = std::fs::remove_file(&tmp_target);
             bail!(
                 "db_dump '{}' produced an empty (0-byte) output file '{}'",
+                dump.name,
+                filename
+            );
+        }
+        if is_empty_gzip_stream(&tmp_target, dump_len) {
+            let _ = std::fs::remove_file(&tmp_target);
+            bail!(
+                "db_dump '{}' produced an empty gzip stream (0 uncompressed bytes in '{}', likely an upstream pipeline failure without pipefail)",
                 dump.name,
                 filename
             );
@@ -1940,6 +2058,123 @@ mod tests {
         assert!(
             pg_start_idx < webapp_start_idx,
             "base dependency `rc-service postgresql start` must run BEFORE cascaded `rc-service webapp-dep start`; calls={calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_brew_services_error_code_and_empty_gzip_dump_and_leading_dash_rejection() {
+        // 1. Modern Homebrew `error <exit_code> <user> <file>` must skip numeric exit code
+        let sample = "\
+Name          Status    User  File
+nginx         error 256 root  /Library/LaunchDaemons/homebrew.mxcl.nginx.plist
+postgresql@16 started   alice ~/Library/LaunchAgents/homebrew.mxcl.postgresql@16.plist
+redis         none
+";
+        let entries = parse_brew_services_entries(sample);
+        assert_eq!(
+            entries.get("nginx"),
+            Some(&BrewServiceEntry {
+                status: "error".to_string(),
+                user: Some("root".to_string()),
+            })
+        );
+        assert_eq!(
+            entries.get("postgresql@16"),
+            Some(&BrewServiceEntry {
+                status: "started".to_string(),
+                user: Some("alice".to_string()),
+            })
+        );
+
+        // 2. Empty gzip stream (20 bytes, RFC 1952 magic 1f 8b + ISIZE=0) is rejected by run_db_dumps
+        struct EmptyGzipRunner;
+        impl CommandRunner for EmptyGzipRunner {
+            fn run(&self, _spec: &CommandSpec) -> Result<CommandOutput> {
+                Ok(CommandOutput::ok(""))
+            }
+            fn run_to_file(&self, _spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
+                // Valid 20-byte empty gzip stream (`printf '' | gzip`)
+                let empty_gz: [u8; 20] = [
+                    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                ];
+                std::fs::write(stdout_path, empty_gz)?;
+                Ok(CommandOutput::ok(""))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("db_dumps");
+        let dumps = vec![DbDumpConfig {
+            name: "mysql-gz".into(),
+            command: "mysqldump --all-databases | gzip".into(),
+            output_filename: "mysql.sql.gz".into(),
+            when: DumpTiming::BeforeStop,
+        }];
+        let err = run_db_dumps(&EmptyGzipRunner, &dumps, DumpTiming::BeforeStop, &out_dir, 60)
+            .expect_err("empty gzip stream must be rejected")
+            .to_string();
+        assert!(err.contains("empty gzip stream"), "unexpected error: {err}");
+        assert!(!out_dir.join("mysql.sql.gz").exists());
+
+        // 3. Leading '-' service/container names rejected as defense-in-depth
+        let mock = MockRunner::new();
+        let bad_docker = QuiesceConfig {
+            stop_docker_containers: vec!["-bad".into()],
+            ..Default::default()
+        };
+        assert!(ServiceGuard::quiesce(&mock, &bad_docker, TargetOs::Alpine).is_err());
+
+        // 4. ServiceGuard::resume() fails directly in-memory when a service fails to restart
+        //    (even when state_file is None, e.g. if ENOSPC prevented writing the WAL)
+        let resume_mock = MockRunner::new();
+        resume_mock.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        resume_mock.push_response(
+            "docker start db",
+            CommandOutput::err(1, "ENOSPC: no space left on device"),
+        );
+        let resume_cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db".into()],
+            ..Default::default()
+        };
+        let guard = ServiceGuard::quiesce(&resume_mock, &resume_cfg, TargetOs::Alpine).unwrap();
+        let resume_err = guard
+            .resume()
+            .expect_err("resume() must fail in-memory when docker start fails")
+            .to_string();
+        assert!(resume_err.contains("db"), "unexpected error: {resume_err}");
+
+        // 5. WAL persistence failure aborts BEFORE stopping the service
+        let blocker_dir = tempfile::tempdir().unwrap();
+        let blocker_file = blocker_dir.path().join("not-a-dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        let bad_wal = blocker_file.join("quiesced.json");
+        let wal_mock = MockRunner::new();
+        wal_mock.push_response(
+            "docker inspect -f {{.State.Running}} db",
+            CommandOutput::ok("true\n"),
+        );
+        let wal_err = ServiceGuard::quiesce_with_state_file(
+            &wal_mock,
+            &resume_cfg,
+            TargetOs::Alpine,
+            Some(bad_wal),
+        )
+        .err()
+        .expect("unwritable WAL must fail fast before stopping service")
+        .to_string();
+        assert!(
+            wal_err.contains("refusing to stop service without crash-recovery WAL"),
+            "unexpected WAL error: {wal_err}"
+        );
+        assert!(
+            !wal_mock
+                .calls()
+                .iter()
+                .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("stop")),
+            "docker stop must NOT be called when WAL pre-write fails"
         );
     }
 }
