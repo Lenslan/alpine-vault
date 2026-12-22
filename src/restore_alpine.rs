@@ -27,6 +27,7 @@ pub struct AlpineRestoreOptions {
     pub efi_dir: Option<PathBuf>,
     pub skip_bootloader: bool,
     pub comment_unmatched_fstab: bool,
+    pub cleanup_archives: bool,
     pub cryptroot_uuid: Option<String>,
     pub resume_uuid: Option<String>,
     pub dry_run: bool,
@@ -113,18 +114,21 @@ fn token_spans(line: &str, max_tokens: usize) -> Vec<(usize, usize)> {
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
-/// `mount_uuids`, synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
+/// `mount_uuids` and consumes active swap UUIDs from `swap_uuids` sequentially for each block-device
+/// `swap` entry, synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
 /// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
 /// and optionally comments out unmatched real disk / swap block-device lines when
 /// `comment_unmatched == true`, preserving blank lines, comments, and column formatting verbatim.
-pub fn rewrite_fstab_with_options(
+pub fn rewrite_fstab_with_swaps(
     original_fstab: &str,
     mount_uuids: &HashMap<String, String>,
     mount_fstypes: &HashMap<String, String>,
+    swap_uuids: &[String],
     comment_unmatched: bool,
 ) -> (String, Vec<String>) {
     let mut output = String::with_capacity(original_fstab.len() + 128);
     let mut notes = Vec::new();
+    let mut swap_idx = 0usize;
 
     for raw_line in original_fstab.split_inclusive('\n') {
         let (line, ending) = split_line_and_ending(raw_line);
@@ -149,16 +153,22 @@ pub fn rewrite_fstab_with_options(
             .map(|&(s, e)| &line[s..e])
             .unwrap_or("");
 
-        let matched_uuid = mount_uuids
-            .get(&norm_mp)
-            .or_else(|| mount_uuids.get(mountpoint))
-            .or_else(|| {
-                if is_swap_fs(fstype) && is_block_device_spec(spec) {
-                    mount_uuids.get("swap")
-                } else {
-                    None
+        let matched_uuid: Option<&str> = if is_swap_fs(fstype) {
+            if is_block_device_spec(spec) {
+                let next = swap_uuids.get(swap_idx).map(String::as_str);
+                if next.is_some() {
+                    swap_idx += 1;
                 }
-            });
+                next
+            } else {
+                None
+            }
+        } else {
+            mount_uuids
+                .get(&norm_mp)
+                .or_else(|| mount_uuids.get(mountpoint))
+                .map(String::as_str)
+        };
         let matched_fstype = mount_fstypes
             .get(&norm_mp)
             .or_else(|| mount_fstypes.get(mountpoint))
@@ -237,6 +247,27 @@ pub fn rewrite_fstab_with_options(
     }
 
     (output, notes)
+}
+
+/// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
+/// `mount_uuids`, synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
+/// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
+/// and optionally comments out unmatched real disk / swap block-device lines when
+/// `comment_unmatched == true`, preserving blank lines, comments, and column formatting verbatim.
+pub fn rewrite_fstab_with_options(
+    original_fstab: &str,
+    mount_uuids: &HashMap<String, String>,
+    mount_fstypes: &HashMap<String, String>,
+    comment_unmatched: bool,
+) -> (String, Vec<String>) {
+    let fallback_swaps: Vec<String> = mount_uuids.get("swap").into_iter().cloned().collect();
+    rewrite_fstab_with_swaps(
+        original_fstab,
+        mount_uuids,
+        mount_fstypes,
+        &fallback_swaps,
+        comment_unmatched,
+    )
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
@@ -968,6 +999,22 @@ fn strip_partition_suffix(dev: &str) -> Option<String> {
     None
 }
 
+fn parent_disk_from_partition(dev: &str) -> Option<String> {
+    let clean = strip_findmnt_subvol_suffix(dev);
+    if !clean.starts_with("/dev/") {
+        return None;
+    }
+    let resolved = if Path::new(clean).exists() {
+        fs::canonicalize(clean)
+            .ok()
+            .map(|p| path_for_mount_match(&p))
+            .unwrap_or_else(|| clean.to_string())
+    } else {
+        clean.to_string()
+    };
+    strip_partition_suffix(&resolved)
+}
+
 /// Validates that `--boot-disk` specifies a whole-disk block device path under `/dev/`
 /// (rejecting empty values, leading `-`, non-`/dev/` paths, and partition paths such as
 /// `/dev/sda1`, `/dev/vda2`, `/dev/nvme0n1p1`, `/dev/mmcblk0p1`, `/dev/loop0p1`).
@@ -1352,9 +1399,9 @@ fn resolve_and_load_system_info(
         }
     }
 
-    // 4. Final fallback: `restic ls`
+    // 4. Final fallback: O(1) streaming `restic ls` filtered to metadata marker suffixes
     let paths = repo
-        .ls_paths(snapshot)
+        .ls_meta_marker_paths(snapshot)
         .context("failed to list snapshot paths while searching for alpine-vault metadata")?;
     let Some(discovered_meta_dir) = find_meta_dir_with_markers(&paths) else {
         bail!(
@@ -1491,6 +1538,7 @@ struct TargetMounts {
     uuids: HashMap<String, String>,
     fstypes: HashMap<String, String>,
     sources: HashMap<String, String>,
+    pub swap_uuids: Vec<String>,
 }
 
 fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMounts {
@@ -1549,22 +1597,29 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
         }
     }
 
-    // Resolve active swap partition UUIDs from /proc/swaps so fstab swap entries are updated too.
-    if !uuids.contains_key("swap") {
-        if let Ok(proc_swaps) = fs::read_to_string("/proc/swaps") {
-            for swap_dev in parse_proc_swaps_devices(&proc_swaps) {
-                if let Some(swap_uuid) = resolve_device_uuid_via_blkid(runner, &swap_dev) {
-                    uuids.insert("swap".to_string(), swap_uuid);
-                    break;
+    // Resolve all unique active swap partition UUIDs from /proc/swaps (in order) so multi-swap
+    // fstab entries receive distinct UUIDs instead of duplicating the first one.
+    let mut swap_uuids = Vec::new();
+    if let Ok(proc_swaps) = fs::read_to_string("/proc/swaps") {
+        for swap_dev in parse_proc_swaps_devices(&proc_swaps) {
+            if let Some(swap_uuid) = resolve_device_uuid_via_blkid(runner, &swap_dev) {
+                if !swap_uuids.contains(&swap_uuid) {
+                    swap_uuids.push(swap_uuid);
                 }
             }
         }
+    }
+    if let Some(first_swap) = swap_uuids.first() {
+        uuids
+            .entry("swap".to_string())
+            .or_insert_with(|| first_swap.clone());
     }
 
     TargetMounts {
         uuids,
         fstypes,
         sources,
+        swap_uuids,
     }
 }
 
@@ -1622,7 +1677,8 @@ fn run_checked_chroot(runner: &dyn CommandRunner, target: &Path, args: &[&str]) 
             "PATH",
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         )
-        .args(cmd_args.iter().copied());
+        .args(cmd_args.iter().copied())
+        .timeout_secs(600);
     let out = runner.run(&spec).with_context(|| {
         format!(
             "failed to execute `chroot {} {}`",
@@ -1786,23 +1842,33 @@ fn filter_available_mkinitfs_features(
     target: &Path,
     missing_features: &[String],
 ) -> (Vec<String>, Vec<String>) {
-    let features_dir = target.join("etc").join("mkinitfs").join("features.d");
-    if !features_dir.is_dir() {
+    let etc_dir = target.join("etc").join("mkinitfs").join("features.d");
+    let usr_dir = target
+        .join("usr")
+        .join("share")
+        .join("mkinitfs")
+        .join("features.d");
+    if !etc_dir.is_dir() && !usr_dir.is_dir() {
         return (missing_features.to_vec(), Vec::new());
     }
     let mut available = Vec::with_capacity(missing_features.len());
     let mut warnings = Vec::new();
     for feat in missing_features {
-        let has_files = features_dir.join(format!("{feat}.files")).exists();
-        let has_modules = features_dir.join(format!("{feat}.modules")).exists();
-        if has_files || has_modules {
+        let files_name = format!("{feat}.files");
+        let modules_name = format!("{feat}.modules");
+        let found_in_etc = etc_dir.is_dir()
+            && (etc_dir.join(&files_name).exists() || etc_dir.join(&modules_name).exists());
+        let found_in_usr = usr_dir.is_dir()
+            && (usr_dir.join(&files_name).exists() || usr_dir.join(&modules_name).exists());
+        if found_in_etc || found_in_usr {
             available.push(feat.clone());
         } else {
             let pkg = alpine_package_hint_for_mkinitfs_feature(feat);
             warnings.push(format!(
-                "warning: mkinitfs feature '{feat}' is not installed in /etc/mkinitfs/features.d; \
-                 skipped adding it to /etc/mkinitfs/mkinitfs.conf (install '{pkg}' inside chroot via \
-                 `apk add {pkg}`, add '{feat}' to /etc/mkinitfs/mkinitfs.conf, and re-run `mkinitfs`)"
+                "warning: mkinitfs feature '{feat}' is not installed in /etc/mkinitfs/features.d or \
+                 /usr/share/mkinitfs/features.d; skipped adding it to /etc/mkinitfs/mkinitfs.conf \
+                 (install '{pkg}' inside chroot via `apk add {pkg}`, add '{feat}' to \
+                 /etc/mkinitfs/mkinitfs.conf, and re-run `mkinitfs`)"
             ));
         }
     }
@@ -1955,14 +2021,41 @@ fn update_default_grub_for_target(
     Ok(())
 }
 
+fn is_remote_restic_repo_uri(path: &str) -> bool {
+    let trimmed = path.trim();
+    if let Some((scheme, _)) = trimmed.split_once(':') {
+        if scheme.len() > 1
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_path_mount_source(runner: &dyn CommandRunner, path: &str) -> Option<String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('/') {
+    if trimmed.is_empty() || is_remote_restic_repo_uri(trimmed) {
         return None;
     }
+
+    let resolved = if let Ok(canon) = fs::canonicalize(Path::new(trimmed)) {
+        path_for_mount_match(&canon)
+    } else if trimmed.starts_with('/') {
+        normalize_posix_path(trimmed)
+    } else {
+        let joined = std::env::current_dir().ok()?.join(trimmed);
+        path_for_mount_match(&joined)
+    };
+    if resolved.is_empty() {
+        return None;
+    }
+
     if let Ok(out) = runner.run(
         &CommandSpec::new("findmnt")
-            .args(["-no", "SOURCE", "--target", trimmed])
+            .args(["-no", "SOURCE", "--target", &resolved])
             .timeout_secs(30),
     ) {
         if out.success() {
@@ -1973,7 +2066,7 @@ fn resolve_path_mount_source(runner: &dyn CommandRunner, path: &str) -> Option<S
         }
     }
     if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
-        let norm_path = normalize_posix_path(trimmed);
+        let norm_path = normalize_posix_path(&resolved);
         let mut best: Option<(usize, String)> = None;
         for line in proc_mounts.lines() {
             let mut parts = line.split_whitespace();
@@ -2158,11 +2251,11 @@ fn restore_docker_volume_archives(
         let tar_str = tar_path.to_string_lossy().into_owned();
         let data_str = data_dir.to_string_lossy().into_owned();
         let spec = CommandSpec::new("tar")
-            .args(["-xpf", &tar_str, "-C", &data_str])
+            .args(["--numeric-owner", "-xpf", &tar_str, "-C", &data_str])
             .timeout_secs(1800);
         let out = runner.run(&spec).with_context(|| {
             format!(
-                "failed to execute `tar -xpf {tar_str} -C {data_str}` while restoring Docker volume '{vol}'"
+                "failed to execute `tar --numeric-owner -xpf {tar_str} -C {data_str}` while restoring Docker volume '{vol}'"
             )
         })?;
         if !out.success() {
@@ -2220,16 +2313,56 @@ pub fn run_restore_alpine(
             opts.target.display()
         );
     }
-    if let Some(ref boot_disk) = opts.boot_disk {
+    let canonical_boot_disk: Option<String> = if let Some(ref boot_disk) = opts.boot_disk {
         validate_boot_disk_path(boot_disk)?;
         let boot_disk_trimmed = boot_disk.trim();
+        let canon_boot_str = if !opts.dry_run && Path::new(boot_disk_trimmed).exists() {
+            let canon_path = fs::canonicalize(boot_disk_trimmed).with_context(|| {
+                format!(
+                    "failed to canonicalize --boot-disk path '{boot_disk_trimmed}'"
+                )
+            })?;
+            let resolved = path_for_mount_match(&canon_path);
+            validate_boot_disk_path(&resolved)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if let Ok(meta) = fs::metadata(&canon_path) {
+                    if !meta.file_type().is_block_device() {
+                        bail!(
+                            "invalid --boot-disk '{boot_disk_trimmed}' (resolved to '{resolved}'): \
+                             target path is not a block device"
+                        );
+                    }
+                    #[cfg(target_os = "linux")]
+                    if Path::new("/sys/block").is_dir() {
+                        if let Some(base) = canon_path.file_name().and_then(|n| n.to_str()) {
+                            let sys_block_entry = Path::new("/sys/block").join(base);
+                            if !sys_block_entry.exists()
+                                || sys_block_entry.join("partition").exists()
+                            {
+                                bail!(
+                                    "invalid --boot-disk '{boot_disk_trimmed}' (resolved to '{resolved}'): \
+                                     '/sys/block/{base}' does not represent a whole-disk block device"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            resolved
+        } else {
+            normalize_posix_path(boot_disk_trimmed)
+        };
+
         if let Some(repo_dev) = resolve_path_mount_source(runner, &opts.repo) {
             let repo_parent_disk =
-                strip_partition_suffix(&repo_dev).unwrap_or_else(|| repo_dev.clone());
+                parent_disk_from_partition(&repo_dev).unwrap_or_else(|| repo_dev.clone());
             let same_disk = repo_parent_disk == boot_disk_trimmed
+                || repo_parent_disk == canon_boot_str
                 || fs::canonicalize(&repo_parent_disk)
                     .ok()
-                    .zip(fs::canonicalize(boot_disk_trimmed).ok())
+                    .zip(fs::canonicalize(&canon_boot_str).ok())
                     .is_some_and(|(a, b)| a == b);
             if same_disk {
                 bail!(
@@ -2240,7 +2373,10 @@ pub fn run_restore_alpine(
                 );
             }
         }
-    }
+        Some(canon_boot_str)
+    } else {
+        None
+    };
     if !Path::new(&opts.password_file).exists() {
         bail!(
             "Restic password file '{}' does not exist",
@@ -2265,6 +2401,40 @@ pub fn run_restore_alpine(
     let mount_uuids = target_mounts.uuids;
     let mount_fstypes = target_mounts.fstypes;
     let mount_sources = target_mounts.sources;
+    let swap_uuids = target_mounts.swap_uuids;
+
+    if !opts.dry_run {
+        if let Some(ref canon_boot) = canonical_boot_disk {
+            let boot_disk_raw = opts.boot_disk.as_deref().unwrap_or(canon_boot).trim();
+            let mut target_parent_disks: Vec<String> = Vec::new();
+            for mp in ["/", "/boot"] {
+                if let Some(dev) = mount_sources.get(mp) {
+                    if let Some(parent) = parent_disk_from_partition(dev) {
+                        if !target_parent_disks.contains(&parent) {
+                            target_parent_disks.push(parent);
+                        }
+                    }
+                }
+            }
+            if !target_parent_disks.is_empty() {
+                let matches_target_disk = target_parent_disks.iter().any(|parent| {
+                    parent == canon_boot
+                        || parent == boot_disk_raw
+                        || fs::canonicalize(parent)
+                            .ok()
+                            .zip(fs::canonicalize(canon_boot).ok())
+                            .is_some_and(|(a, b)| a == b)
+                });
+                if !matches_target_disk {
+                    bail!(
+                        "refusing to write bootloader MBR onto unrelated disk '--boot-disk {boot_disk_raw}' \
+                         (resolved to '{canon_boot}'): target '/' or '/boot' resides on parent disk(s) [{}]",
+                        target_parent_disks.join(", ")
+                    );
+                }
+            }
+        }
+    }
 
     if !is_target_active_mountpoint(runner, &canonical_target, &mount_uuids) {
         bail!(
@@ -2366,10 +2536,11 @@ pub fn run_restore_alpine(
         if let Ok(disks_raw) = fs::read_to_string(&disks_json_path) {
             if let Ok(disks_val) = serde_json::from_str::<serde_json::Value>(&disks_raw) {
                 if let Some(orig_fstab) = disks_val.get("fstab").and_then(|v| v.as_str()) {
-                    let (_, notes) = rewrite_fstab_with_options(
+                    let (_, notes) = rewrite_fstab_with_swaps(
                         orig_fstab,
                         &mount_uuids,
                         &mount_fstypes,
+                        &swap_uuids,
                         opts.comment_unmatched_fstab,
                     );
                     preview_notes = notes;
@@ -2402,6 +2573,31 @@ pub fn run_restore_alpine(
     }
 
     drop(meta_staging);
+
+    match crate::lock::available_space_gib(&canonical_target) {
+        Ok(avail_gib) => {
+            if avail_gib < 2 {
+                warn!(
+                    target = %canonical_target.display(),
+                    available_gib = avail_gib,
+                    "low free disk space on Alpine restore target (< 2 GiB)"
+                );
+            } else {
+                info!(
+                    target = %canonical_target.display(),
+                    available_gib = avail_gib,
+                    "verified available disk space on Alpine restore target"
+                );
+            }
+        }
+        Err(err) => {
+            warn!(
+                target = %canonical_target.display(),
+                error = %err,
+                "could not determine available disk space on Alpine restore target"
+            );
+        }
+    }
 
     info!(
         snapshot = %effective_snapshot,
@@ -2447,10 +2643,11 @@ pub fn run_restore_alpine(
         })?;
         let original = fs::read_to_string(&fstab_path)
             .with_context(|| format!("failed to read '{}'", fstab_path.display()))?;
-        let (rewritten, notes) = rewrite_fstab_with_options(
+        let (rewritten, notes) = rewrite_fstab_with_swaps(
             &original,
             &mount_uuids,
             &mount_fstypes,
+            &swap_uuids,
             opts.comment_unmatched_fstab,
         );
         fs::write(&fstab_path, rewritten)
@@ -2465,6 +2662,27 @@ pub fn run_restore_alpine(
 
     // Auto-restore Docker named volume `.tar` archives when `_data` is missing or empty.
     restore_docker_volume_archives(runner, &canonical_target, &resolved_meta_dir, &mut fstab_notes)?;
+    if opts.cleanup_archives {
+        let archives_dir = join_snapshot_rel_path(&canonical_target, &resolved_meta_dir)
+            .join("docker")
+            .join("volume_archives");
+        if archives_dir.is_dir() {
+            fs::remove_dir_all(&archives_dir).with_context(|| {
+                format!(
+                    "failed to remove restored Docker volume archives directory '{}'",
+                    archives_dir.display()
+                )
+            })?;
+            info!(
+                path = %archives_dir.display(),
+                "removed restored Docker volume archives after extraction (--cleanup-archives)"
+            );
+            fstab_notes.push(format!(
+                "removed restored Docker volume archives directory '{}' (--cleanup-archives)",
+                archives_dir.display()
+            ));
+        }
+    }
 
     let mut bootloader_repaired = false;
     if !opts.skip_bootloader {
@@ -2689,7 +2907,10 @@ pub fn run_restore_alpine(
                 }
             }
             BootloaderChoice::BiosGrub => {
-                let boot_disk = opts.boot_disk.as_deref().unwrap_or("").trim();
+                let boot_disk = canonical_boot_disk
+                    .as_deref()
+                    .or_else(|| opts.boot_disk.as_deref().map(str::trim))
+                    .unwrap_or("");
                 verify_grub_target_dir(&canonical_target, "i386-pc")?;
                 run_checked_chroot(
                     runner,
@@ -2794,10 +3015,9 @@ pub fn run_restore_alpine(
                     .join("usr")
                     .join("share")
                     .join("syslinux");
-                let boot_disk_opt = opts
-                    .boot_disk
+                let boot_disk_opt = canonical_boot_disk
                     .as_deref()
-                    .map(str::trim)
+                    .or_else(|| opts.boot_disk.as_deref().map(str::trim))
                     .filter(|s| !s.is_empty());
 
                 if let Some(boot_disk) = boot_disk_opt {
@@ -2825,13 +3045,15 @@ pub fn run_restore_alpine(
                     if mbr_bin.is_file() {
                         let if_arg = format!("if={}", mbr_bin.display());
                         let of_arg = format!("of={boot_disk}");
-                        let dd_spec = CommandSpec::new("dd").args([
-                            &if_arg,
-                            &of_arg,
-                            "bs=440",
-                            "count=1",
-                            "conv=notrunc",
-                        ]);
+                        let dd_spec = CommandSpec::new("dd")
+                            .args([
+                                &if_arg,
+                                &of_arg,
+                                "bs=440",
+                                "count=1",
+                                "conv=notrunc",
+                            ])
+                            .timeout_secs(60);
                         let out = runner.run(&dd_spec).with_context(|| {
                             format!("failed to execute `dd` to write syslinux MBR to '{boot_disk}'")
                         })?;
@@ -3257,6 +3479,7 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: true,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -3290,6 +3513,7 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: true,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -3509,6 +3733,7 @@ root=\"/dev/sda3\"
             efi_dir: Some(uefi_target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -3636,6 +3861,7 @@ root=\"/dev/sda3\"
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -3740,6 +3966,7 @@ root=\"/dev/sda3\"
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -4005,6 +4232,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             efi_dir: Some(target.join("boot/efi")),
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -4089,6 +4317,7 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -4468,6 +4697,7 @@ UUID=old-swap  none             swap   sw                 0 0
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -4654,6 +4884,7 @@ UUID=old-swap  none             swap   sw                 0 0
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,
@@ -4679,11 +4910,12 @@ UUID=old-swap  none             swap   sw                 0 0
             "expected extlinux ext4 incompatibility warning: {:?}",
             summary.fstab_notes
         );
-        // Verify tar was called for pg_data with 1800s timeout and NOT for redis_data, and final sync ran
+        // Verify tar was called for pg_data with --numeric-owner and 1800s timeout and NOT for redis_data, and final sync ran
         let calls = inner.calls();
         assert!(calls.iter().any(|c| {
             c.program == "tar"
-                && c.args.first().map(String::as_str) == Some("-xpf")
+                && c.args.first().map(String::as_str) == Some("--numeric-owner")
+                && c.args.get(1).map(String::as_str) == Some("-xpf")
                 && c.args.iter().any(|a| a.contains("pg_data.tar"))
                 && c.timeout_secs == Some(1800)
         }));
@@ -4746,6 +4978,274 @@ UUID=old-swap  none             swap   sw                 0 0
             auth_mock.calls().len(),
             1,
             "must fail fast on wrong password without falling through to additional restic calls"
+        );
+    }
+
+    #[test]
+    fn test_filter_available_mkinitfs_features_checks_usr_share_features_d_for_modern_alpine() {
+        // 1. Neither directory exists -> mock-safe passthrough
+        let empty = tempfile::tempdir().unwrap();
+        let (pass_avail, pass_warn) = filter_available_mkinitfs_features(
+            empty.path(),
+            &["nvme".to_string(), "btrfs".to_string()],
+        );
+        assert_eq!(pass_avail, vec!["nvme".to_string(), "btrfs".to_string()]);
+        assert!(pass_warn.is_empty());
+
+        // 2. Modern Alpine 3.19+: features installed ONLY under /usr/share/mkinitfs/features.d
+        let modern = tempfile::tempdir().unwrap();
+        let usr_features = modern.path().join("usr/share/mkinitfs/features.d");
+        fs::create_dir_all(&usr_features).unwrap();
+        fs::write(usr_features.join("nvme.modules"), "kernel/drivers/nvme\n").unwrap();
+        fs::write(usr_features.join("btrfs.files"), "/sbin/btrfs\n").unwrap();
+
+        let (avail, warnings) = filter_available_mkinitfs_features(
+            modern.path(),
+            &[
+                "nvme".to_string(),
+                "btrfs".to_string(),
+                "xfs".to_string(),
+            ],
+        );
+        assert_eq!(avail, vec!["nvme".to_string(), "btrfs".to_string()]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("xfs"));
+        assert!(warnings[0].contains("/etc/mkinitfs/features.d"));
+        assert!(warnings[0].contains("/usr/share/mkinitfs/features.d"));
+        assert!(warnings[0].contains("xfsprogs"));
+
+        // 3. Both /etc/mkinitfs/features.d and /usr/share/mkinitfs/features.d present -> union
+        let etc_features = modern.path().join("etc/mkinitfs/features.d");
+        fs::create_dir_all(&etc_features).unwrap();
+        fs::write(etc_features.join("cryptsetup.files"), "/sbin/cryptsetup\n").unwrap();
+        let (union_avail, union_warn) = filter_available_mkinitfs_features(
+            modern.path(),
+            &[
+                "nvme".to_string(),
+                "cryptsetup".to_string(),
+                "lvm".to_string(),
+            ],
+        );
+        assert_eq!(
+            union_avail,
+            vec!["nvme".to_string(), "cryptsetup".to_string()]
+        );
+        assert_eq!(union_warn.len(), 1);
+        assert!(union_warn[0].contains("lvm2"));
+    }
+
+    #[test]
+    fn test_rewrite_fstab_assigns_distinct_uuids_for_multiple_swap_partitions() {
+        let original = "\
+# /etc/fstab
+UUID=old-root    /     ext4  rw,relatime  0 1
+UUID=old-swap-a  none  swap  sw           0 0
+UUID=old-swap-b  swap  swap  sw           0 0
+UUID=old-swap-c  none  swap  sw           0 0
+/swapfile        none  swap  sw           0 0
+";
+        let mut mount_uuids = HashMap::new();
+        mount_uuids.insert("/".to_string(), "new-root-0001".to_string());
+        mount_uuids.insert("swap".to_string(), "new-swap-1111".to_string());
+        let swap_uuids = vec!["new-swap-1111".to_string(), "new-swap-2222".to_string()];
+
+        let (rewritten, notes) = rewrite_fstab_with_swaps(
+            original,
+            &mount_uuids,
+            &HashMap::new(),
+            &swap_uuids,
+            true,
+        );
+
+        assert!(rewritten.contains("UUID=new-root-0001    /     ext4  rw,relatime  0 1\n"));
+        assert!(rewritten.contains("UUID=new-swap-1111  none  swap  sw           0 0\n"));
+        assert!(rewritten.contains("UUID=new-swap-2222  swap  swap  sw           0 0\n"));
+        assert!(rewritten.contains(
+            "# commented by alpine-vault (unmatched on target): UUID=old-swap-c  none  swap  sw           0 0\n"
+        ));
+        assert!(rewritten.contains("/swapfile        none  swap  sw           0 0\n"));
+        assert_eq!(
+            rewritten.matches("UUID=new-swap-1111").count(),
+            1,
+            "first swap UUID must not be duplicated onto second swap line"
+        );
+        assert!(notes.iter().any(|n| n.contains("UUID=new-swap-1111")));
+        assert!(notes.iter().any(|n| n.contains("UUID=new-swap-2222")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("commented out unmatched swap partition") && n.contains("old-swap-c")));
+    }
+
+    #[test]
+    fn test_restore_alpine_unpacks_with_numeric_owner_and_cleanup_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+
+        let target = dir.path().join("alpine_cleanup_target");
+        let meta_rel = "var/backups/alpine-vault/meta";
+        let archives_dir = target.join(meta_rel).join("docker/volume_archives");
+        fs::create_dir_all(&archives_dir).unwrap();
+        fs::create_dir_all(target.join("etc")).unwrap();
+        fs::write(target.join("etc/fstab"), "UUID=old-root / ext4 defaults 0 1\n").unwrap();
+        fs::write(archives_dir.join("app_db.tar"), b"fake-tar").unwrap();
+
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-22T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: crate::config::BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["app_db".into()],
+            bind_mount_sources: vec![],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+        fs::write(
+            target.join(meta_rel).join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let target_canon = fs::canonicalize(&target).unwrap();
+        let target_match = path_for_mount_match(&target_canon);
+        let inner = MockRunner::new();
+        inner.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!("{target_match} root-uuid-clean\n")),
+        );
+        inner.push_response(
+            "findmnt -rno TARGET,SOURCE",
+            CommandOutput::ok(format!("{target_match} /dev/sda2\n")),
+        );
+        inner.push_response(
+            "findmnt -rno TARGET,FSTYPE",
+            CommandOutput::ok(format!("{target_match} ext4\n")),
+        );
+
+        let runner = RestoreMetaMockRunner {
+            inner: inner.clone(),
+            system_info: SystemInfo {
+                source_os: TargetOs::Alpine,
+                hostname: "alpine-clean".into(),
+                arch: "x86_64".into(),
+                os_release: "3.20".into(),
+                kernel: "6.6".into(),
+                bootloader: None,
+            },
+            meta_dir_posix: "/var/backups/alpine-vault/meta".into(),
+        };
+
+        let opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: pw_file.to_string_lossy().into_owned(),
+            target: target.clone(),
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: None,
+            efi_dir: None,
+            skip_bootloader: true,
+            comment_unmatched_fstab: false,
+            cleanup_archives: true,
+            cryptroot_uuid: None,
+            resume_uuid: None,
+            dry_run: false,
+            yes: true,
+        };
+
+        let summary = run_restore_alpine(&runner, &opts).unwrap();
+        let calls = inner.calls();
+        assert!(calls.iter().any(|c| {
+            c.program == "tar"
+                && c.args.first().map(String::as_str) == Some("--numeric-owner")
+                && c.args.get(1).map(String::as_str) == Some("-xpf")
+                && c.args.iter().any(|a| a.contains("app_db.tar"))
+                && c.timeout_secs == Some(1800)
+        }));
+        assert!(
+            !archives_dir.exists(),
+            "volume_archives directory must be removed when cleanup_archives = true"
+        );
+        assert!(
+            summary
+                .fstab_notes
+                .iter()
+                .any(|n| n.contains("--cleanup-archives")),
+            "expected cleanup note in fstab_notes: {:?}",
+            summary.fstab_notes
+        );
+    }
+
+    #[test]
+    fn test_boot_disk_parent_mismatch_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+        let target = dir.path().join("target_mismatch");
+        fs::create_dir_all(&target).unwrap();
+        let target_canon = fs::canonicalize(&target).unwrap();
+        let target_match = path_for_mount_match(&target_canon);
+
+        // 1. Target `/` is on /dev/sda2 and `/boot` is on /dev/sda1, while --boot-disk is /dev/sdb -> rejected!
+        let inner = MockRunner::new();
+        inner.push_response(
+            "findmnt -rno TARGET,UUID",
+            CommandOutput::ok(format!(
+                "{target_match} root-uuid-1\n{target_match}/boot boot-uuid-1\n"
+            )),
+        );
+        inner.push_response(
+            "findmnt -rno TARGET,SOURCE",
+            CommandOutput::ok(format!(
+                "{target_match} /dev/sda2\n{target_match}/boot /dev/sda1\n"
+            )),
+        );
+        let opts = AlpineRestoreOptions {
+            repo: "/tmp/repo".into(),
+            password_file: pw_file.to_string_lossy().into_owned(),
+            target: target.clone(),
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: "/var/backups/alpine-vault/meta".into(),
+            boot_disk: Some("/dev/sdb".into()),
+            efi_dir: None,
+            skip_bootloader: false,
+            comment_unmatched_fstab: false,
+            cleanup_archives: false,
+            cryptroot_uuid: None,
+            resume_uuid: None,
+            dry_run: false,
+            yes: true,
+        };
+        let err = run_restore_alpine(&inner, &opts).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unrelated disk") && msg.contains("/dev/sdb") && msg.contains("/dev/sda"),
+            "unexpected parent mismatch error: {msg}"
+        );
+
+        // 2. Relative --repo path (e.g. ./usb/repo) MUST still resolve through findmnt for repo-disk protection
+        let rel_mock = MockRunner::new();
+        let expected_rel_path = path_for_mount_match(&std::env::current_dir().unwrap().join("./usb/repo"));
+        rel_mock.push_response(
+            format!("findmnt -no SOURCE --target {expected_rel_path}"),
+            CommandOutput::ok("/dev/sdb1\n"),
+        );
+        let mut rel_opts = opts;
+        rel_opts.repo = "./usb/repo".into();
+        let rel_err = run_restore_alpine(&rel_mock, &rel_opts).unwrap_err();
+        assert!(
+            rel_err.to_string().contains("same disk as --boot-disk"),
+            "relative --repo must not bypass repo-disk protection: {rel_err}"
         );
     }
 }

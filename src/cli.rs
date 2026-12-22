@@ -258,6 +258,10 @@ pub enum Commands {
         #[arg(long)]
         comment_unmatched_fstab: bool,
 
+        /// Remove restored `<target>/<meta_dir>/docker/volume_archives/` after Docker volume archives are extracted
+        #[arg(long)]
+        cleanup_archives: bool,
+
         /// Replacement LUKS container UUID for `cryptroot=UUID=...` kernel boot parameters
         #[arg(long)]
         cryptroot_uuid: Option<String>,
@@ -538,6 +542,7 @@ pub(crate) fn execute_with_io(
             efi_dir,
             skip_bootloader,
             comment_unmatched_fstab,
+            cleanup_archives,
             cryptroot_uuid,
             resume_uuid,
             dry_run,
@@ -554,6 +559,7 @@ pub(crate) fn execute_with_io(
                 efi_dir,
                 skip_bootloader,
                 comment_unmatched_fstab,
+                cleanup_archives,
                 cryptroot_uuid,
                 resume_uuid,
                 dry_run,
@@ -1293,6 +1299,7 @@ mod tests {
             "/mnt/target/boot/efi",
             "--skip-bootloader",
             "--comment-unmatched-fstab",
+            "--cleanup-archives",
             "--cryptroot-uuid",
             "luks-1111",
             "--resume-uuid",
@@ -1313,6 +1320,7 @@ mod tests {
                 efi_dir,
                 skip_bootloader,
                 comment_unmatched_fstab,
+                cleanup_archives,
                 cryptroot_uuid,
                 resume_uuid,
                 dry_run,
@@ -1328,6 +1336,7 @@ mod tests {
                 assert_eq!(efi_dir, Some(PathBuf::from("/mnt/target/boot/efi")));
                 assert!(skip_bootloader);
                 assert!(comment_unmatched_fstab);
+                assert!(cleanup_archives);
                 assert_eq!(cryptroot_uuid.as_deref(), Some("luks-1111"));
                 assert_eq!(resume_uuid.as_deref(), Some("swap-2222"));
                 assert!(dry_run);
@@ -1355,6 +1364,7 @@ mod tests {
                 meta_dir,
                 skip_bootloader,
                 comment_unmatched_fstab,
+                cleanup_archives,
                 dry_run,
                 yes,
                 ..
@@ -1364,6 +1374,7 @@ mod tests {
                 assert_eq!(meta_dir, "/var/backups/alpine-vault/meta");
                 assert!(!skip_bootloader);
                 assert!(!comment_unmatched_fstab);
+                assert!(!cleanup_archives);
                 assert!(!dry_run);
                 assert!(!yes);
             }
@@ -1650,6 +1661,7 @@ enabled = false
             efi_dir: None,
             skip_bootloader: false,
             comment_unmatched_fstab: false,
+            cleanup_archives: false,
             cryptroot_uuid: None,
             resume_uuid: None,
             dry_run: false,

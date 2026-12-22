@@ -9,7 +9,9 @@ use tracing::{info, warn};
 use walkdir::WalkDir;
 
 use crate::config::BackupMode;
-use crate::inventory::docker_compose::{sanitize_archive_stem, validate_docker_volume_name};
+use crate::inventory::docker_compose::{
+    sanitize_archive_stem, validate_docker_bind_host_dir, validate_docker_volume_name,
+};
 use crate::inventory::{HostServicesInventory, Manifest};
 use crate::platform::{normalize_posix_path, TargetOs};
 use crate::repo::{is_fatal_restic_repo_error, ResticRepo};
@@ -935,9 +937,9 @@ fn stage_small_metadata(
         }
     }
 
-    // 5. Final fallback: inspect full snapshot paths requiring BOTH manifest.json and system.json.
+    // 5. Final fallback: O(1) streaming `restic ls` filtered to metadata marker suffixes requiring BOTH manifest.json and system.json.
     let paths = repo
-        .ls_paths(snapshot)
+        .ls_meta_marker_paths(snapshot)
         .context("failed to list snapshot paths while locating alpine-vault metadata")?;
     let Some(discovered) = find_meta_dir_from_paths(&paths) else {
         bail!(
@@ -1158,7 +1160,9 @@ fn is_dangerous_bind_mount_source(path: &str) -> bool {
         || norm == "/dev"
         || norm.starts_with("/dev/")
         || norm == "/run"
+        || norm.starts_with("/run/")
         || norm == "/tmp"
+        || norm.starts_with("/tmp/")
 }
 
 pub fn build_selective_includes(manifest: &Manifest, extra_includes: &[String]) -> Vec<String> {
@@ -1363,7 +1367,8 @@ fn import_named_volumes(
             .run(
                 &CommandSpec::new("docker")
                     .args(["pull", helper])
-                    .stream_stderr(true),
+                    .stream_stderr(true)
+                    .timeout_secs(600),
             )
             .with_context(|| format!("failed to execute `docker pull {helper}`"))?;
         if !pull_out.success() {
@@ -1388,6 +1393,32 @@ fn import_named_volumes(
         let volume_exists = existing_vols.contains(vol);
         let newly_created = !volume_exists;
 
+        let safe_vol = sanitize_archive_stem(vol);
+        let tar_name = format!("{safe_vol}.tar");
+        let tar_path = archive_dir.join(&tar_name);
+        let host_vol_data = join_snapshot_rel_path(fs_root, &docker_volumes_dir)
+            .join(vol)
+            .join("_data");
+        let container_name = format!("alpine-vault-vol-imp-{pid}-{idx}");
+
+        let tar_src_dir = if tar_path.is_file() {
+            let src_dir = fs::canonicalize(&archive_dir).unwrap_or_else(|_| archive_dir.clone());
+            let src_dir_str = src_dir.to_string_lossy().into_owned();
+            validate_docker_bind_host_dir(&src_dir_str, "volume archive directory")?;
+            Some(src_dir_str)
+        } else {
+            None
+        };
+        let fallback_src_dir = if tar_src_dir.is_none() && host_vol_data.is_dir() {
+            let src_data =
+                fs::canonicalize(&host_vol_data).unwrap_or_else(|_| host_vol_data.clone());
+            let src_data_str = src_data.to_string_lossy().into_owned();
+            validate_docker_bind_host_dir(&src_data_str, "restored volume _data directory")?;
+            Some(src_data_str)
+        } else {
+            None
+        };
+
         if newly_created {
             let create_out = runner
                 .run(
@@ -1405,17 +1436,7 @@ fn import_named_volumes(
             }
         }
 
-        let safe_vol = sanitize_archive_stem(vol);
-        let tar_name = format!("{safe_vol}.tar");
-        let tar_path = archive_dir.join(&tar_name);
-        let host_vol_data = join_snapshot_rel_path(fs_root, &docker_volumes_dir)
-            .join(vol)
-            .join("_data");
-        let container_name = format!("alpine-vault-vol-imp-{pid}-{idx}");
-
-        if tar_path.is_file() {
-            let src_dir = fs::canonicalize(&archive_dir).unwrap_or_else(|_| archive_dir.clone());
-            let src_dir_str = src_dir.to_string_lossy().into_owned();
+        if let Some(src_dir_str) = tar_src_dir {
             let dst_mount = format!("{vol}:/dst");
             let src_mount = format!("{src_dir_str}:/src:ro");
             if volume_exists && overwrite_volumes {
@@ -1430,11 +1451,14 @@ fn import_named_volumes(
                         "-v",
                         &src_mount,
                         helper,
-                        "tar",
-                        "-tf",
+                        "sh",
+                        "-c",
+                        "tar -tf \"$1\" >/dev/null",
+                        "_",
                         &tar_in_container,
                     ])
-                    .timeout_secs(120);
+                    .max_stdout_bytes(64 * 1024)
+                    .timeout_secs(1800);
                 let verify_out = match runner.run(&verify_spec) {
                     Ok(out) => out,
                     Err(err) => {
@@ -1459,38 +1483,42 @@ fn import_named_volumes(
                 let cmd_str = format!(
                     "rm -rf /dst/* /dst/.[!.]* /dst/..?* && tar -xpf /src/{tar_name} -C /dst"
                 );
-                CommandSpec::new("docker").args([
-                    "run",
-                    "--rm",
-                    "--name",
-                    &container_name,
-                    "-v",
-                    &dst_mount,
-                    "-v",
-                    &src_mount,
-                    helper,
-                    "sh",
-                    "-c",
-                    &cmd_str,
-                ])
+                CommandSpec::new("docker")
+                    .args([
+                        "run",
+                        "--rm",
+                        "--name",
+                        &container_name,
+                        "-v",
+                        &dst_mount,
+                        "-v",
+                        &src_mount,
+                        helper,
+                        "sh",
+                        "-c",
+                        &cmd_str,
+                    ])
+                    .timeout_secs(1800)
             } else {
                 let tar_in_container = format!("/src/{tar_name}");
-                CommandSpec::new("docker").args([
-                    "run",
-                    "--rm",
-                    "--name",
-                    &container_name,
-                    "-v",
-                    &dst_mount,
-                    "-v",
-                    &src_mount,
-                    helper,
-                    "tar",
-                    "-xpf",
-                    &tar_in_container,
-                    "-C",
-                    "/dst",
-                ])
+                CommandSpec::new("docker")
+                    .args([
+                        "run",
+                        "--rm",
+                        "--name",
+                        &container_name,
+                        "-v",
+                        &dst_mount,
+                        "-v",
+                        &src_mount,
+                        helper,
+                        "tar",
+                        "-xpf",
+                        &tar_in_container,
+                        "-C",
+                        "/dst",
+                    ])
+                    .timeout_secs(1800)
             };
             let out = match runner.run(&spec) {
                 Ok(out) => out,
@@ -1516,29 +1544,28 @@ fn import_named_volumes(
                 );
             }
             result.imported.push(vol.to_string());
-        } else if host_vol_data.is_dir() {
-            let src_data =
-                fs::canonicalize(&host_vol_data).unwrap_or_else(|_| host_vol_data.clone());
-            let src_data_str = src_data.to_string_lossy().into_owned();
+        } else if let Some(src_data_str) = fallback_src_dir {
             let copy_cmd = if volume_exists && overwrite_volumes {
                 "rm -rf /dst/* /dst/.[!.]* /dst/..?* && cp -a /src/. /dst/"
             } else {
                 "cp -a /src/. /dst/"
             };
-            let spec = CommandSpec::new("docker").args([
-                "run",
-                "--rm",
-                "--name",
-                &container_name,
-                "-v",
-                &format!("{vol}:/dst"),
-                "-v",
-                &format!("{src_data_str}:/src:ro"),
-                helper,
-                "sh",
-                "-c",
-                copy_cmd,
-            ]);
+            let spec = CommandSpec::new("docker")
+                .args([
+                    "run",
+                    "--rm",
+                    "--name",
+                    &container_name,
+                    "-v",
+                    &format!("{vol}:/dst"),
+                    "-v",
+                    &format!("{src_data_str}:/src:ro"),
+                    helper,
+                    "sh",
+                    "-c",
+                    copy_cmd,
+                ])
+                .timeout_secs(1800);
             let out = match runner.run(&spec) {
                 Ok(out) => out,
                 Err(err) => {
@@ -1848,6 +1875,31 @@ pub fn run_restore_macos(
         }
     }
 
+    match crate::lock::available_space_gib(&dest) {
+        Ok(avail_gib) => {
+            if avail_gib < 2 {
+                warn!(
+                    dest = %dest.display(),
+                    available_gib = avail_gib,
+                    "low free disk space on macOS restore destination (< 2 GiB)"
+                );
+            } else {
+                info!(
+                    dest = %dest.display(),
+                    available_gib = avail_gib,
+                    "verified available disk space on macOS restore destination"
+                );
+            }
+        }
+        Err(err) => {
+            warn!(
+                dest = %dest.display(),
+                error = %err,
+                "could not determine available disk space on macOS restore destination"
+            );
+        }
+    }
+
     if !effective_includes.is_empty() {
         let excludes: Vec<String> = if manifest.source_os.is_linux() {
             vec![
@@ -1859,14 +1911,39 @@ pub fn run_restore_macos(
         } else {
             Vec::new()
         };
-        repo.restore_with_excludes(&effective_snapshot, &fs_root, &effective_includes, &excludes)
-            .with_context(|| {
-                format!(
-                    "failed to selectively restore {} path(s) into '{}'",
-                    effective_includes.len(),
-                    fs_root.display()
-                )
-            })?;
+        if let Err(err) = repo.restore_with_excludes(
+            &effective_snapshot,
+            &fs_root,
+            &effective_includes,
+            &excludes,
+        ) {
+            let restore_err = err.context(format!(
+                "failed to selectively restore {} path(s) into '{}'",
+                effective_includes.len(),
+                fs_root.display()
+            ));
+            compose_warnings.push(format!(
+                "selective filesystem restore failed before volume import/startup: {restore_err:#}"
+            ));
+            let report_md = generate_migration_report(
+                &manifest,
+                &dest,
+                &compose_warnings,
+                &[],
+                apk_world.as_deref(),
+                host_services_json.as_deref(),
+                (!host_arch.is_empty()).then_some(host_arch.as_str()),
+                &local_build_images,
+            );
+            if let Err(write_err) = fs::write(&report_path, report_md) {
+                warn!(
+                    path = %report_path.display(),
+                    error = %write_err,
+                    "failed to write best-effort MIGRATION_REPORT.md after selective restore failure"
+                );
+            }
+            return Err(restore_err);
+        }
     }
 
     let vol_import = import_named_volumes(
@@ -1956,7 +2033,8 @@ pub fn run_restore_macos(
             let compose_str = compose_path.to_string_lossy().into_owned();
             let spec = CommandSpec::new("docker")
                 .args(["compose", "-f", &compose_str, "up", "-d"])
-                .stream_stderr(true);
+                .stream_stderr(true)
+                .timeout_secs(600);
             let out = runner.run(&spec).with_context(|| {
                 format!("failed to execute `docker compose -f {compose_str} up -d`")
             })?;
@@ -3832,5 +3910,241 @@ networks:
             .args
             .iter()
             .any(|a| a == "/mnt/docker/volumes/vol_missing"));
+    }
+
+    #[test]
+    fn test_is_dangerous_bind_mount_source_filters_run_and_tmp_subpaths() {
+        for dangerous in [
+            "/",
+            "/proc",
+            "/proc/1/fd",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/dev",
+            "/dev/null",
+            "/run",
+            "/run/docker.sock",
+            "/run/mysqld",
+            "/tmp",
+            "/tmp/cache",
+            "/tmp/build/out",
+        ] {
+            assert!(
+                is_dangerous_bind_mount_source(dangerous),
+                "expected '{dangerous}' to be filtered as dangerous bind mount source"
+            );
+        }
+
+        for safe in [
+            "/srv/app",
+            "/opt/data",
+            "/var/www",
+            "/running/service",
+            "/tmpfs_data",
+            "/etc/nginx",
+        ] {
+            assert!(
+                !is_dangerous_bind_mount_source(safe),
+                "expected '{safe}' to be allowed as safe bind mount source"
+            );
+        }
+
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-22T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::Directories,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec![],
+            bind_mount_sources: vec![
+                "/run/docker.sock".into(),
+                "/run/php/php-fpm.sock".into(),
+                "/tmp/scratch".into(),
+                "/srv/app".into(),
+            ],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+        let includes = build_selective_includes(&manifest, &[]);
+        assert!(!includes.iter().any(|p| p == "/run/docker.sock"));
+        assert!(!includes.iter().any(|p| p == "/run/php/php-fpm.sock"));
+        assert!(!includes.iter().any(|p| p == "/tmp/scratch"));
+        assert!(includes.iter().any(|p| p == "/srv/app"));
+    }
+
+    #[test]
+    fn test_restore_macos_writes_migration_report_even_when_selective_restore_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret").unwrap();
+        let dest = dir.path().join("selective_fail_dest");
+
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-22T02:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec![],
+            bind_mount_sources: vec!["/srv/app".into()],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec!["app.sql".into()],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+
+        struct FailSelectiveRestoreRunner {
+            inner: MacOsRestoreMockRunner,
+        }
+
+        impl CommandRunner for FailSelectiveRestoreRunner {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+                if spec.program == "restic"
+                    && spec.args.contains(&"restore".to_string())
+                    && spec.args.contains(&"--exclude".to_string())
+                {
+                    return Ok(CommandOutput::err(
+                        1,
+                        "Fatal: no space left on device while extracting /srv/app/big.bin",
+                    ));
+                }
+                self.inner.run(spec)
+            }
+
+            fn which(&self, program: &str) -> bool {
+                self.inner.which(program)
+            }
+        }
+
+        let inner_mock = MockRunner::new();
+        inner_mock.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        let runner = FailSelectiveRestoreRunner {
+            inner: MacOsRestoreMockRunner {
+                inner: inner_mock,
+                manifest,
+                meta_dir_posix: DEFAULT_META_DIR.into(),
+                compose_yaml: Some("services:\n  web:\n    image: nginx:alpine\n".into()),
+                tar_volumes: vec![],
+                fs_fallback_volumes: vec![],
+            },
+        };
+
+        let err = run_restore_macos(
+            &runner,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: dest.clone(),
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: None,
+                cache_dir: None,
+                cleanup_archives: false,
+                force_amd64: false,
+                no_start: false,
+                dry_run: false,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                extra_includes: vec![],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no space left on device"),
+            "expected selective restore error: {err:#}"
+        );
+
+        let report_path = dest.join("MIGRATION_REPORT.md");
+        assert!(
+            report_path.is_file(),
+            "MIGRATION_REPORT.md must still be written on selective restore failure"
+        );
+        let report = fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("selective filesystem restore failed"));
+        assert!(report.contains("no space left on device"));
+        assert!(report.contains("app.sql"));
+    }
+
+    #[test]
+    fn test_overwrite_volumes_tar_precheck_suppresses_stdout_and_uses_long_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("pg_data.tar"), b"fake-tar").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+        mock.push_response(
+            "docker ps -q --filter volume=pg_data",
+            CommandOutput::ok(""),
+        );
+        mock.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
+
+        let res = import_named_volumes(
+            &mock,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            true,
+        )
+        .expect("overwrite import should succeed");
+        assert_eq!(res.imported, vec!["pg_data".to_string()]);
+
+        let calls = mock.calls();
+        let precheck = calls
+            .iter()
+            .find(|c| {
+                c.program == "docker"
+                    && c.args.first().map(String::as_str) == Some("run")
+                    && c.args
+                        .iter()
+                        .any(|a| a == "tar -tf \"$1\" >/dev/null")
+            })
+            .expect("expected shell-wrapped tar -tf precheck call");
+        assert!(precheck.args.contains(&"sh".to_string()));
+        assert!(precheck.args.contains(&"-c".to_string()));
+        assert!(precheck.args.contains(&"_".to_string()));
+        assert!(precheck.args.contains(&"/src/pg_data.tar".to_string()));
+        assert_eq!(precheck.max_stdout_bytes, Some(64 * 1024));
+        assert_eq!(precheck.timeout_secs, Some(1800));
+
+        let extract_call = calls
+            .iter()
+            .find(|c| {
+                c.program == "docker"
+                    && c.args.first().map(String::as_str) == Some("run")
+                    && c.args.iter().any(|a| a.contains("tar -xpf /src/pg_data.tar -C /dst"))
+            })
+            .expect("expected tar extraction docker run call");
+        assert_eq!(extract_call.timeout_secs, Some(1800));
+
+        // Also verify validate_docker_bind_host_dir rejects ':' in volume archive dir
+        let err = validate_docker_bind_host_dir("/Users/alice/restore:2026/meta", "volume archive directory")
+            .unwrap_err();
+        assert!(err.to_string().contains("volume archive directory"));
+        assert!(err.to_string().contains("':'"));
     }
 }

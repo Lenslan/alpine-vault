@@ -896,9 +896,9 @@ pub(crate) fn sanitize_archive_stem(name: &str) -> String {
     sanitized
 }
 
-pub(crate) fn validate_docker_bind_host_dir(dir_str: &str) -> Result<()> {
+pub(crate) fn validate_docker_bind_host_dir(path: &str, label: &str) -> Result<()> {
     let rest = if cfg!(windows) {
-        let stripped = dir_str.strip_prefix(r"\\?\").unwrap_or(dir_str);
+        let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
         let bytes = stripped.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             &stripped[2..]
@@ -906,11 +906,11 @@ pub(crate) fn validate_docker_bind_host_dir(dir_str: &str) -> Result<()> {
             stripped
         }
     } else {
-        dir_str
+        path
     };
     if rest.contains(':') {
         bail!(
-            "Docker volume export directory '{dir_str}' contains ':', which is forbidden in Docker `-v` bind mount syntax; configure a meta_dir path without ':'"
+            "Docker {label} '{path}' contains ':', which is forbidden in Docker `-v` bind mount syntax; use a directory path without ':'"
         );
     }
     Ok(())
@@ -953,7 +953,7 @@ pub fn export_named_volumes(
 
     let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
     let out_dir_str = canonical_out_dir.to_string_lossy().to_string();
-    validate_docker_bind_host_dir(&out_dir_str)?;
+    validate_docker_bind_host_dir(&out_dir_str, "volume export directory")?;
     let mut seen_archives = HashSet::new();
     let mut exported = Vec::new();
 
@@ -2059,9 +2059,15 @@ mod tests {
         );
 
         // Host bind export dir containing ':' must be rejected cleanly
-        let err = validate_docker_bind_host_dir("/var/backups/meta:2026/volumes")
-            .expect_err("path containing ':' must be rejected");
+        let err = validate_docker_bind_host_dir(
+            "/var/backups/meta:2026/volumes",
+            "volume export directory",
+        )
+        .expect_err("path containing ':' must be rejected");
         assert!(err.to_string().contains("':'"));
-        assert!(validate_docker_bind_host_dir("/var/backups/meta/volumes").is_ok());
+        assert!(
+            validate_docker_bind_host_dir("/var/backups/meta/volumes", "volume export directory")
+                .is_ok()
+        );
     }
 }
