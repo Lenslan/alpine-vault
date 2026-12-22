@@ -18,6 +18,8 @@ pub struct CommandSpec {
     pub stream_stderr: bool,
     pub ignore_shutdown: bool,
     pub max_stdout_bytes: Option<usize>,
+    pub stdout_line_suffix_filter: Vec<String>,
+    pub priority_stdout_substrings: Vec<String>,
 }
 
 impl CommandSpec {
@@ -32,6 +34,8 @@ impl CommandSpec {
             stream_stderr: false,
             ignore_shutdown: false,
             max_stdout_bytes: None,
+            stdout_line_suffix_filter: Vec::new(),
+            priority_stdout_substrings: Vec::new(),
         }
     }
 
@@ -81,6 +85,32 @@ impl CommandSpec {
 
     pub fn max_stdout_bytes(mut self, limit: usize) -> Self {
         self.max_stdout_bytes = Some(limit);
+        self
+    }
+
+    pub fn stdout_line_suffix_filter<I, S>(mut self, suffixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.stdout_line_suffix_filter = suffixes
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn priority_stdout_substrings<I, S>(mut self, needles: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.priority_stdout_substrings = needles
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.is_empty())
+            .collect();
         self
     }
 }
@@ -200,23 +230,38 @@ fn read_line_capped<R: BufRead>(
     Ok(total_read)
 }
 
+const DEFAULT_FILTERED_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn matches_any_substring(line: &[u8], needles: &[String]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let s = String::from_utf8_lossy(line);
+    needles.iter().any(|n| !n.is_empty() && s.contains(n.as_str()))
+}
+
 #[derive(Default)]
 struct BoundedStdoutState {
     summary: Vec<u8>,
+    pinned_errors: Vec<u8>,
     errors: Vec<u8>,
     tail: VecDeque<Vec<u8>>,
     tail_bytes: usize,
 }
 
 impl BoundedStdoutState {
-    fn push_line(&mut self, line_buf: &[u8], limit: usize) {
+    fn push_line(&mut self, line_buf: &[u8], limit: usize, priority_substrings: &[String]) {
         if limit == 0 || line_buf.is_empty() {
             return;
         }
         if is_summary_json_line(line_buf) {
             append_bounded(&mut self.summary, line_buf, limit);
         } else if is_error_json_line(line_buf) {
-            append_bounded(&mut self.errors, line_buf, limit);
+            if matches_any_substring(line_buf, priority_substrings) {
+                append_bounded(&mut self.pinned_errors, line_buf, limit);
+            } else {
+                append_bounded(&mut self.errors, line_buf, limit);
+            }
         } else if line_buf.len() >= limit {
             self.tail.clear();
             let start = line_buf.len() - limit;
@@ -237,8 +282,13 @@ impl BoundedStdoutState {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(self.tail_bytes + self.errors.len() + self.summary.len() + 2);
+        let mut out = Vec::with_capacity(
+            self.tail_bytes
+                + self.errors.len()
+                + self.pinned_errors.len()
+                + self.summary.len()
+                + 3,
+        );
         for chunk in &self.tail {
             out.extend_from_slice(chunk);
         }
@@ -247,6 +297,12 @@ impl BoundedStdoutState {
                 out.push(b'\n');
             }
             out.extend_from_slice(&self.errors);
+        }
+        if !self.pinned_errors.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&self.pinned_errors);
         }
         if !self.summary.is_empty() {
             if !out.is_empty() && !out.ends_with(b"\n") {
@@ -261,6 +317,7 @@ impl BoundedStdoutState {
 fn read_bounded_stdout_into<R: Read>(
     reader: R,
     limit: usize,
+    priority_substrings: &[String],
     state: &Arc<Mutex<BoundedStdoutState>>,
 ) -> std::io::Result<()> {
     let mut buf_reader = BufReader::new(reader);
@@ -282,7 +339,47 @@ fn read_bounded_stdout_into<R: Read>(
         state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_line(&line_buf, limit);
+            .push_line(&line_buf, limit, priority_substrings);
+    }
+    Ok(())
+}
+
+/// Streams stdout line-by-line in O(1) memory, retaining ONLY lines (trimmed of trailing `\r\n`)
+/// whose suffix matches any entry in `suffixes`, capped at `limit` bytes. Always drains `reader`
+/// to EOF so child processes never stall on a full pipe.
+fn read_filtered_stdout_into<R: Read>(
+    reader: R,
+    suffixes: &[String],
+    limit: usize,
+    out: &Arc<Mutex<Vec<u8>>>,
+) -> std::io::Result<()> {
+    let mut buf_reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let max_line = if limit == 0 {
+        0
+    } else {
+        limit.max(64 * 1024)
+    };
+
+    loop {
+        let n = read_line_capped(&mut buf_reader, &mut line_buf, max_line)?;
+        if n == 0 {
+            break;
+        }
+        if limit == 0 || line_buf.is_empty() {
+            continue;
+        }
+        let line_lossy = String::from_utf8_lossy(&line_buf);
+        let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
+        if suffixes.iter().any(|suf| trimmed.ends_with(suf.as_str())) {
+            let bytes = trimmed.as_bytes();
+            let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+            let needed = bytes.len().saturating_add(1);
+            if guard.len().saturating_add(needed) <= limit {
+                guard.extend_from_slice(bytes);
+                guard.push(b'\n');
+            }
+        }
     }
     Ok(())
 }
@@ -290,16 +387,39 @@ fn read_bounded_stdout_into<R: Read>(
 /// Reads stdout line-by-line while capping RAM usage:
 /// - Retains `"message_type":"summary"` lines in their own dedicated buffer up to `limit` bytes
 ///   so even massive floods of `"message_type":"error"` lines can never evict or drop the summary.
-/// - Retains `"message_type":"error"` lines in a separate buffer up to `limit` bytes.
+/// - Retains priority `"message_type":"error"` lines matching `priority_substrings` in a dedicated
+///   `pinned_errors` buffer up to `limit` bytes so massive non-top-level error storms never evict them.
+/// - Retains other `"message_type":"error"` lines in a separate buffer up to `limit` bytes.
 /// - Retains a rolling tail buffer of recent non-priority lines capped at `limit` bytes.
 /// - Caps single-line allocations at `max(limit, 64 KiB)` to prevent OOM on newline-less binary output.
 /// - Always drains the underlying reader to EOF so child processes never stall on a full pipe.
 #[cfg(test)]
 fn read_bounded_stdout<R: Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+    read_bounded_stdout_with_priority(reader, limit, &[])
+}
+
+#[cfg(test)]
+fn read_bounded_stdout_with_priority<R: Read>(
+    reader: R,
+    limit: usize,
+    priority_substrings: &[String],
+) -> std::io::Result<Vec<u8>> {
     let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
-    read_bounded_stdout_into(reader, limit, &state)?;
+    read_bounded_stdout_into(reader, limit, priority_substrings, &state)?;
     let out = state.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
     Ok(out)
+}
+
+#[cfg(test)]
+fn read_filtered_stdout<R: Read>(
+    reader: R,
+    suffixes: &[String],
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    read_filtered_stdout_into(reader, suffixes, limit, &out)?;
+    let buf = out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok(buf)
 }
 
 const MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
@@ -412,9 +532,25 @@ struct PipeReaderHandle {
 fn spawn_stdout_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     max_stdout_bytes: Option<usize>,
+    stdout_line_suffix_filter: &[String],
+    priority_stdout_substrings: &[String],
 ) -> Option<PipeReaderHandle> {
     pipe.map(|reader| {
         let (tx, rx) = mpsc::channel();
+        if !stdout_line_suffix_filter.is_empty() {
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            let shared_bg = Arc::clone(&shared);
+            let suffixes = stdout_line_suffix_filter.to_vec();
+            let limit = max_stdout_bytes.unwrap_or(DEFAULT_FILTERED_STDOUT_BYTES);
+            thread::spawn(move || {
+                let res = read_filtered_stdout_into(reader, &suffixes, limit, &shared_bg);
+                let _ = tx.send(res);
+            });
+            return PipeReaderHandle {
+                done_rx: rx,
+                buffer: SharedPipeBuffer::Raw(shared),
+            };
+        }
         match max_stdout_bytes {
             None => {
                 let shared = Arc::new(Mutex::new(Vec::new()));
@@ -447,8 +583,9 @@ fn spawn_stdout_reader<R: Read + Send + 'static>(
             Some(limit) => {
                 let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
                 let state_bg = Arc::clone(&state);
+                let priority = priority_stdout_substrings.to_vec();
                 thread::spawn(move || {
-                    let res = read_bounded_stdout_into(reader, limit, &state_bg);
+                    let res = read_bounded_stdout_into(reader, limit, &priority, &state_bg);
                     let _ = tx.send(res);
                 });
                 PipeReaderHandle {
@@ -532,17 +669,35 @@ fn spawn_stdin_writer(
     }))
 }
 
+#[cfg(unix)]
+fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
+    // Try GNU coreutils `kill -s <SIG> -- -<pgid>` first; fall back to `kill -<SIG> -<pgid>`
+    // for Alpine BusyBox and macOS BSD `/bin/kill` (which reject `--` after `-s <SIG>`).
+    let gnu_ok = Command::new("kill")
+        .args(["-s", sig_name, "--", neg_pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !gnu_ok {
+        let sig_flag = format!("-{sig_name}");
+        let _ = Command::new("kill")
+            .args([sig_flag.as_str(), neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
     #[cfg(unix)]
     {
         let pgid = child.id();
         let neg_pgid = format!("-{pgid}");
-        let _ = Command::new("kill")
-            .args(["-s", "TERM", "--", neg_pgid.as_str()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        send_pgid_signal("TERM", &neg_pgid);
 
         let grace_ms = grace_period_secs.map_or(5_000, |s| s.saturating_mul(1_000));
         let grace_deadline = Instant::now() + Duration::from_millis(grace_ms);
@@ -559,12 +714,7 @@ fn terminate_child(child: &mut Child, grace_period_secs: Option<u64>) {
             }
         }
 
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", neg_pgid.as_str()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        send_pgid_signal("KILL", &neg_pgid);
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -666,7 +816,12 @@ impl CommandRunner for RealRunner {
             .spawn()
             .with_context(|| format!("failed to spawn command `{}`", spec.program))?;
 
-        let stdout_handle = spawn_stdout_reader(child.stdout.take(), spec.max_stdout_bytes);
+        let stdout_handle = spawn_stdout_reader(
+            child.stdout.take(),
+            spec.max_stdout_bytes,
+            &spec.stdout_line_suffix_filter,
+            &spec.priority_stdout_substrings,
+        );
         let stderr_handle = spawn_pipe_reader(
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
@@ -1311,7 +1466,7 @@ mod tests {
             first_chunk: Some(b"partial-unbounded-stdout\n".to_vec()),
             release_rx: rx1,
         };
-        let handle1 = spawn_stdout_reader(Some(reader1), None);
+        let handle1 = spawn_stdout_reader(Some(reader1), None, &[], &[]);
         let partial1 = join_pipe_reader_with_timeout(
             handle1,
             "test-cmd",
@@ -1331,7 +1486,7 @@ mod tests {
             first_chunk: Some(summary.as_bytes().to_vec()),
             release_rx: rx2,
         };
-        let handle2 = spawn_stdout_reader(Some(reader2), Some(1024));
+        let handle2 = spawn_stdout_reader(Some(reader2), Some(1024), &[], &[]);
         let partial2 = join_pipe_reader_with_timeout(
             handle2,
             "restic",
@@ -1409,5 +1564,121 @@ mod tests {
         let calls = rec.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].timeout_secs, Some(15));
+    }
+
+    #[test]
+    fn test_stdout_line_suffix_filter_retains_early_markers_across_massive_output() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        payload.push_str("snapshot deadbeef of [/] at 2026-12-22:\n");
+        payload.push_str("/etc/alpine-vault/meta/manifest.json\r\n");
+        payload.push_str("/home/alice/backup/meta/system.json\n");
+        for i in 0..5000 {
+            payload.push_str(&format!(
+                "/usr/share/doc/package-{i:05}/very-long-file-name-for-padding.txt\n"
+            ));
+        }
+        payload.push_str("/var/backups/alpine-vault/meta/manifest.json\n");
+        assert!(
+            payload.len() > 300_000,
+            "expected massive ls output (>300 KB), got {} bytes",
+            payload.len()
+        );
+
+        let suffixes = vec!["/manifest.json".to_string(), "/system.json".to_string()];
+        let captured =
+            read_filtered_stdout(Cursor::new(payload.as_bytes()), &suffixes, 4096).unwrap();
+        let lines: Vec<&str> = std::str::from_utf8(&captured).unwrap().lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "/etc/alpine-vault/meta/manifest.json",
+                "/home/alice/backup/meta/system.json",
+                "/var/backups/alpine-vault/meta/manifest.json",
+            ],
+            "early marker paths must NEVER be evicted by massive trailing output"
+        );
+
+        // Verify CommandSpec builder and RealRunner::run wire stdout_line_suffix_filter cleanly
+        let spec = if cfg!(windows) {
+            CommandSpec::new("cmd")
+                .args([
+                    "/C",
+                    "echo /etc/meta/manifest.json& echo /usr/bin/noise& echo /opt/meta/system.json",
+                ])
+                .stdout_line_suffix_filter(["/manifest.json", "/system.json"])
+        } else {
+            CommandSpec::new("sh")
+                .args([
+                    "-c",
+                    "printf '/etc/meta/manifest.json\\n/usr/bin/noise\\n/opt/meta/system.json\\n'",
+                ])
+                .stdout_line_suffix_filter(["/manifest.json", "/system.json"])
+        };
+        assert_eq!(
+            spec.stdout_line_suffix_filter,
+            vec!["/manifest.json".to_string(), "/system.json".to_string()]
+        );
+        let out = RealRunner.run(&spec).expect("filtered RealRunner::run");
+        assert!(out.success());
+        let out_lines: Vec<&str> = out.stdout.lines().collect();
+        assert_eq!(
+            out_lines,
+            vec!["/etc/meta/manifest.json", "/opt/meta/system.json"]
+        );
+    }
+
+    #[test]
+    fn test_bounded_stdout_preserves_pinned_top_level_error_behind_massive_other_errors() {
+        use std::io::Cursor;
+
+        let mut payload = String::new();
+        // Flood > 64 KiB of non-top-level error lines first so the general `errors` buffer fills up completely.
+        for i in 0..1000 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"error\",\"during\":\"archival\",\"item\":\"/var/cache/noise/file-{i:05}\",\"error\":\"permission denied\"}}\n"
+            ));
+        }
+        let top_level_error = r#"{"message_type":"error","during":"archival","item":"/srv/critical-data","error":"permission denied"}"#;
+        payload.push_str(top_level_error);
+        payload.push('\n');
+        let summary_line =
+            r#"{"message_type":"summary","total_files_processed":1000,"snapshot_id":"pinned1234567890"}"#;
+        payload.push_str(summary_line);
+        payload.push('\n');
+
+        let limit = 1024;
+        let priority = vec!["/srv/critical-data".to_string()];
+        let captured =
+            read_bounded_stdout_with_priority(Cursor::new(payload.as_bytes()), limit, &priority)
+                .unwrap();
+        let captured_str = String::from_utf8(captured).unwrap();
+
+        assert!(
+            captured_str.contains(top_level_error),
+            "pinned top-level include_paths error must NEVER be evicted behind massive non-top-level error storm"
+        );
+        assert!(
+            captured_str.contains(summary_line),
+            "summary line must still be preserved"
+        );
+        assert!(
+            captured_str.trim_end().ends_with(summary_line),
+            "summary line must remain at the end of bounded stdout"
+        );
+        assert!(
+            captured_str.len() <= limit * 4 + 3,
+            "bounded stdout ({} bytes) exceeded cap",
+            captured_str.len()
+        );
+
+        // Verify CommandSpec builder populates priority_stdout_substrings
+        let spec = CommandSpec::new("restic")
+            .priority_stdout_substrings(["/srv/critical-data", "", "/etc"]);
+        assert_eq!(
+            spec.priority_stdout_substrings,
+            vec!["/srv/critical-data".to_string(), "/etc".to_string()]
+        );
     }
 }

@@ -318,6 +318,7 @@ impl<'a> ResticRepo<'a> {
             .base_cmd()
             .stream_stderr(true)
             .max_stdout_bytes(4 * 1024 * 1024)
+            .priority_stdout_substrings(req.paths.iter().cloned())
             .args([
                 "backup",
                 "--json",
@@ -624,6 +625,44 @@ impl<'a> ResticRepo<'a> {
             .lines()
             .map(|line| line.trim_end_matches('\r'))
             .filter(|line| line.starts_with('/'))
+            .map(ToString::to_string)
+            .collect();
+        Ok(paths)
+    }
+
+    /// Streams `restic ls -- <snapshot>` using O(1) suffix filtering to retain only metadata
+    /// marker paths (`*/manifest.json` and `*/system.json`), preventing early `/etc/...` or
+    /// `/home/...` metadata paths from being evicted behind massive `/usr`/`/var` listings.
+    pub fn ls_meta_marker_paths(&self, snapshot: &str) -> Result<Vec<String>> {
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            bail!("restic ls requires a non-empty snapshot ID");
+        }
+
+        let cmd = self
+            .base_cmd()
+            .stdout_line_suffix_filter(["/manifest.json", "/system.json"])
+            .args(["ls", "--", snapshot]);
+        let out = self
+            .runner
+            .run(&cmd)
+            .with_context(|| format!("failed to execute `restic ls {snapshot}`"))?;
+        if !out.success() {
+            bail!(
+                "restic ls '{snapshot}' failed (exit {}): {}",
+                out.status_code,
+                out.stderr.trim()
+            );
+        }
+
+        let paths = out
+            .stdout
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| {
+                line.starts_with('/')
+                    && (line.ends_with("/manifest.json") || line.ends_with("/system.json"))
+            })
             .map(ToString::to_string)
             .collect();
         Ok(paths)
@@ -1527,5 +1566,59 @@ mod tests {
         // Empty repo with host=None falls back to "latest"
         mock.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
         assert_eq!(repo.resolve_snapshot_id("latest", None).unwrap(), "latest");
+    }
+
+    #[test]
+    fn test_ls_meta_marker_paths_sets_suffix_filter_and_backup_sets_priority_substrings() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic ls -- deadbeef",
+            CommandOutput::ok(concat!(
+                "snapshot deadbeef of [/] at 2026-12-22:\n",
+                "/etc/alpine-vault/meta/manifest.json\r\n",
+                "/usr/bin/env\n",
+                "/var/backups/alpine-vault/meta/system.json\n",
+                "relative/manifest.json\n",
+            )),
+        );
+        mock.push_response(
+            "restic",
+            CommandOutput::ok(r#"{"message_type":"summary","snapshot_id":"deadbeef"}"#),
+        );
+
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        let markers = repo.ls_meta_marker_paths("deadbeef").unwrap();
+        assert_eq!(
+            markers,
+            vec![
+                "/etc/alpine-vault/meta/manifest.json".to_string(),
+                "/var/backups/alpine-vault/meta/system.json".to_string(),
+            ]
+        );
+        assert!(repo.ls_meta_marker_paths("   ").is_err());
+
+        let req = BackupRequest {
+            paths: vec!["/srv/data".into(), "/var/backups/meta".into()],
+            excludes: vec![],
+            tags: vec!["alpine-vault".into()],
+            host_id: None,
+            one_file_system: false,
+            compression: CompressionMode::Auto,
+            pack_size_mib: 64,
+            allow_partial_backup: true,
+        };
+        repo.backup(&req).unwrap();
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].args, vec!["ls", "--", "deadbeef"]);
+        assert_eq!(
+            calls[0].stdout_line_suffix_filter,
+            vec!["/manifest.json".to_string(), "/system.json".to_string()]
+        );
+        assert_eq!(
+            calls[1].priority_stdout_substrings,
+            vec!["/srv/data".to_string(), "/var/backups/meta".to_string()]
+        );
     }
 }

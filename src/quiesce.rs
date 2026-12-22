@@ -46,38 +46,51 @@ fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> 
         None => PathBuf::from(tmp_name),
     };
 
-    #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res: Result<()> = (|| {
+            let mut file = opts.open(&tmp_path).with_context(|| {
                 format!(
                     "failed to create temporary quiesce state file '{}'",
                     tmp_path.display()
                 )
             })?;
-        file.write_all(json.as_bytes()).with_context(|| {
-            format!(
-                "failed to write temporary quiesce state file '{}'",
-                tmp_path.display()
-            )
-        })?;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp_path, json).with_context(|| {
-            format!(
-                "failed to write temporary quiesce state file '{}'",
-                tmp_path.display()
-            )
-        })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(json.as_bytes()).with_context(|| {
+                format!(
+                    "failed to write temporary quiesce state file '{}'",
+                    tmp_path.display()
+                )
+            })?;
+            file.flush().with_context(|| {
+                format!(
+                    "failed to flush temporary quiesce state file '{}'",
+                    tmp_path.display()
+                )
+            })?;
+            file.sync_all().with_context(|| {
+                format!(
+                    "failed to fsync temporary quiesce state file '{}'",
+                    tmp_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
 
     if let Err(err) = std::fs::rename(&tmp_path, state_file) {
@@ -514,18 +527,22 @@ impl<'a> ServiceGuard<'a> {
                         let after_set: HashSet<String> = after_started.into_iter().collect();
                         let already: HashSet<String> =
                             guard.stopped_openrc.iter().cloned().collect();
-                        let mut added = false;
+                        let mut cascaded: Vec<String> = Vec::new();
                         for svc in &before_started {
                             if !after_set.contains(svc) && !already.contains(svc) {
                                 tracing::info!(
                                     service = %svc,
                                     "detected OpenRC service cascade-stopped by dependency; recording for restart"
                                 );
-                                guard.stopped_openrc.push(svc.clone());
-                                added = true;
+                                cascaded.push(svc.clone());
                             }
                         }
-                        if added {
+                        if !cascaded.is_empty() {
+                            // Prepend cascaded upper-layer dependents to the FRONT of `stopped_openrc`
+                            // so `ServiceGuard::drop` (which iterates in reverse order) starts base
+                            // dependencies FIRST and cascaded dependents AFTER.
+                            cascaded.append(&mut guard.stopped_openrc);
+                            guard.stopped_openrc = cascaded;
                             guard.persist_state();
                         }
                     }
@@ -1793,13 +1810,13 @@ mod tests {
             .expect("OpenRC quiesce with exit-16 and cascade should succeed");
             assert_eq!(
                 guard.stopped_openrc(),
-                &["postgresql", "redis", "php-fpm83"]
+                &["php-fpm83", "postgresql", "redis"]
             );
             let saved: QuiescedState =
                 serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
             assert_eq!(
                 saved.stopped_openrc,
-                vec!["postgresql", "redis", "php-fpm83"]
+                vec!["php-fpm83", "postgresql", "redis"]
             );
         }
 
@@ -1812,10 +1829,10 @@ mod tests {
                 "rc-service redis status",
                 "rc-service redis stop",
                 "rc-status --servicelist",
-                // Drop restarts cascaded service + configured services in reverse order
-                "rc-service php-fpm83 start",
+                // Drop restarts base services FIRST and cascaded upper-layer dependent AFTER
                 "rc-service redis start",
                 "rc-service postgresql start",
+                "rc-service php-fpm83 start",
             ]
         );
 
@@ -1868,6 +1885,61 @@ mod tests {
                 "id -u",
                 "brew services start redis",
             ]
+        );
+    }
+
+    #[test]
+    fn test_openrc_cascaded_dependent_restarts_after_base_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("openrc-cascade-order.json");
+
+        let mock = MockRunner::new();
+        mock.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " postgresql                               [  started  ]\n\
+                 webapp-dep                               [  started  ]\n",
+            ),
+        );
+        mock.push_response(
+            "rc-service postgresql status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        mock.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " postgresql                               [  stopped  ]\n\
+                 webapp-dep                               [  stopped  ]\n",
+            ),
+        );
+
+        let cfg = QuiesceConfig {
+            stop_openrc_services: vec!["postgresql".into()],
+            ..Default::default()
+        };
+        {
+            let guard = ServiceGuard::quiesce_with_state_file(
+                &mock,
+                &cfg,
+                TargetOs::Alpine,
+                Some(state_file.clone()),
+            )
+            .expect("quiesce should succeed");
+            assert_eq!(guard.stopped_openrc(), &["webapp-dep", "postgresql"]);
+        }
+
+        let calls = format_calls(&mock.calls());
+        let pg_start_idx = calls
+            .iter()
+            .position(|c| c == "rc-service postgresql start")
+            .expect("postgresql must be restarted");
+        let webapp_start_idx = calls
+            .iter()
+            .position(|c| c == "rc-service webapp-dep start")
+            .expect("cascaded webapp-dep must be restarted");
+        assert!(
+            pg_start_idx < webapp_start_idx,
+            "base dependency `rc-service postgresql start` must run BEFORE cascaded `rc-service webapp-dep start`; calls={calls:?}"
         );
     }
 }

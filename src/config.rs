@@ -649,6 +649,14 @@ pub(crate) fn canonicalize_best_effort(path: &str) -> String {
     normalize_posix_path(trimmed)
 }
 
+const SYSTEM_VIRTUAL_PATHS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
+
+fn is_system_virtual_path(path: &str) -> bool {
+    SYSTEM_VIRTUAL_PATHS
+        .iter()
+        .any(|vp| path_is_same_or_under(path, vp))
+}
+
 fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
     // Required absolute paths: meta_dir & password_file
     if !is_absolute_unix_or_native(&cfg.repository.meta_dir) {
@@ -662,6 +670,15 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 &cfg.repository.meta_dir,
                 "Use an absolute path such as '/var/backups/alpine-vault/meta'.",
             )),
+        );
+    } else if is_system_virtual_path(&cfg.repository.meta_dir) {
+        report.push_error(
+            "repository.meta_dir",
+            format!(
+                "must not reside under system virtual filesystem '/proc', '/sys', '/dev', or '/run' (got '{}'), which is always excluded by Restic at runtime",
+                cfg.repository.meta_dir
+            ),
+            Some("Place 'repository.meta_dir' on persistent local storage such as '/var/backups/alpine-vault/meta'.".to_string()),
         );
     }
     if !is_absolute_unix_or_native(&cfg.repository.password_file) {
@@ -794,7 +811,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
         }
     }
 
-    // Include paths must all be absolute
+    // Include paths must all be absolute and not under virtual system filesystems
     for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
         if !is_absolute_unix_or_native(inc) {
             report.push_error(
@@ -804,6 +821,14 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                     inc,
                     "Specify an absolute directory or file path.",
                 )),
+            );
+        } else if is_system_virtual_path(inc) {
+            report.push_error(
+                format!("backup.include_paths[{idx}]"),
+                format!(
+                    "must not reside under system virtual filesystem '/proc', '/sys', '/dev', or '/run' (got '{inc}'), which is always excluded by Restic at runtime"
+                ),
+                Some("Remove this virtual filesystem path from 'backup.include_paths'.".to_string()),
             );
         }
     }
@@ -985,6 +1010,25 @@ fn exclude_matches_target(target: &str, exclude: &str) -> bool {
             .any(|seg| simple_glob_match(pat, seg))
     {
         return true;
+    }
+    // Multi-segment relative Restic pattern (does not start with `/`, contains `/`):
+    // matches trailing subpath on target or any of its ancestor directories
+    // (e.g. `"db_dumps/*.sql"`, `"alpine-vault/meta"`, `"docker/volume_archives"`).
+    if !pat.starts_with('/') && pat.contains('/') {
+        let rel_pat = format!("**/{pat}");
+        if simple_glob_match(&rel_pat, &norm_target) {
+            return true;
+        }
+        let mut cur = norm_target.as_str();
+        while let Some(idx) = cur.rfind('/') {
+            if idx == 0 {
+                break;
+            }
+            cur = &cur[..idx];
+            if simple_glob_match(&rel_pat, cur) {
+                return true;
+            }
+        }
     }
     if path_is_same_or_under(&norm_target, pat) {
         return true;
@@ -3152,6 +3196,130 @@ enabled = false
             readable_report.is_ok(true),
             "0644 without sensitive commands should pass, got:\n{}",
             readable_report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_round7_rejects_system_virtual_paths_but_allows_tmp() {
+        let bad_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/proc", "/sys/fs/cgroup", "/dev/shm", "/run/secrets", "/tmp/my-app"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/run/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (_, report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        for expected_field in [
+            "repository.meta_dir",
+            "backup.include_paths[0]",
+            "backup.include_paths[1]",
+            "backup.include_paths[2]",
+            "backup.include_paths[3]",
+        ] {
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error && d.field == expected_field
+                }),
+                "expected Severity::Error for '{expected_field}', got:\n{}",
+                report.format_human()
+            );
+        }
+        // `/tmp/my-app` must NOT be rejected
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "backup.include_paths[4]"),
+            "/tmp/... include_paths must be allowed, got:\n{}",
+            report.format_human()
+        );
+
+        // `/tmp/...` for both include_paths and meta_dir passes validation cleanly
+        let tmp_ok_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/tmp/data-dir"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/tmp/alpine-vault-meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (_, ok_report) = parse_and_validate_str(tmp_ok_toml, TargetOs::Alpine, false);
+        assert!(
+            ok_report.is_ok(true),
+            "/tmp paths should validate cleanly, got:\n{}",
+            ok_report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_round7_multi_segment_relative_excludes_rejected() {
+        let bad_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/srv/myapp/data"]
+export_docker_volumes = "auto"
+extra_excludes = [
+    "db_dumps/*.sql",
+    "alpine-vault/meta",
+    "docker/volume_archives",
+    "meta/manifest.json",
+    "myapp/data",
+    "unrelated/cache/*.tmp",
+]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[[quiesce.db_dumps]]
+name = "mysql"
+command = "mysqldump --all-databases"
+output_filename = "mysql.sql"
+"#;
+        let (_, report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        assert!(report.has_errors());
+        for (idx, expected_substr) in [
+            (0, "mysql.sql"),
+            (1, "meta_dir"),
+            (2, "vol.tar"),
+            (3, "manifest.json"),
+            (4, "include_paths[0]"),
+        ] {
+            let field = format!("backup.extra_excludes[{idx}]");
+            assert!(
+                report.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.field == field
+                        && d.message.contains(expected_substr)
+                }),
+                "expected error on {field} mentioning '{expected_substr}', got:\n{}",
+                report.format_human()
+            );
+        }
+        // Unrelated multi-segment relative exclude must not false-positive
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "backup.extra_excludes[5]"),
+            "unrelated relative exclude should not error:\n{}",
+            report.format_human()
         );
     }
 }

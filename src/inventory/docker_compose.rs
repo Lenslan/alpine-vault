@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::platform::normalize_posix_path;
 use crate::runner::{CommandRunner, CommandSpec};
@@ -915,6 +916,8 @@ pub(crate) fn validate_docker_bind_host_dir(dir_str: &str) -> Result<()> {
     Ok(())
 }
 
+static VOLUME_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
 /// `.tar` archive into `out_dir` using an ephemeral helper container image (`helper_image`,
 /// falling back to `"alpine:latest"` when blank).
@@ -955,7 +958,7 @@ pub fn export_named_volumes(
     let mut exported = Vec::new();
 
     let pid = std::process::id();
-    for (idx, vol) in volumes.iter().enumerate() {
+    for vol in volumes {
         let vol_trimmed = vol.trim();
         if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
             continue;
@@ -970,7 +973,8 @@ pub fn export_named_volumes(
             );
         }
 
-        let container_name = format!("alpine-vault-vol-{pid}-{idx}");
+        let seq = VOLUME_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let container_name = format!("alpine-vault-vol-{pid}-{seq}");
         let mut spec = CommandSpec::new("docker").args([
             "run",
             "--rm",
@@ -1438,6 +1442,18 @@ mod tests {
             .args
             .contains(&"alpine:latest".to_string()));
         assert_eq!(fallback_mock.calls()[0].timeout_secs, None);
+
+        // Two separate export_named_volumes calls in the same process must use distinct container names
+        let name_of = |spec: &CommandSpec| -> String {
+            let idx = spec.args.iter().position(|a| a == "--name").unwrap();
+            spec.args[idx + 1].clone()
+        };
+        let first_call_name = name_of(&calls[0]);
+        let second_call_name = name_of(&calls[1]);
+        let third_call_name = name_of(&fallback_mock.calls()[0]);
+        assert_ne!(first_call_name, second_call_name);
+        assert_ne!(first_call_name, third_call_name);
+        assert_ne!(second_call_name, third_call_name);
 
         // Non-zero exit from docker returns error and cleans up named helper container via `docker rm -f`.
         let failing = MockRunner::new();

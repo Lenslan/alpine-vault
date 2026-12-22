@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -15,9 +15,9 @@ use tracing::{error, info, warn};
 
 use crate::cloud_sync::{
     check_or_write_mirror_owner, compute_mirror_owner_id, execute_sync_with_options,
-    make_throttled_mount_check, parse_data_sample, verify_cloud_mount_health,
-    verify_cloud_mount_health_with_wait, verify_remote_mirror, DataSample, MountToken, SyncStats,
-    VerifyDiff,
+    is_mounted_in_proc_mounts, make_throttled_mount_check, parse_data_sample, run_with_timeout,
+    verify_cloud_mount_health, verify_cloud_mount_health_with_wait, verify_remote_mirror,
+    DataSample, MountToken, SyncStats, VerifyDiff,
 };
 use crate::config::{
     canonicalize_best_effort, validate_config, BackupMode, Config, DumpTiming, StorageMode,
@@ -79,7 +79,7 @@ fn local_base_hash12(cfg: &Config) -> String {
     hash12
 }
 
-const SYSTEM_VIRTUAL_EXCLUDES: &[&str] = &["/proc", "/sys", "/dev", "/run", "/tmp"];
+const SYSTEM_VIRTUAL_EXCLUDES: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 
 static WRITE_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -123,17 +123,29 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-/// Resolves a writable state file path: if `preferred` already exists or its parent directory
-/// is writable (or can be created and written to), returns `preferred`; otherwise falls back
-/// to `fallback_state_dir().join(fallback_name)`.
+/// Resolves a writable state file path:
+/// - If `preferred` already exists, verifies BOTH `dir_is_writable(parent)` AND that the existing
+///   file can be opened for writing (`OpenOptions::new().write(true)`); if not writable, falls back
+///   to `fallback_state_dir().join(fallback_name)`.
+/// - Otherwise checks whether `parent` is writable (creating it if needed) and falls back if not.
 pub(crate) fn resolve_writable_state_path(preferred: PathBuf, fallback_name: &str) -> PathBuf {
-    if preferred.exists() {
-        return preferred;
-    }
     let parent = preferred
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if preferred.exists() {
+        let file_writable = fs::OpenOptions::new().write(true).open(&preferred).is_ok();
+        if parent.is_dir() && dir_is_writable(parent) && file_writable {
+            return preferred;
+        }
+        let fallback = fallback_state_dir().join(fallback_name);
+        warn!(
+            preferred = %preferred.display(),
+            fallback = %fallback.display(),
+            "existing preferred state path or its parent directory is not writable; using fallback state directory"
+        );
+        return fallback;
+    }
     if parent.is_dir() {
         if dir_is_writable(parent) {
             return preferred;
@@ -399,7 +411,7 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 }
 
 /// Filters uncovered Docker bind-mount sources before auto-including them in `directories` mode:
-/// rejects `"/"`, any path under [`SYSTEM_VIRTUAL_EXCLUDES`] (`/proc`, `/sys`, `/dev`, `/run`, `/tmp`),
+/// rejects `"/"`, any path under [`SYSTEM_VIRTUAL_EXCLUDES`] (`/proc`, `/sys`, `/dev`, `/run`) or `/tmp`,
 /// and any path overlapping `local_repo`, `cache_dir`, `cloud.mount_root`, `cloud.target_repo`,
 /// `password_file`, or `meta_dir` (logging a warning for each skipped dangerous bind mount).
 pub(crate) fn filter_safe_auto_include_binds(
@@ -442,10 +454,13 @@ pub(crate) fn filter_safe_auto_include_binds(
             continue;
         }
         let canon = canonicalize_best_effort(&norm);
-        let in_virtual = SYSTEM_VIRTUAL_EXCLUDES.iter().any(|v| {
-            path_is_same_or_under(&norm, v)
-                || (!canon.is_empty() && path_is_same_or_under(&canon, v))
-        });
+        let in_virtual = SYSTEM_VIRTUAL_EXCLUDES
+            .iter()
+            .chain(std::iter::once(&"/tmp"))
+            .any(|v| {
+                path_is_same_or_under(&norm, v)
+                    || (!canon.is_empty() && path_is_same_or_under(&canon, v))
+            });
         if in_virtual {
             warn!(
                 bind_source = %trimmed,
@@ -949,32 +964,145 @@ pub fn run_init(runner: &dyn CommandRunner, cfg: &Config, os: TargetOs) -> Resul
     Ok(lines.join("\n"))
 }
 
-/// Background `st_dev` monitor thread for `direct-cloud` Stage 4 (`restic backup`).
-/// Polls `mount_root` every 2 seconds and immediately triggers `shutdown.request()` if
-/// the FUSE mount disappears or changes device ID mid-backup.
+const MONITOR_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Background FUSE mount liveness monitor thread for `direct-cloud` Stage 4 (`restic backup`)
+/// and Stage 5 (`restic forget --prune` / `restic check`).
+///
+/// On Linux, checks `/proc/mounts` first (non-blocking procfs read) and then runs `fs::metadata`
+/// inside a bounded `run_with_timeout` watchdog so a hung `D`-state FUSE mount also triggers
+/// `mount_lost = true` and `shutdown.request()`. Teardown waits at most 2 seconds before detaching
+/// so a blocked FUSE call can never deadlock the main thread.
 struct DirectCloudMountMonitor {
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     mount_lost: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
+    teardown_timeout: Duration,
 }
 
 impl DirectCloudMountMonitor {
-    fn start(token: &MountToken, shutdown: &ShutdownFlag) -> Self {
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        let mount_lost = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_signal);
-        let lost_clone = Arc::clone(&mount_lost);
+    fn start(
+        token: &MountToken,
+        os: TargetOs,
+        io_timeout_secs: u64,
+        shutdown: &ShutdownFlag,
+    ) -> Self {
         let mount_root = token.mount_root.clone();
         #[cfg(unix)]
         let expected_dev = token.dev_id;
+        let probe_timeout_secs = io_timeout_secs.clamp(2, 10);
+
+        Self::start_with_probe(
+            Duration::from_secs(2),
+            MONITOR_TEARDOWN_TIMEOUT,
+            shutdown,
+            move || {
+                if os.is_linux() {
+                    match fs::read_to_string("/proc/mounts") {
+                        Ok(content) => {
+                            let root_str = mount_root.to_string_lossy();
+                            if !is_mounted_in_proc_mounts(&content, &root_str) {
+                                error!(
+                                    mount_root = %mount_root.display(),
+                                    "CloudDrive2 FUSE mount disappeared from /proc/mounts during direct-cloud operation; requesting immediate shutdown"
+                                );
+                                return false;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "failed to read /proc/mounts in DirectCloudMountMonitor; falling back to bounded metadata check"
+                            );
+                        }
+                    }
+                }
+
+                let mount_root_probe = mount_root.clone();
+                let probe_res = run_with_timeout(
+                    probe_timeout_secs,
+                    "DirectCloud FUSE mount monitor metadata check",
+                    move || {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let meta = fs::metadata(&mount_root_probe).with_context(|| {
+                                format!(
+                                    "mount root '{}' disappeared or is inaccessible",
+                                    mount_root_probe.display()
+                                )
+                            })?;
+                            if !meta.is_dir() {
+                                bail!(
+                                    "mount root '{}' is no longer a directory",
+                                    mount_root_probe.display()
+                                );
+                            }
+                            if meta.dev() != expected_dev {
+                                bail!(
+                                    "mount root '{}' device ID changed (expected {}, actual {})",
+                                    mount_root_probe.display(),
+                                    expected_dev,
+                                    meta.dev()
+                                );
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let meta = fs::metadata(&mount_root_probe).with_context(|| {
+                                format!(
+                                    "mount root '{}' disappeared or is inaccessible",
+                                    mount_root_probe.display()
+                                )
+                            })?;
+                            if !meta.is_dir() {
+                                bail!(
+                                    "mount root '{}' is no longer a directory",
+                                    mount_root_probe.display()
+                                );
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+
+                match probe_res {
+                    Ok(()) => true,
+                    Err(err) => {
+                        error!(
+                            mount_root = %mount_root.display(),
+                            error = %err,
+                            "CloudDrive2 FUSE mount health check failed during direct-cloud operation; requesting immediate shutdown"
+                        );
+                        false
+                    }
+                }
+            },
+        )
+    }
+
+    fn start_with_probe<F>(
+        poll_interval: Duration,
+        teardown_timeout: Duration,
+        shutdown: &ShutdownFlag,
+        mut probe: F,
+    ) -> Self
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let mount_lost = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let stop_clone = Arc::clone(&stop_signal);
+        let lost_clone = Arc::clone(&mount_lost);
         let shutdown_clone = shutdown.clone();
 
-        let handle = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let (lock, cvar) = &*stop_clone;
             let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*stopped {
                 let (guard, _) = cvar
-                    .wait_timeout(stopped, Duration::from_secs(2))
+                    .wait_timeout(stopped, poll_interval)
                     .unwrap_or_else(|e| e.into_inner());
                 stopped = guard;
                 if *stopped {
@@ -982,61 +1110,26 @@ impl DirectCloudMountMonitor {
                 }
                 drop(stopped);
 
-                let alive = {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        match fs::metadata(&mount_root) {
-                            Ok(meta) if meta.is_dir() && meta.dev() == expected_dev => true,
-                            Ok(meta) => {
-                                error!(
-                                    mount_root = %mount_root.display(),
-                                    expected_dev,
-                                    actual_dev = meta.dev(),
-                                    is_dir = meta.is_dir(),
-                                    "CloudDrive2 FUSE mount device ID changed during direct-cloud backup; requesting immediate shutdown"
-                                );
-                                false
-                            }
-                            Err(err) => {
-                                error!(
-                                    mount_root = %mount_root.display(),
-                                    error = %err,
-                                    "CloudDrive2 FUSE mount disappeared during direct-cloud backup; requesting immediate shutdown"
-                                );
-                                false
-                            }
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        match fs::metadata(&mount_root) {
-                            Ok(meta) if meta.is_dir() => true,
-                            _ => {
-                                error!(
-                                    mount_root = %mount_root.display(),
-                                    "CloudDrive2 mount disappeared during direct-cloud backup; requesting immediate shutdown"
-                                );
-                                false
-                            }
-                        }
-                    }
-                };
-
+                let alive = probe();
                 if !alive {
-                    lost_clone.store(true, Ordering::SeqCst);
-                    shutdown_clone.request();
+                    let already_stopped = lock.lock().map(|g| *g).unwrap_or(false);
+                    if !already_stopped {
+                        lost_clone.store(true, Ordering::SeqCst);
+                        shutdown_clone.request();
+                    }
                     break;
                 }
 
                 stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
             }
+            let _ = done_tx.send(());
         });
 
         Self {
             stop_signal,
             mount_lost,
-            handle: Some(handle),
+            done_rx: Some(done_rx),
+            teardown_timeout,
         }
     }
 
@@ -1051,8 +1144,16 @@ impl DirectCloudMountMonitor {
             *stopped = true;
             cvar.notify_all();
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(rx) = self.done_rx.take() {
+            match rx.recv_timeout(self.teardown_timeout) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    warn!(
+                        timeout_ms = self.teardown_timeout.as_millis(),
+                        "DirectCloudMountMonitor did not exit within teardown timeout (FUSE probe may be blocked); detaching monitor thread"
+                    );
+                }
+            }
         }
     }
 }
@@ -1061,6 +1162,62 @@ impl Drop for DirectCloudMountMonitor {
     fn drop(&mut self) {
         self.stop_inner();
     }
+}
+
+#[derive(Deserialize)]
+struct InspectContainerIdName {
+    #[serde(rename = "Id", default)]
+    id: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+}
+
+/// Builds the set of quiesced Docker container names matching `manifest.running_volume_containers`:
+/// normalizes each entry in `stop_docker_containers` (`trim().trim_start_matches('/')`) and, when
+/// `meta_dir/docker/containers-inspect.json` is present, maps any configured full container ID or
+/// >=12-char short ID prefix to the container's normalized name.
+fn resolve_quiesced_container_names(
+    stop_docker_containers: &[String],
+    meta_dir: &Path,
+) -> HashSet<String> {
+    let configured: Vec<String> = stop_docker_containers
+        .iter()
+        .map(|s| s.trim().trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut resolved: HashSet<String> = configured.iter().cloned().collect();
+    if configured.is_empty() {
+        return resolved;
+    }
+
+    let inspect_path = meta_dir.join("docker").join("containers-inspect.json");
+    let Ok(raw) = fs::read_to_string(&inspect_path) else {
+        return resolved;
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<InspectContainerIdName>>(&raw) else {
+        return resolved;
+    };
+
+    let configured_lower: Vec<String> = configured
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    for entry in entries {
+        let cname = entry.name.trim().trim_start_matches('/');
+        let cid_lower = entry.id.trim().to_ascii_lowercase();
+        if cname.is_empty() || cid_lower.is_empty() {
+            continue;
+        }
+        let matches_id = configured_lower.iter().any(|target| {
+            *target == cid_lower || (target.len() >= 12 && cid_lower.starts_with(target.as_str()))
+        });
+        if matches_id {
+            resolved.insert(cname.to_string());
+        }
+    }
+
+    resolved
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1384,14 +1541,10 @@ fn execute_backup_stages(
             .map(ToString::to_string)
             .collect();
 
-        // P1-2 / P1-7: Warn if an exported named volume is mounted by an active container not quiesced.
-        let quiesced_containers: HashSet<&str> = cfg
-            .quiesce
-            .stop_docker_containers
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
+        // P1-2 / P1-7 / #2.6b: Warn if an exported named volume is mounted by an active container
+        // not quiesced, normalizing leading `/` and mapping container IDs via containers-inspect.json.
+        let quiesced_containers =
+            resolve_quiesced_container_names(&cfg.quiesce.stop_docker_containers, meta_dir);
         for vol in &exported_volume_names {
             if let Some(containers) = manifest.running_volume_containers.get(vol) {
                 let unquiesced: Vec<&str> = containers
@@ -1605,16 +1758,20 @@ fn execute_backup_stages(
         None
     };
 
-    let mount_monitor = direct_cloud_stage4_token
-        .as_ref()
-        .map(|token| DirectCloudMountMonitor::start(token, shutdown));
+    let mount_monitor = direct_cloud_stage4_token.as_ref().map(|token| {
+        DirectCloudMountMonitor::start(token, os, cfg.cloud.io_timeout_secs, shutdown)
+    });
     let backup_res = repo.backup(&req);
+
+    // #1.2 [P0]: Immediately restart quiesced services as soon as restic backup completes or fails —
+    // ALWAYS BEFORE stopping/joining the FUSE mount monitor so a hung FUSE probe can NEVER block
+    // or deadlock service recovery.
+    drop(service_guard);
+
     let mount_lost = mount_monitor
         .map(DirectCloudMountMonitor::stop_and_join)
         .unwrap_or(false);
 
-    // Immediately restart quiesced services as soon as restic backup completes or fails.
-    drop(service_guard);
     // Reclaim disk space from temporary Docker volume tar archives immediately.
     drop(archive_cleanup);
     // Clean up plaintext DB dumps & container inspect/compose secrets immediately after backup.
@@ -1680,58 +1837,81 @@ fn execute_backup_stages(
     check_shutdown(shutdown, "stage5_forget_prune_check")?;
     let t5 = Instant::now();
     let will_prune = !skip_prune && cfg.repository.auto_prune;
-    if cfg.repository.storage_mode == StorageMode::DirectCloud
+    let direct_cloud_stage5_token = if cfg.repository.storage_mode == StorageMode::DirectCloud
         && (will_prune || cfg.repository.check_after_backup)
     {
-        verify_cloud_mount_health_with_wait(
-            runner,
-            os,
-            Path::new(&cfg.cloud.mount_root),
-            Path::new(&cfg.cloud.target_repo),
-            will_prune,
-            cfg.cloud.write_probe,
-            cfg.cloud.io_timeout_secs,
-            cfg.cloud.wait_for_mount_secs,
+        Some(
+            verify_cloud_mount_health_with_wait(
+                runner,
+                os,
+                Path::new(&cfg.cloud.mount_root),
+                Path::new(&cfg.cloud.target_repo),
+                will_prune,
+                cfg.cloud.write_probe,
+                cfg.cloud.io_timeout_secs,
+                cfg.cloud.wait_for_mount_secs,
+            )
+            .context("stage 5 CloudDrive2 mount health re-check failed for direct-cloud mode")?,
         )
-        .context("stage 5 CloudDrive2 mount health re-check failed for direct-cloud mode")?;
-    }
-    if !will_prune {
-        info!(
-            skip_prune,
-            auto_prune = cfg.repository.auto_prune,
-            "skipping restic forget --prune in Stage 5"
-        );
     } else {
-        if cfg.repository.storage_mode == StorageMode::DirectCloud && host_id.is_none() {
-            bail!(
-                "refusing to run un-scoped 'restic forget --prune' on shared direct-cloud repository without a resolved host_id; \
-                 set repository.host_id explicitly in your configuration"
+        None
+    };
+
+    let stage5_monitor = direct_cloud_stage5_token.as_ref().map(|token| {
+        DirectCloudMountMonitor::start(token, os, cfg.cloud.io_timeout_secs, shutdown)
+    });
+
+    let stage5_res: Result<()> = (|| {
+        if !will_prune {
+            info!(
+                skip_prune,
+                auto_prune = cfg.repository.auto_prune,
+                "skipping restic forget --prune in Stage 5"
             );
-        }
-        let retention_tag = {
-            let trimmed = cfg.repository.retention_tag.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        };
-        repo.forget_and_prune(
-            &cfg.repository.retention,
-            &cfg.repository.prune_max_unused,
-            host_id.as_deref(),
-            retention_tag,
-        )
-        .context("stage 5 (restic forget --prune) failed")?;
-    }
-    if cfg.repository.check_after_backup {
-        check_shutdown(shutdown, "stage5_restic_check")?;
-        let check_subset = if cfg.repository.storage_mode == StorageMode::DirectCloud {
-            ""
         } else {
-            &cfg.repository.check_read_subset
-        };
-        repo.check(check_subset)
-            .context("stage 5 (restic check) failed")?;
-    } else {
-        info!("skipping restic check in Stage 5 (repository.check_after_backup = false)");
+            if cfg.repository.storage_mode == StorageMode::DirectCloud && host_id.is_none() {
+                bail!(
+                    "refusing to run un-scoped 'restic forget --prune' on shared direct-cloud repository without a resolved host_id; \
+                     set repository.host_id explicitly in your configuration"
+                );
+            }
+            let retention_tag = {
+                let trimmed = cfg.repository.retention_tag.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            };
+            repo.forget_and_prune(
+                &cfg.repository.retention,
+                &cfg.repository.prune_max_unused,
+                host_id.as_deref(),
+                retention_tag,
+            )
+            .context("stage 5 (restic forget --prune) failed")?;
+        }
+        if cfg.repository.check_after_backup {
+            check_shutdown(shutdown, "stage5_restic_check")?;
+            let check_subset = if cfg.repository.storage_mode == StorageMode::DirectCloud {
+                ""
+            } else {
+                &cfg.repository.check_read_subset
+            };
+            repo.check(check_subset)
+                .context("stage 5 (restic check) failed")?;
+        } else {
+            info!("skipping restic check in Stage 5 (repository.check_after_backup = false)");
+        }
+        Ok(())
+    })();
+
+    let stage5_mount_lost = stage5_monitor
+        .map(DirectCloudMountMonitor::stop_and_join)
+        .unwrap_or(false);
+    if stage5_mount_lost {
+        bail!(
+            "CloudDrive2 FUSE mount at '{}' disappeared or became unresponsive during direct-cloud Stage 5 maintenance; aborted to protect local disk",
+            cfg.cloud.mount_root
+        );
     }
+    stage5_res?;
     progress.stages_ms.insert(
         "stage5_forget_prune_check".to_string(),
         t5.elapsed().as_millis(),
@@ -4022,6 +4202,10 @@ enabled = false
             !excludes.contains(&"/mnt".to_string()),
             "/mnt should still be exempted when an explicit target lives under /mnt"
         );
+        assert!(
+            !excludes.contains(&"/tmp".to_string()),
+            "/tmp should be exempted when an explicit target lives under /tmp: {excludes:?}"
+        );
     }
 
     #[test]
@@ -4083,5 +4267,275 @@ enabled = false
             ("Battery", None),
             ("Mains", None),
         ]));
+    }
+
+    #[test]
+    fn test_direct_cloud_mount_monitor_teardown_never_deadlocks_and_triggers_shutdown_on_loss() {
+        // 1. Healthy monitor stops cleanly without deadlock or triggering shutdown
+        let tmp = TempDir::new().unwrap();
+        let token = MountToken {
+            mount_root: tmp.path().to_path_buf(),
+            target_repo: tmp.path().join("repo"),
+            #[cfg(unix)]
+            dev_id: {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(tmp.path()).unwrap().dev()
+            },
+        };
+        let shutdown = ShutdownFlag::new();
+        let monitor = DirectCloudMountMonitor::start(&token, TargetOs::Other, 5, &shutdown);
+        let lost = monitor.stop_and_join();
+        assert!(!lost, "healthy mount must not report mount_lost");
+        assert!(
+            !shutdown.is_requested(),
+            "healthy mount teardown must not request shutdown"
+        );
+
+        // 2. Hung FUSE probe (simulated blocking probe) detaches within teardown_timeout
+        //    instead of deadlocking `stop_and_join`, and never blocks service recovery!
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let shutdown_hung = ShutdownFlag::new();
+        let hung_monitor = DirectCloudMountMonitor::start_with_probe(
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+            &shutdown_hung,
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                true
+            },
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("probe should enter blocked state");
+
+        let started = Instant::now();
+        let lost_hung = hung_monitor.stop_and_join();
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        assert!(!lost_hung);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop_and_join must detach after teardown timeout instead of deadlocking (took {elapsed:?})"
+        );
+
+        // 3. Failing probe triggers mount_lost = true and shutdown.request()
+        let shutdown_lost = ShutdownFlag::new();
+        let (fail_tx, fail_rx) = mpsc::channel();
+        let failing_monitor = DirectCloudMountMonitor::start_with_probe(
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            &shutdown_lost,
+            move || {
+                let _ = fail_tx.send(());
+                false
+            },
+        );
+        fail_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("failing probe should run");
+        // Wait briefly for thread to store mount_lost and set shutdown flag
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown_lost.is_requested() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shutdown_lost.is_requested());
+        assert!(failing_monitor.stop_and_join());
+
+        // 4. Verify in DirectCloud backup pipeline that ServiceGuard restarts services IMMEDIATELY
+        //    after `restic backup` completes (before Stage 5 or teardown errors).
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.repository.storage_mode = StorageMode::DirectCloud;
+        cfg.repository.local_repo = String::new();
+        cfg.repository.host_id = "direct-host".to_string();
+        cfg.quiesce.stop_docker_containers = vec!["app-db".to_string()];
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} app-db",
+            CommandOutput::ok("true\n"),
+        );
+        mock.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"direct_sg_01\"}\n"),
+        );
+
+        let report = run_backup(&mock, &cfg, TargetOs::Other, false, false)
+            .expect("direct-cloud backup with quiesced container should succeed");
+        assert_eq!(report.snapshot_id.as_deref(), Some("direct_sg_01"));
+        let calls = mock.calls();
+        let idx_backup = calls
+            .iter()
+            .position(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("backup"))
+            .unwrap();
+        let idx_start = calls
+            .iter()
+            .position(|c| c.program == "docker" && c.args == ["start", "app-db"])
+            .unwrap();
+        let idx_forget = calls
+            .iter()
+            .position(|c| c.program == "restic" && c.args.first().map(String::as_str) == Some("forget"))
+            .unwrap();
+        assert!(idx_backup < idx_start);
+        assert!(idx_start < idx_forget);
+    }
+
+    #[test]
+    fn test_resolve_quiesced_container_names_normalizes_slash_and_maps_container_ids() {
+        let tmp = TempDir::new().unwrap();
+        let meta_dir = tmp.path().join("meta");
+        let docker_dir = meta_dir.join("docker");
+        fs::create_dir_all(&docker_dir).unwrap();
+        fs::write(
+            docker_dir.join("containers-inspect.json"),
+            r#"[
+                {
+                    "Id": "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+                    "Name": "/pg-primary"
+                },
+                {
+                    "Id": "9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff",
+                    "Name": "/redis-cache"
+                },
+                {
+                    "Id": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+                    "Name": "/app-db"
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let configured = vec![
+            "/app-db".to_string(),
+            "abcdef123456".to_string(), // 12-char short ID for pg-primary
+            "9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff".to_string(), // full ID for redis-cache
+        ];
+        let resolved = resolve_quiesced_container_names(&configured, &meta_dir);
+        assert!(resolved.contains("app-db"), "leading '/' must be stripped: {resolved:?}");
+        assert!(resolved.contains("pg-primary"), "12-char short ID must resolve to container name: {resolved:?}");
+        assert!(resolved.contains("redis-cache"), "full ID must resolve to container name: {resolved:?}");
+
+        // End-to-end check: `/app-db` in stop_docker_containers classifies `pg_data` into quiesced_vols
+        // (exported AFTER docker stop) with zero hot-volume warnings!
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.cloud.enabled = false;
+        cfg.quiesce.db_dumps.clear();
+        cfg.quiesce.stop_docker_containers = vec!["/app-db".to_string()];
+
+        let inspect_json = r#"[{
+            "Id": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+            "Name": "/app-db",
+            "State": { "Running": true, "Status": "running" },
+            "Config": { "Image": "postgres:16-alpine" },
+            "HostConfig": { "NetworkMode": "bridge" },
+            "Mounts": [
+                { "Type": "volume", "Name": "pg_data", "Source": "/var/lib/docker/volumes/pg_data/_data", "Destination": "/var/lib/postgresql/data", "RW": true }
+            ],
+            "NetworkSettings": { "Networks": {} }
+        }]"#;
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock.push_response("docker ps -aq", CommandOutput::ok("cid-app-db\n"));
+        mock.push_response("docker inspect cid-app-db", CommandOutput::ok(inspect_json));
+        mock.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::ok("{\"Driver\":\"local\",\"Name\":\"pg_data\"}\n"),
+        );
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} /app-db",
+            CommandOutput::ok("true\n"),
+        );
+        mock.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"norm_vol_01\"}\n"),
+        );
+
+        let report = run_backup(&mock, &cfg, TargetOs::Other, true, false)
+            .expect("backup with leading-slash container name should succeed");
+        assert!(
+            report.warnings.is_empty(),
+            "leading-slash /app-db must NOT trigger false hot-volume warning: {:?}",
+            report.warnings
+        );
+        let calls = mock.calls();
+        let idx_stop = calls
+            .iter()
+            .position(|c| c.program == "docker" && c.args == ["stop", "-t", "60", "/app-db"])
+            .expect("docker stop /app-db");
+        let idx_export = calls
+            .iter()
+            .position(|c| {
+                c.program == "docker"
+                    && c.args.first().map(String::as_str) == Some("run")
+                    && c.args.iter().any(|a| a.starts_with("pg_data:"))
+            })
+            .expect("pg_data volume export");
+        assert!(
+            idx_stop < idx_export,
+            "pg_data mounted by /app-db must be exported AFTER docker stop"
+        );
+    }
+
+    #[test]
+    fn test_resolve_writable_state_path_falls_back_on_readonly_existing_file() {
+        let tmp = TempDir::new().unwrap();
+        let existing_ro = tmp.path().join("readonly-last-run.json");
+        fs::write(&existing_ro, r#"{"status":"success"}"#).unwrap();
+
+        let mut perms = fs::metadata(&existing_ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&existing_ro, perms).unwrap();
+
+        // Only run the fallback assertion when the current user cannot open a readonly file for writing
+        // (e.g. non-root Unix user or Windows user; root on Unix bypasses mode bits).
+        let can_write_ro = fs::OpenOptions::new().write(true).open(&existing_ro).is_ok();
+        if !can_write_ro {
+            let resolved =
+                resolve_writable_state_path(existing_ro.clone(), "readonly-last-run.json");
+            assert_eq!(
+                resolved,
+                fallback_state_dir().join("readonly-last-run.json"),
+                "existing unwritable state file must fall back to fallback_state_dir"
+            );
+        }
+
+        // Restore writable permission so TempDir cleanup succeeds on Windows
+        let mut rw_perms = fs::metadata(&existing_ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        let _ = fs::set_permissions(&existing_ro, rw_perms);
+    }
+
+    #[test]
+    fn test_system_virtual_excludes_allows_explicit_tmp_while_locking_proc_sys_dev_run() {
+        assert_eq!(SYSTEM_VIRTUAL_EXCLUDES, &["/proc", "/sys", "/dev", "/run"]);
+
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.backup.include_paths = vec!["/tmp/explicit-app-data".to_string()];
+        cfg.repository.meta_dir = "/tmp/explicit-meta".to_string();
+
+        let targets = explicit_target_paths(&cfg, &[]);
+        let excludes = build_backup_excludes(&cfg, TargetOs::Alpine, &targets);
+        assert!(
+            !excludes.contains(&"/tmp".to_string()),
+            "explicit /tmp/... include_paths or meta_dir must exempt /tmp from default excludes: {excludes:?}"
+        );
+        for locked in ["/proc", "/sys", "/dev", "/run"] {
+            assert!(
+                excludes.contains(&locked.to_string()),
+                "virtual filesystem '{locked}' must remain hard-locked in excludes: {excludes:?}"
+            );
+        }
     }
 }
