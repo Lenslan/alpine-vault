@@ -96,3 +96,18 @@
 | **R2-C5** | P2 | 稳定性 | `src/restore_alpine.rs` | 在 systemd 救援 ISO（根挂载默认 `MS_SHARED`）上使用静态 musl 二进制执行 `restore-alpine` 时，嵌套绑定 `/dev/pts` 与 `efivars` 及退出时 `umount` 会反向传播卸载宿主 PTY/efivars。修复：绑定 `/dev` 与 `/sys` 后立即尽力执行 `mount --make-private <dst>` 隔离传播（兼容无此参数的 BusyBox）。 |
 | **R2-C6** | P3 | 性能 / 正确性 | `src/restore_alpine.rs`, `src/restore_macos.rs` | `parse_findmnt_pairs` 先剥离 `[subvol]` 导致 `findmnt` 路径提取 Btrfs 子卷失效；`restore-macos` 非覆盖恢复也会遍历整个 `_data` 目录树计算大小。修复：新增 `parse_findmnt_btrfs_subvols` 在剥离前提取 `[/@...]`；将 `recursive_dir_size_bytes` 延迟到 `volume_exists && overwrite_volumes` 分支内执行。 |
 
+---
+
+## 第 3 轮代码审查与修复（2026-12-23）
+
+本轮以全新干净上下文重新启动 3 路独立子 Agent 全面审阅（不读取 `problem.md` 或 git 历史），其中子系统 B 已达到 0 个 P0/P1/P2，全仓库仅剩 5 项问题（0 项 P0、1 项 P1、2 项 P2、2 项 P3）。全部 5 项问题均已修复、补充回归测试，并经独立复核子 Agent（`cargo test` 284/284、本机及 Linux 目标 `x86_64-unknown-linux-gnu` 的 `cargo clippy -- -D warnings` 全部零警告）二次确认通过。
+
+| 编号 | 级别 | 维度 | 位置 | 问题描述与修复内容 |
+|---|---|---|---|---|
+| **R3-A1** | P2 | 稳定性 | `src/runner.rs` | `send_pgid_signal` 先尝试 `kill -s TERM -- -<pgid>`；在 Alpine BusyBox `/bin/kill` 中 `--` 报错 `bad pid '--'` 但仍继续对 `-<pgid>` 发出第 1 次 `SIGTERM` 并退出码 1，触发回退 `kill -TERM -<pgid>` 发出第 2 次 `SIGTERM`，导致 Restic 将第 2 次信号视为立即中止、跳过 10s 优雅释放锁窗口。修复：改为优先执行 `kill -<SIG> -<pgid>`（BusyBox/BSD/util-linux 一次发单次信号成功；GNU coreutils 在参数解析阶段报错 0 信号后再回退 `kill -s <SIG> -- -<pgid>`），并同步修正 `sh -c` 回退顺序。 |
+| **R3-B1** | P3 | 稳定性 / 资源卫生 | `src/cloud_sync.rs` | `scan_repo_files_with_heartbeat_opts` 在 FUSE 扫描超时返回后，后台 `av-fuse-scan` 线程未设置独立 `cancelled: Arc<AtomicBool>` 取消标记。修复：将 `cancelled` 贯穿传入 `scan_repo_files_recursive_with_progress`、`read_dir_with_retry`、`retry_fuse_entry_op`，在超时/中断/断连时立即置位取消。 |
+| **R3-B2** | P3 | 极端性能 | `src/backup.rs` | macOS `direct-cloud` 模式下 `DirectCloudMountMonitor::start` 每 2 秒派生一次 `fs::metadata` watchdog 线程（每小时 ~1800 次）。修复：为 macOS 对齐与 Linux 相同的 10 秒元数据探针节奏（`tick_count % 5 != 1`），同时保持 2 秒停止响应。 |
+| **R3-C1** | P1 | 安全性 / 数据安全 | `src/restore_alpine.rs` | `validate_tar_archive_safety` 与 Alpine Live ISO 默认 BusyBox `tar` 存在两处解析差异：（1）遇到单个 512B 全零块即提前结束校验，而 BusyBox `tar` 需连续 2 个零块才算 EOF，允许在单零块后隐藏恶意条目；（2）PAX `'x'` 头通过 `.or_else()` 遮蔽 ustar/GNU 路径与大小，而 BusyBox `tar` 忽略 PAX `'x'`，允许用良性 PAX `path=ok.txt` 掩盖恶意 ustar 路径或用非法的 PAX `size` 造成偏移错位。修复：要求连续 2 个全零块才结束并拒绝单零块后出现非零头；无条件消费并校验全部 PAX / GNU `L`/`K` / ustar 候选路径与硬链目标；仅允许合法 `>= 8 GiB` 文件的 PAX `size` 覆盖（`hdr_size == 0 && pax_sz > 0o77_777_777_777`），并在检测到该覆盖时拒绝回退 BusyBox `tar`（提示 `apk add tar`）。 |
+| **R3-C2** | P2 | 稳定性 | `src/restore_macos.rs` | `remap_compose_for_macos` 仅将 `/run/docker.sock` 归一化为 `/var/run/docker.sock`，遗漏 macOS 跨机/跨运行时迁移时的 `~/.orbstack/run/docker.sock`、`~/.docker/run/docker.sock`、`~/.colima/.../docker.sock`、`~/.rd/docker.sock` 等用户/运行时专属路径。修复：在短语法与长语法卷重映射中，将所有匹配 `is_docker_socket_path` 且非 `/var/run/docker.sock` 的路径统一归一化为 `/var/run/docker.sock`。 |
+
+

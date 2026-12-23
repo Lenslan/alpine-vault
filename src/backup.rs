@@ -1387,6 +1387,10 @@ impl DirectCloudMountMonitor {
                     if linux_proc_mounts_confirmed && tick_count % 5 != 1 {
                         return MountProbeStatus::Alive;
                     }
+                } else if tick_count % 5 != 1 {
+                    // R3-B2: On macOS direct-cloud, match the 10s metadata probe cadence to avoid
+                    // spawning ~1,800 watchdog threads/hour on multi-hour 1 TB+ backups.
+                    return MountProbeStatus::Alive;
                 }
 
                 let mount_root_probe = mount_root.clone();

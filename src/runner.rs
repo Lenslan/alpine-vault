@@ -964,20 +964,12 @@ fn spawn_stdin_writer(
 
 #[cfg(unix)]
 fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
-    // Try GNU coreutils `kill -s <SIG> -- -<pgid>` first; fall back to `kill -<SIG> -<pgid>`
-    // for Alpine BusyBox and macOS BSD `/bin/kill`, and finally to POSIX `sh` builtin `kill`
-    // for minimal Linux environments without a standalone `/bin/kill` binary.
-    let gnu_ok = Command::new("kill")
-        .args(["-s", sig_name, "--", neg_pgid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if gnu_ok {
-        return;
-    }
+    // R3-A1: Try `kill -<SIG> -<pgid>` FIRST (succeeds in 1 call on Alpine BusyBox, macOS BSD,
+    // and util-linux; on GNU coreutils where `-<pgid>` without `--` fails option parsing BEFORE
+    // calling kill(2), 0 signals are sent and the `-s <SIG> -- -<pgid>` fallback delivers
+    // exactly 1 signal). Previously trying `-s <SIG> -- -<pgid>` first caused BusyBox `kill` to
+    // print `bad pid '--'`, still deliver SIGTERM #1, exit 1, and trigger fallback SIGTERM #2 —
+    // defeating Restic's graceful lock-cleanup grace period.
     let sig_flag = format!("-{sig_name}");
     let bsd_ok = Command::new("kill")
         .args([sig_flag.as_str(), neg_pgid])
@@ -987,11 +979,22 @@ fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !bsd_ok {
+    if bsd_ok {
+        return;
+    }
+    let gnu_ok = Command::new("kill")
+        .args(["-s", sig_name, "--", neg_pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !gnu_ok {
         let _ = Command::new("sh")
             .args([
                 "-c",
-                "kill -s \"$1\" -- \"$2\" 2>/dev/null || kill -\"$1\" \"$2\" 2>/dev/null",
+                "kill -\"$1\" \"$2\" 2>/dev/null || kill -s \"$1\" -- \"$2\" 2>/dev/null",
                 "_",
                 sig_name,
                 neg_pgid,

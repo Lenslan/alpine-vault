@@ -243,13 +243,16 @@ pub fn remap_compose_for_macos(
                                 continue;
                             }
                             if is_docker_socket_path(src) {
-                                // M9: Normalize Linux `/run/docker.sock` -> `/var/run/docker.sock`
-                                // and strip any Linux-only bind propagation suffixes so macOS
-                                // Docker Desktop / OrbStack accepts the socket mount.
+                                // M9 / R3-C2: Normalize ANY Linux or macOS user/runtime-specific
+                                // Docker socket path (`/run/docker.sock`, `~/.orbstack/run/docker.sock`,
+                                // `~/.docker/run/docker.sock`, `~/.colima/.../docker.sock`,
+                                // `~/.rd/docker.sock`, `/run/host-services/docker.sock`) to
+                                // `/var/run/docker.sock` (resolved uniformly inside the Docker VM)
+                                // and strip Linux-only bind propagation suffixes.
                                 let (clean_rest, stripped_props) =
                                     strip_short_syntax_bind_propagation(rest);
                                 let norm_src = normalize_posix_path(src);
-                                let normalized_sock = if norm_src == "/run/docker.sock" {
+                                let normalized_sock = if norm_src != "/var/run/docker.sock" {
                                     "/var/run/docker.sock"
                                 } else {
                                     src
@@ -333,7 +336,7 @@ pub fn remap_compose_for_macos(
                                 if remove_empty_bind {
                                     vol_map.remove(&bind_key);
                                 }
-                                if norm_src == "/run/docker.sock" {
+                                if norm_src != "/var/run/docker.sock" {
                                     vol_map.insert(
                                         source_key.clone(),
                                         Value::String("/var/run/docker.sock".to_string()),
@@ -6172,5 +6175,33 @@ services:
             Some("/Users/alice/Library/Caches/restic")
         )
         .is_ok());
+
+        // R3-C2: macOS user/runtime-specific Docker socket paths normalize to `/var/run/docker.sock`
+        let mac_sock_compose = r#"
+services:
+  portainer:
+    image: portainer/portainer-ce
+    volumes:
+      - /Users/alice/.orbstack/run/docker.sock:/var/run/docker.sock:ro
+      - type: bind
+        source: /Users/alice/.colima/default/docker.sock
+        target: /tmp/docker.sock
+"#;
+        let (norm_yaml, sock_warnings) = remap_compose_for_macos(
+            mac_sock_compose,
+            Path::new("/Users/bob/restore/fs"),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(norm_yaml.contains("- /var/run/docker.sock:/var/run/docker.sock:ro"));
+        assert!(!norm_yaml.contains(".orbstack/run/docker.sock"));
+        assert!(!norm_yaml.contains(".colima/default/docker.sock"));
+        assert!(norm_yaml.contains("source: /var/run/docker.sock"));
+        assert!(sock_warnings
+            .iter()
+            .filter(|w| w.contains("normalized Docker socket"))
+            .count()
+            >= 2);
     }
 }

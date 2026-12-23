@@ -3367,12 +3367,10 @@ fn is_tar_numeric_owner_unsupported(stderr: &str) -> bool {
 }
 
 /// Streams 512-byte tar headers (using `Seek` to skip file payloads in O(entries) time) and
-/// rejects tar-slip hazards before extracting with host `tar` as root (C5):
-/// - leading `/` or `..` path traversal components in any archive member path,
-/// - char/block device nodes (`typeflag` `'3'` / `'4'`),
-/// - hardlinks (`'1'`) whose target starts with `/` or escapes the archive root via `..`,
-/// - any archive member whose parent path traverses through an earlier symlink (`'2'`) entry.
-fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
+/// rejects tar-slip hazards before extracting with host `tar` as root (C5 / R2-C3 / R3-C1).
+/// Returns `Ok(true)` if the archive uses a legitimate `>= 8 GiB` PAX `size` override (which
+/// requires GNU `tar` and must NOT fall back to BusyBox `tar`), or `Ok(false)` otherwise.
+fn validate_tar_archive_safety(tar_path: &Path) -> Result<bool> {
     use std::collections::HashSet;
     use std::io::{Read, Seek, SeekFrom};
 
@@ -3511,6 +3509,9 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
     let mut pending_gnu_longlink: Option<String> = None;
     let mut seen_symlinks: HashSet<String> = HashSet::new();
     let mut first_block = true;
+    let mut consecutive_zero_blocks: u8 = 0;
+    let mut saw_pax_size_override = false;
+    const USTAR_MAX_OCTAL_SIZE: u64 = 0o77_777_777_777; // 8 GiB - 1
 
     loop {
         match file.read_exact(&mut hdr) {
@@ -3523,8 +3524,21 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
                 )));
             }
         }
+        // R3-C1: Require TWO consecutive 512-byte zero blocks for EOF (matching BusyBox `tar`
+        // `get_header_tar.c`) so malicious headers hidden after a single zero block cannot bypass
+        // pre-validation.
         if hdr.iter().all(|&b| b == 0) {
-            break;
+            consecutive_zero_blocks = consecutive_zero_blocks.saturating_add(1);
+            if consecutive_zero_blocks >= 2 {
+                break;
+            }
+            continue;
+        }
+        if consecutive_zero_blocks > 0 {
+            bail!(
+                "refusing Docker volume archive '{}': unexpected non-zero tar header after a zero block (potential BusyBox/GNU tar EOF parser differential)",
+                tar_path.display()
+            );
         }
         if !tar_header_checksum_valid(&hdr) {
             if first_block {
@@ -3598,8 +3612,24 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
             continue;
         }
 
-        // Honor PAX `size` override for files >= 8 GiB where the 12-byte octal header stores 0.
-        let size = pending_pax_size.take().unwrap_or(hdr_size);
+        // R3-C1: Only permit PAX `size` to differ from `hdr_size` for legitimate `>= 8 GiB` files
+        // (`hdr_size == 0 && pax_sz > USTAR_MAX_OCTAL_SIZE`), preventing PAX size shadowing attacks
+        // against BusyBox `tar` (which ignores PAX `'x'` headers).
+        let size = match pending_pax_size.take() {
+            Some(pax_sz) if pax_sz != hdr_size => {
+                if hdr_size == 0 && pax_sz > USTAR_MAX_OCTAL_SIZE {
+                    saw_pax_size_override = true;
+                    pax_sz
+                } else {
+                    bail!(
+                        "refusing Docker volume archive '{}': PAX size override ({pax_sz}) disagrees with ustar header size ({hdr_size}) on sub-8GiB entry",
+                        tar_path.display()
+                    );
+                }
+            }
+            Some(pax_sz) => pax_sz,
+            None => hdr_size,
+        };
         let padded_size = size
             .checked_add(511)
             .map(|v| (v / 512) * 512)
@@ -3663,62 +3693,86 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
             );
         }
 
-        let name = pending_pax_path
-            .take()
-            .or_else(|| pending_gnu_longname.take())
-            .unwrap_or_else(|| {
-                let raw_name = cstr_from_field(&hdr[0..100]);
-                let prefix = cstr_from_field(&hdr[345..500]);
-                if prefix.is_empty() {
-                    raw_name
-                } else {
-                    format!("{prefix}/{raw_name}")
-                }
-            });
-        let linkname = pending_pax_link
-            .take()
-            .or_else(|| pending_gnu_longlink.take())
-            .unwrap_or_else(|| cstr_from_field(&hdr[157..257]));
+        // R3-C1: Unconditionally consume ALL path/linkname sources (PAX, GNU LongName/LongLink,
+        // and ustar header) and validate EVERY non-empty candidate so a benign PAX `'x'` header
+        // cannot shadow a malicious ustar/GNU path on BusyBox `tar` (which ignores PAX `'x'`).
+        let pax_path = pending_pax_path.take();
+        let gnu_path = pending_gnu_longname.take();
+        let ustar_path = {
+            let raw_name = cstr_from_field(&hdr[0..100]);
+            let prefix = cstr_from_field(&hdr[345..500]);
+            if prefix.is_empty() {
+                raw_name
+            } else {
+                format!("{prefix}/{raw_name}")
+            }
+        };
+        let pax_link = pending_pax_link.take();
+        let gnu_link = pending_gnu_longlink.take();
+        let ustar_link = cstr_from_field(&hdr[157..257]);
 
-        let norm_member = normalize_tar_member_path(&name).with_context(|| {
-            format!(
-                "refusing unsafe Docker volume archive '{}'",
-                tar_path.display()
-            )
-        })?;
+        let mut name_candidates: Vec<String> = Vec::with_capacity(3);
+        for c in [pax_path, gnu_path, Some(ustar_path)].into_iter().flatten() {
+            if !c.is_empty() && !name_candidates.contains(&c) {
+                name_candidates.push(c);
+            }
+        }
+        let primary_name = name_candidates
+            .first()
+            .cloned()
+            .unwrap_or_default();
 
         if matches!(typeflag, b'3' | b'4') {
             bail!(
-                "refusing Docker volume archive '{}': member '{name}' is a character/block device node",
+                "refusing Docker volume archive '{}': member '{primary_name}' is a character/block device node",
                 tar_path.display()
             );
         }
 
-        // Reject any member whose ancestor prefix was an earlier symlink in the archive (blocks
-        // symlink-then-write tar-slip attacks even when extracting as root on Live ISO).
-        if let Some(sym_prefix) = path_traverses_symlink(&norm_member, &seen_symlinks, true) {
-            bail!(
-                "refusing Docker volume archive '{}': member '{name}' traverses through symlink '{sym_prefix}'",
-                tar_path.display()
-            );
+        let mut norm_members: Vec<String> = Vec::with_capacity(name_candidates.len());
+        for cand in &name_candidates {
+            let norm_member = normalize_tar_member_path(cand).with_context(|| {
+                format!(
+                    "refusing unsafe Docker volume archive '{}'",
+                    tar_path.display()
+                )
+            })?;
+            // Reject any member whose ancestor prefix was an earlier symlink in the archive.
+            if let Some(sym_prefix) = path_traverses_symlink(&norm_member, &seen_symlinks, true) {
+                bail!(
+                    "refusing Docker volume archive '{}': member '{cand}' traverses through symlink '{sym_prefix}'",
+                    tar_path.display()
+                );
+            }
+            if !norm_member.is_empty() {
+                norm_members.push(norm_member);
+            }
         }
 
         if typeflag == b'1' {
             // Hardlink target must stay inside the archive root AND must not traverse or alias a symlink.
-            let norm_link = normalize_tar_member_path(&linkname).with_context(|| {
-                format!(
-                    "refusing unsafe hardlink '{name}' -> '{linkname}' in Docker volume archive '{}'",
-                    tar_path.display()
-                )
-            })?;
-            if let Some(sym_prefix) = path_traverses_symlink(&norm_link, &seen_symlinks, false) {
-                bail!(
-                    "refusing Docker volume archive '{}': hardlink '{name}' -> '{linkname}' traverses symlink '{sym_prefix}'",
-                    tar_path.display()
-                );
+            for cand_link in [pax_link, gnu_link, Some(ustar_link)].into_iter().flatten() {
+                if cand_link.is_empty() {
+                    continue;
+                }
+                let norm_link = normalize_tar_member_path(&cand_link).with_context(|| {
+                    format!(
+                        "refusing unsafe hardlink '{primary_name}' -> '{cand_link}' in Docker volume archive '{}'",
+                        tar_path.display()
+                    )
+                })?;
+                if let Some(sym_prefix) = path_traverses_symlink(&norm_link, &seen_symlinks, false)
+                {
+                    bail!(
+                        "refusing Docker volume archive '{}': hardlink '{primary_name}' -> '{cand_link}' traverses symlink '{sym_prefix}'",
+                        tar_path.display()
+                    );
+                }
             }
-        } else if typeflag == b'2' && !norm_member.is_empty() {
-            seen_symlinks.insert(norm_member);
+        } else if typeflag == b'2' {
+            for nm in norm_members {
+                seen_symlinks.insert(nm);
+            }
         }
 
         if padded_size > 0 {
@@ -3727,7 +3781,7 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(saw_pax_size_override)
 }
 
 /// Restores Docker named volume `.tar` archives from `<target>/<meta_dir>/docker/volume_archives/`
@@ -3832,7 +3886,7 @@ fn restore_docker_volume_archives(
                 )));
             }
         }
-        validate_tar_archive_safety(&tar_path)?;
+        let requires_gnu_pax_tar = validate_tar_archive_safety(&tar_path)?;
 
         // C1: Resolve the FULL `{docker_root}/volumes/{vol}` path confined inside
         // `canonical_target` so a symlink at `volumes` or `volumes/<vol>` (or `_data`) cannot
@@ -3905,6 +3959,13 @@ fn restore_docker_volume_archives(
         let mut used_busybox_fallback = false;
         if !out.success() {
             if is_tar_numeric_owner_unsupported(&out.stderr) {
+                if requires_gnu_pax_tar {
+                    bail!(
+                        "Docker volume archive '{}' contains >= 8 GiB PAX size-override entries that BusyBox `tar` cannot safely extract; \
+                         install GNU `tar` via `apk add tar` and re-run `restore-alpine`",
+                        tar_path.display()
+                    );
+                }
                 warn!(
                     volume = %vol,
                     stderr = %out.stderr.trim(),
@@ -8227,5 +8288,39 @@ GRUB_CMDLINE_LINUX_DEFAULT=\"rootflags=subvol=@,compress=zstd\"
             "non-subvol Btrfs rootflags options must be preserved on top-level Btrfs target: {stripped_grub}"
         );
         assert!(stripped_grub.contains("rootfstype=btrfs"));
+
+        // R3-C1: Reject BusyBox tar parser differentials:
+        // (1) single 512-byte zero block followed by hidden malicious entry
+        let single_zero_tar = tmp.path().join("evil_single_zero.tar");
+        let mut sz_bytes = Vec::new();
+        sz_bytes.extend_from_slice(&[0u8; 512]);
+        sz_bytes.extend_from_slice(&make_tar_header("../../etc/cron.d/pwn", b'0', ""));
+        sz_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&single_zero_tar, &sz_bytes).unwrap();
+        assert!(
+            validate_tar_archive_safety(&single_zero_tar).is_err(),
+            "non-zero header after a single 512-byte zero block must be rejected"
+        );
+
+        // (2) PAX 'x' header specifying benign path=ok.txt shadowing malicious ustar name=../../etc/pwn
+        let pax_shadow_tar = tmp.path().join("evil_pax_shadow.tar");
+        let pax_ok = b"15 path=ok.txt\n";
+        let mut x_hdr = make_tar_header("PaxHeaders/ok", b'x', "");
+        x_hdr[124..135].copy_from_slice(format!("{:011o}", pax_ok.len()).as_bytes());
+        x_hdr[148..156].copy_from_slice(b"        ");
+        let x_sum: u64 = x_hdr.iter().map(|&b| u64::from(b)).sum();
+        x_hdr[148..156].copy_from_slice(format!("{x_sum:06o}\0 ").as_bytes());
+        let mut sh_bytes = Vec::new();
+        sh_bytes.extend_from_slice(&x_hdr);
+        let mut x_payload = [0u8; 512];
+        x_payload[..pax_ok.len()].copy_from_slice(pax_ok);
+        sh_bytes.extend_from_slice(&x_payload);
+        sh_bytes.extend_from_slice(&make_tar_header("../../etc/pwn", b'0', ""));
+        sh_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&pax_shadow_tar, &sh_bytes).unwrap();
+        assert!(
+            validate_tar_archive_safety(&pax_shadow_tar).is_err(),
+            "benign PAX path shadowing unsafe ustar path must be rejected for BusyBox tar safety"
+        );
     }
 }

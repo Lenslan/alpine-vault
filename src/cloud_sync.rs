@@ -1548,14 +1548,17 @@ fn read_dir_with_retry(
     dir: &Path,
     progress: &AtomicU64,
     started: Instant,
+    cancelled: Option<&AtomicBool>,
     max_retries: u32,
     retry_base_delay_secs: u64,
 ) -> Result<Vec<fs::DirEntry>> {
     let max_attempts = (max_retries.max(1) as usize).max(1);
     let mut last_err = None;
     for attempt in 1..=max_attempts {
-        if crate::lock::is_shutdown_requested() {
-            bail!("repository scan interrupted by termination signal");
+        if crate::lock::is_shutdown_requested()
+            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            bail!("repository scan interrupted or cancelled");
         }
         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         match fs::read_dir(dir) {
@@ -1605,8 +1608,10 @@ fn read_dir_with_retry(
             let mut wait = scan_retry_delay(retry_base_delay_secs, attempt);
             progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             while !wait.is_zero() {
-                if crate::lock::is_shutdown_requested() {
-                    bail!("repository scan interrupted by termination signal");
+                if crate::lock::is_shutdown_requested()
+                    || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    bail!("repository scan interrupted or cancelled");
                 }
                 let step = wait.min(Duration::from_millis(250));
                 progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -1621,11 +1626,13 @@ fn read_dir_with_retry(
         .context(format!("failed to read directory '{}' after {max_attempts} attempts", dir.display())))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retry_fuse_entry_op<T, F>(
     path: &Path,
     op_name: &str,
     progress: &AtomicU64,
     started: Instant,
+    cancelled: Option<&AtomicBool>,
     max_retries: u32,
     retry_base_delay_secs: u64,
     mut op: F,
@@ -1636,8 +1643,10 @@ where
     let max_attempts = (max_retries.max(1) as usize).max(1);
     let mut last_err = None;
     for attempt in 1..=max_attempts {
-        if crate::lock::is_shutdown_requested() {
-            bail!("repository scan interrupted by termination signal");
+        if crate::lock::is_shutdown_requested()
+            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            bail!("repository scan interrupted or cancelled");
         }
         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         match op() {
@@ -1654,8 +1663,10 @@ where
                     );
                     let mut wait = scan_retry_delay(retry_base_delay_secs, attempt);
                     while !wait.is_zero() {
-                        if crate::lock::is_shutdown_requested() {
-                            bail!("repository scan interrupted by termination signal");
+                        if crate::lock::is_shutdown_requested()
+                            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+                        {
+                            bail!("repository scan interrupted or cancelled");
                         }
                         let step = wait.min(Duration::from_millis(250));
                         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -1675,10 +1686,12 @@ where
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_repo_files_recursive_with_progress(
     root: &Path,
     progress: &AtomicU64,
     started: Instant,
+    cancelled: Option<&AtomicBool>,
     data_shard_filter: Option<&HashSet<String>>,
     expected_dev: Option<u64>,
     max_retries: u32,
@@ -1690,13 +1703,25 @@ fn scan_repo_files_recursive_with_progress(
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
 
     while let Some((dir, depth, is_data_root)) = stack.pop() {
-        if crate::lock::is_shutdown_requested() {
-            bail!("repository scan interrupted by termination signal");
+        if crate::lock::is_shutdown_requested()
+            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            bail!("repository scan interrupted or cancelled");
         }
-        let entries = read_dir_with_retry(&dir, progress, started, max_retries, retry_base_delay_secs)?;
+        let entries = read_dir_with_retry(
+            &dir,
+            progress,
+            started,
+            cancelled,
+            max_retries,
+            retry_base_delay_secs,
+        )?;
         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         for entry in entries {
+            if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                bail!("repository scan cancelled");
+            }
             progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             let name = entry.file_name().to_string_lossy().into_owned();
             if depth == 0 && name == "locks" {
@@ -1725,6 +1750,7 @@ fn scan_repo_files_recursive_with_progress(
                 "read metadata",
                 progress,
                 started,
+                cancelled,
                 max_retries,
                 retry_base_delay_secs,
                 || entry.metadata(),
@@ -1773,6 +1799,8 @@ fn scan_repo_files_with_heartbeat_opts(
     let start = Instant::now();
     let last_progress_ms = Arc::new(AtomicU64::new(0));
     let progress_worker = Arc::clone(&last_progress_ms);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_worker = Arc::clone(&cancelled);
     let root_owned = root.to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<BTreeMap<String, u64>>>();
 
@@ -1788,6 +1816,7 @@ fn scan_repo_files_with_heartbeat_opts(
                     "stat remote repository root",
                     &progress_worker,
                     start,
+                    Some(&cancelled_worker),
                     max_retries,
                     retry_base_delay_secs,
                     || match fs::metadata(&root_owned) {
@@ -1828,6 +1857,7 @@ fn scan_repo_files_with_heartbeat_opts(
                     &root_owned,
                     &progress_worker,
                     start,
+                    Some(&cancelled_worker),
                     effective_shard_filter,
                     expected_dev,
                     max_retries,
@@ -1848,11 +1878,13 @@ fn scan_repo_files_with_heartbeat_opts(
             Ok(res) => return res,
             Err(RecvTimeoutError::Timeout) => {
                 if crate::lock::is_shutdown_requested() {
+                    cancelled.store(true, Ordering::SeqCst);
                     bail!("FUSE remote repository scan interrupted by termination signal");
                 }
                 let now_ms = start.elapsed().as_millis() as u64;
                 let last_ms = last_progress_ms.load(Ordering::Relaxed);
                 if now_ms.saturating_sub(last_ms) >= timeout_ms {
+                    cancelled.store(true, Ordering::SeqCst);
                     bail!(
                         "FUSE remote repository scan stalled with no progress for {timeout_secs}s while scanning '{}'",
                         root.display()
@@ -1860,6 +1892,7 @@ fn scan_repo_files_with_heartbeat_opts(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
                 bail!(
                     "FUSE remote repository scan worker thread terminated unexpectedly while scanning '{}'",
                     root.display()
@@ -5966,6 +5999,7 @@ CloudDrive on Mac@macfuse0 on /Volumes/CloudDrive (macfuse, nodev, nosuid)
             remote.path(),
             &progress,
             Instant::now(),
+            None,
             Some(&shard_filter),
             None,
             1,
