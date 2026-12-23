@@ -10,11 +10,15 @@ use walkdir::WalkDir;
 
 use crate::config::BackupMode;
 use crate::inventory::docker_compose::{
-    sanitize_archive_stem, validate_docker_bind_host_dir, validate_docker_volume_name,
+    sanitize_archive_stem, validate_docker_bind_host_dir, validate_docker_helper_image,
+    validate_docker_volume_name,
 };
 use crate::inventory::{HostServicesInventory, Manifest};
-use crate::platform::{normalize_posix_path, TargetOs};
-use crate::repo::{is_fatal_restic_repo_error, ResticRepo};
+use crate::platform::{normalize_posix_path, path_is_same_or_under, TargetOs};
+use crate::repo::{
+    escape_restic_pattern, is_fatal_restic_repo_error, snapshot_info_meta_dir_tag, ResticRepo,
+    ResticRuntimeTuning,
+};
 use crate::runner::{CommandRunner, CommandSpec};
 
 const DEFAULT_META_DIR: &str = "/var/backups/alpine-vault/meta";
@@ -111,6 +115,43 @@ fn has_linux_incompatible_compose_warnings(warnings: &[String]) -> bool {
     })
 }
 
+fn is_linux_bind_propagation_opt(opt: &str) -> bool {
+    matches!(
+        opt.trim().to_ascii_lowercase().as_str(),
+        "shared" | "rshared" | "slave" | "rslave" | "private" | "rprivate"
+    )
+}
+
+/// Strips Linux bind-mount propagation tokens (`shared`, `rshared`, `slave`, `rslave`, `private`,
+/// `rprivate`) from the `<dst>[:<opts>]` tail of a short-syntax volume string so macOS Docker
+/// Desktop (VirtioFS / gRPC-FUSE) does not reject `docker compose up -d`.
+fn strip_short_syntax_bind_propagation(rest: &str) -> (String, Vec<String>) {
+    let Some((dst, raw_opts)) = rest.split_once(':') else {
+        return (rest.to_string(), Vec::new());
+    };
+    let mut kept = Vec::new();
+    let mut stripped = Vec::new();
+    for tok in raw_opts.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_linux_bind_propagation_opt(t) {
+            stripped.push(t.to_string());
+        } else {
+            kept.push(t);
+        }
+    }
+    if stripped.is_empty() {
+        return (rest.to_string(), Vec::new());
+    }
+    if kept.is_empty() {
+        (dst.to_string(), stripped)
+    } else {
+        (format!("{dst}:{}", kept.join(",")), stripped)
+    }
+}
+
 fn should_inject_platform(existing: Option<&Value>) -> bool {
     match existing {
         None | Some(Value::Null) => true,
@@ -147,6 +188,8 @@ pub fn remap_compose_for_macos(
     let platform_key = Value::String("platform".to_string());
     let type_key = Value::String("type".to_string());
     let source_key = Value::String("source".to_string());
+    let bind_key = Value::String("bind".to_string());
+    let propagation_key = Value::String("propagation".to_string());
 
     if let Some(services) = doc.as_mapping_mut().and_then(|m| m.get_mut(&services_key)) {
         if let Some(services_map) = services.as_mapping_mut() {
@@ -167,19 +210,55 @@ pub fn remap_compose_for_macos(
                                 continue;
                             }
                             if is_docker_socket_path(src) {
-                                warnings.push(format!(
-                                    "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
-                                ));
+                                // M9: Normalize Linux `/run/docker.sock` -> `/var/run/docker.sock`
+                                // and strip any Linux-only bind propagation suffixes so macOS
+                                // Docker Desktop / OrbStack accepts the socket mount.
+                                let (clean_rest, stripped_props) =
+                                    strip_short_syntax_bind_propagation(rest);
+                                let norm_src = normalize_posix_path(src);
+                                let normalized_sock = if norm_src == "/run/docker.sock" {
+                                    "/var/run/docker.sock"
+                                } else {
+                                    src
+                                };
+                                let sock_changed = normalized_sock != src;
+                                let new_val = (sock_changed || !stripped_props.is_empty())
+                                    .then(|| format!("{normalized_sock}:{clean_rest}"));
+                                let warn_msg = if sock_changed {
+                                    format!(
+                                        "service '{svc_name}' normalized Docker socket '{src}' -> '/var/run/docker.sock' for macOS Docker host"
+                                    )
+                                } else {
+                                    format!(
+                                        "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
+                                    )
+                                };
+                                if let Some(v) = new_val {
+                                    *entry = Value::String(v);
+                                }
+                                warnings.push(warn_msg);
                             } else {
                                 if is_linux_dev_path(src) {
                                     warnings.push(format!(
                                         "service '{svc_name}' bind-mounts Linux device path '{src}' in volumes, which may not exist on macOS Docker VM"
                                     ));
                                 }
+                                let (clean_rest, stripped_props) =
+                                    strip_short_syntax_bind_propagation(rest);
+                                for prop in stripped_props {
+                                    if !matches!(
+                                        prop.to_ascii_lowercase().as_str(),
+                                        "rprivate" | "private"
+                                    ) {
+                                        warnings.push(format!(
+                                            "service '{svc_name}' bind mount '{src}' stripped Linux mount propagation '{prop}' (unsupported on macOS Docker Desktop)"
+                                        ));
+                                    }
+                                }
                                 let safe_src = escape_unescaped_compose_dollars(src);
                                 let remapped_src =
                                     join_fs_root_and_bind(&fs_root_escaped, &safe_src);
-                                *entry = Value::String(format!("{remapped_src}:{rest}"));
+                                *entry = Value::String(format!("{remapped_src}:{clean_rest}"));
                             }
                         } else if let Some(vol_map) = entry.as_mapping_mut() {
                             let is_bind = vol_map
@@ -200,14 +279,72 @@ pub fn remap_compose_for_macos(
                                 continue;
                             }
                             if is_docker_socket_path(&src) {
-                                warnings.push(format!(
-                                    "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
-                                ));
+                                // M9: Normalize `/run/docker.sock` -> `/var/run/docker.sock` and
+                                // strip Linux bind propagation on long-syntax Docker socket mounts.
+                                let norm_src = normalize_posix_path(&src);
+                                let mut remove_empty_bind = false;
+                                if let Some(bind_map) =
+                                    vol_map.get_mut(&bind_key).and_then(Value::as_mapping_mut)
+                                {
+                                    if let Some(prop_val) = bind_map.get(&propagation_key) {
+                                        if prop_val
+                                            .as_str()
+                                            .map(str::trim)
+                                            .is_some_and(is_linux_bind_propagation_opt)
+                                        {
+                                            bind_map.remove(&propagation_key);
+                                            remove_empty_bind = bind_map.is_empty();
+                                        }
+                                    }
+                                }
+                                if remove_empty_bind {
+                                    vol_map.remove(&bind_key);
+                                }
+                                if norm_src == "/run/docker.sock" {
+                                    vol_map.insert(
+                                        source_key.clone(),
+                                        Value::String("/var/run/docker.sock".to_string()),
+                                    );
+                                    warnings.push(format!(
+                                        "service '{svc_name}' normalized Docker socket '{src}' -> '/var/run/docker.sock' for macOS Docker host"
+                                    ));
+                                } else {
+                                    warnings.push(format!(
+                                        "service '{svc_name}' mounts Docker socket '{src}' (kept unchanged for macOS Docker host)"
+                                    ));
+                                }
                             } else {
                                 if is_linux_dev_path(&src) {
                                     warnings.push(format!(
                                         "service '{svc_name}' bind-mounts Linux device path '{src}' in volumes, which may not exist on macOS Docker VM"
                                     ));
+                                }
+                                let mut remove_empty_bind = false;
+                                if let Some(bind_map) =
+                                    vol_map.get_mut(&bind_key).and_then(Value::as_mapping_mut)
+                                {
+                                    if let Some(prop_val) = bind_map.get(&propagation_key) {
+                                        if let Some(prop) = prop_val.as_str().map(str::trim) {
+                                            if is_linux_bind_propagation_opt(prop) {
+                                                let prop_owned = prop.to_string();
+                                                bind_map.remove(&propagation_key);
+                                                if !matches!(
+                                                    prop_owned.to_ascii_lowercase().as_str(),
+                                                    "rprivate" | "private"
+                                                ) {
+                                                    warnings.push(format!(
+                                                        "service '{svc_name}' bind mount '{src}' stripped Linux mount propagation '{prop_owned}' (unsupported on macOS Docker Desktop)"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if bind_map.is_empty() {
+                                        remove_empty_bind = true;
+                                    }
+                                }
+                                if remove_empty_bind {
+                                    vol_map.remove(&bind_key);
                                 }
                                 let safe_src = escape_unescaped_compose_dollars(&src);
                                 let remapped_src =
@@ -777,35 +914,146 @@ pub fn generate_migration_report(
         }
     }
 
+    // 7. Post-Migration Security Cleanup Reminder
+    let _ = writeln!(md, "## Post-Migration Security Cleanup\n");
+    let _ = writeln!(
+        md,
+        "> **Security Notice**: `{meta_root}/db_dumps/` (plaintext SQL dumps), `{meta_root}/docker/containers-inspect.json`, and `{compose_path}` may contain database credentials, API keys, and container environment secrets. Once you have verified your restored services, remove any unneeded plaintext artifacts:\n"
+    );
+    let _ = writeln!(md, "```sh");
+    let _ = writeln!(
+        md,
+        "rm -rf \"{meta_root}/db_dumps\" \"{meta_root}/docker/containers-inspect.json\""
+    );
+    let _ = writeln!(md, "```\n");
+
     md
 }
 
-fn join_snapshot_rel_path(base: &Path, snapshot_posix_path: &str) -> PathBuf {
-    let norm = normalize_posix_path(snapshot_posix_path);
+/// Safely joins an absolute snapshot POSIX path strictly inside `base`, rejecting relative paths
+/// or `.` / `..` traversal components so snapshot metadata can never escape `base` (C2).
+fn join_snapshot_rel_path(base: &Path, snapshot_posix_path: &str) -> Result<PathBuf> {
+    let raw = snapshot_posix_path.trim();
+    if !raw.starts_with('/') {
+        bail!(
+            "snapshot path '{snapshot_posix_path}' must be an absolute POSIX path starting with '/'"
+        );
+    }
+    let norm = normalize_posix_path(raw);
+    if !norm.starts_with('/') {
+        bail!("normalized snapshot path '{norm}' is not absolute");
+    }
     let trimmed = norm.trim_start_matches('/');
     let mut out = base.to_path_buf();
     for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            bail!("unsafe traversal segment '{seg}' in snapshot path '{snapshot_posix_path}'");
+        }
         out.push(seg);
     }
-    out
+    Ok(out)
+}
+
+/// Resolves an absolute snapshot POSIX path strictly confined inside `root`, remapping any
+/// absolute symlink inside `root` onto `root` and rejecting escaping relative symlinks or loops (C3).
+fn resolve_path_confined_under_root(root: &Path, snapshot_posix_path: &str) -> Result<PathBuf> {
+    let raw = snapshot_posix_path.trim();
+    if !raw.starts_with('/') {
+        bail!(
+            "snapshot path '{snapshot_posix_path}' must be an absolute POSIX path starting with '/'"
+        );
+    }
+    let norm = normalize_posix_path(raw);
+    let mut pending: std::collections::VecDeque<String> = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let mut resolved_parts: Vec<String> = Vec::new();
+    let mut symlink_hops = 0usize;
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    while let Some(seg) = pending.pop_front() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if resolved_parts.pop().is_none() {
+                bail!(
+                    "symlink or path '{snapshot_posix_path}' escapes restore root '{}'",
+                    root.display()
+                );
+            }
+            continue;
+        }
+        let mut candidate = root.to_path_buf();
+        for p in &resolved_parts {
+            candidate.push(p);
+        }
+        candidate.push(&seg);
+
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "too many symlink levels resolving '{snapshot_posix_path}' under '{}'",
+                        root.display()
+                    );
+                }
+                let link_target = fs::read_link(&candidate).with_context(|| {
+                    format!("failed to read symlink '{}'", candidate.display())
+                })?;
+                let target_str = link_target.to_string_lossy().replace('\\', "/");
+                let mut new_segs: Vec<String> = Vec::new();
+                if target_str.starts_with('/') {
+                    resolved_parts.clear();
+                    let norm_target = normalize_posix_path(&target_str);
+                    for s in norm_target
+                        .trim_start_matches('/')
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                    {
+                        new_segs.push(s.to_string());
+                    }
+                } else {
+                    for s in target_str.split('/').filter(|s| !s.is_empty()) {
+                        new_segs.push(s.to_string());
+                    }
+                }
+                for s in new_segs.into_iter().rev() {
+                    pending.push_front(s);
+                }
+                continue;
+            }
+        }
+        resolved_parts.push(seg);
+    }
+
+    let mut final_path = root.to_path_buf();
+    for p in resolved_parts {
+        final_path.push(p);
+    }
+    Ok(final_path)
 }
 
 fn small_metadata_includes(meta_dir_posix: &str) -> Vec<String> {
     let base = normalize_posix_path(meta_dir_posix);
     let prefix = if base == "/" { "" } else { base.as_str() };
+    // H7: Escape Restic glob metacharacters (`\`, `*`, `?`, `[`) in literal snapshot paths.
     vec![
-        format!("{prefix}/manifest.json"),
-        format!("{prefix}/system.json"),
-        format!("{prefix}/host-services.json"),
-        format!("{prefix}/apk-world.txt"),
-        format!("{prefix}/docker/docker-compose.generated.yml"),
+        escape_restic_pattern(&format!("{prefix}/manifest.json")),
+        escape_restic_pattern(&format!("{prefix}/system.json")),
+        escape_restic_pattern(&format!("{prefix}/host-services.json")),
+        escape_restic_pattern(&format!("{prefix}/apk-world.txt")),
+        escape_restic_pattern(&format!("{prefix}/docker/docker-compose.generated.yml")),
     ]
 }
 
-/// Finds a non-root metadata directory inside `restic ls` output that contains BOTH
-/// `<dir>/manifest.json` AND `<dir>/system.json`, preventing false matches on unrelated
-/// `manifest.json` files (such as `node_modules/.../manifest.json`).
-pub fn find_meta_dir_from_paths(paths: &[String]) -> Option<String> {
+/// Returns all non-root metadata directories containing BOTH `<dir>/manifest.json` AND
+/// `<dir>/system.json`, prioritizing `DEFAULT_META_DIR` first (L3).
+fn find_all_meta_dirs_from_paths(paths: &[String]) -> Vec<String> {
     let mut manifest_dirs = BTreeSet::new();
     let mut system_dirs = BTreeSet::new();
 
@@ -822,20 +1070,45 @@ pub fn find_meta_dir_from_paths(paths: &[String]) -> Option<String> {
         }
     }
 
+    let mut out = Vec::new();
     if manifest_dirs.contains(DEFAULT_META_DIR) && system_dirs.contains(DEFAULT_META_DIR) {
-        return Some(DEFAULT_META_DIR.to_string());
+        out.push(DEFAULT_META_DIR.to_string());
     }
+    for dir in manifest_dirs.intersection(&system_dirs) {
+        if dir != DEFAULT_META_DIR {
+            out.push(dir.clone());
+        }
+    }
+    out
+}
 
-    manifest_dirs.intersection(&system_dirs).next().cloned()
+/// Finds a non-root metadata directory inside `restic ls` output that contains BOTH
+/// `<dir>/manifest.json` AND `<dir>/system.json`, preventing false matches on unrelated
+/// `manifest.json` files (such as `node_modules/.../manifest.json`).
+pub fn find_meta_dir_from_paths(paths: &[String]) -> Option<String> {
+    find_all_meta_dirs_from_paths(paths).into_iter().next()
 }
 
 fn locate_staged_meta_root(stage: &Path, meta_dir_posix: &str) -> Option<PathBuf> {
-    let nested = join_snapshot_rel_path(stage, meta_dir_posix);
-    if nested.join("manifest.json").is_file() {
+    let nested = join_snapshot_rel_path(stage, meta_dir_posix).ok()?;
+    let candidate = if nested.join("manifest.json").is_file() {
         Some(nested)
     } else if stage.join("manifest.json").is_file() {
         Some(stage.to_path_buf())
     } else {
+        None
+    }?;
+    // L3: Validate that candidate `manifest.json` matches alpine-vault's Manifest schema before
+    // accepting it, so an unrelated project directory containing both manifest.json + system.json
+    // does not abort discovery prematurely.
+    let raw = fs::read_to_string(candidate.join("manifest.json")).ok()?;
+    if serde_json::from_str::<Manifest>(&raw).is_ok() {
+        Some(candidate)
+    } else {
+        warn!(
+            meta_dir = %meta_dir_posix,
+            "staged manifest.json did not match alpine-vault Manifest schema; skipping candidate"
+        );
         None
     }
 }
@@ -847,8 +1120,12 @@ fn try_stage_small_metadata_candidate(
     stage: &Path,
     tried: &mut HashSet<String>,
 ) -> Result<Option<(String, PathBuf)>> {
-    let norm = normalize_posix_path(candidate);
-    if norm.is_empty() || !tried.insert(norm.clone()) {
+    let trimmed = candidate.trim();
+    if !trimmed.starts_with('/') {
+        return Ok(None);
+    }
+    let norm = normalize_posix_path(trimmed);
+    if norm.is_empty() || norm == "/" || !tried.insert(norm.clone()) {
         return Ok(None);
     }
     let includes = small_metadata_includes(&norm);
@@ -869,16 +1146,29 @@ fn try_stage_small_metadata_candidate(
 /// Fast-path stages ONLY the small metadata files without extracting multi-GB `volume_archives`,
 /// checking in priority order:
 /// 1. Explicit `opts.meta_dir`
-/// 2. Snapshot tag `meta_dir:<path>` (O(1) via `restic snapshots --json`)
+/// 2. Snapshot tag `meta_dir:<path>` (O(1), reused from initial snapshot resolution when available)
 /// 3. Default `DEFAULT_META_DIR`
-/// 4. `restic find` for `manifest.json` + `system.json`
-/// 5. Final fallback: `restic ls` + `find_meta_dir_from_paths`
+/// 4. Single multi-pattern `restic find` for `manifest.json` + `system.json`
+/// 5. Final fallback: `restic ls` + `find_all_meta_dirs_from_paths`
+#[cfg(test)]
 fn stage_small_metadata(
     repo: &ResticRepo<'_>,
     snapshot: &str,
     host: Option<&str>,
     explicit_meta_dir: Option<&str>,
     stage: &Path,
+) -> Result<(String, PathBuf)> {
+    stage_small_metadata_with_tag(repo, snapshot, host, explicit_meta_dir, stage, None, false)
+}
+
+fn stage_small_metadata_with_tag(
+    repo: &ResticRepo<'_>,
+    snapshot: &str,
+    host: Option<&str>,
+    explicit_meta_dir: Option<&str>,
+    stage: &Path,
+    cached_meta_dir_tag: Option<&str>,
+    tag_already_resolved: bool,
 ) -> Result<(String, PathBuf)> {
     let mut tried = HashSet::new();
 
@@ -894,8 +1184,13 @@ fn stage_small_metadata(
         }
     }
 
-    // 2. O(1) snapshot tag `meta_dir:<path>`
-    if let Some(tagged) = repo.snapshot_meta_dir_tag(snapshot, host) {
+    // 2. O(1) snapshot tag `meta_dir:<path>` (L4: reuses tag from initial resolve when available)
+    let tagged = if tag_already_resolved {
+        cached_meta_dir_tag.map(ToString::to_string)
+    } else {
+        repo.snapshot_meta_dir_tag_checked(snapshot, host)?
+    };
+    if let Some(tagged) = tagged {
         if let Some(found) =
             try_stage_small_metadata_candidate(repo, snapshot, &tagged, stage, &mut tried)?
         {
@@ -914,26 +1209,18 @@ fn stage_small_metadata(
         return Ok(found);
     }
 
-    // 4. Fast `restic find` for manifest.json + system.json
+    // 4. Single multi-pattern `restic find` for manifest.json + system.json (L3), trying all
+    //    candidate intersection directories on schema mismatch.
     let mut found_paths = Vec::new();
-    match repo.find_paths(snapshot, "manifest.json") {
-        Ok(manifest_matches) => found_paths.extend(manifest_matches),
+    match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
+        Ok(matches) => found_paths.extend(matches),
         Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
         Err(_) => {}
     }
-    match repo.find_paths(snapshot, "system.json") {
-        Ok(system_matches) => found_paths.extend(system_matches),
-        Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
-        Err(_) => {}
-    }
-    if let Some(discovered_via_find) = find_meta_dir_from_paths(&found_paths) {
-        if let Some(found) = try_stage_small_metadata_candidate(
-            repo,
-            snapshot,
-            &discovered_via_find,
-            stage,
-            &mut tried,
-        )? {
+    for candidate in find_all_meta_dirs_from_paths(&found_paths) {
+        if let Some(found) =
+            try_stage_small_metadata_candidate(repo, snapshot, &candidate, stage, &mut tried)?
+        {
             return Ok(found);
         }
     }
@@ -942,28 +1229,19 @@ fn stage_small_metadata(
     let paths = repo
         .ls_meta_marker_paths(snapshot)
         .context("failed to list snapshot paths while locating alpine-vault metadata")?;
-    let Some(discovered) = find_meta_dir_from_paths(&paths) else {
-        bail!(
-            "could not find a metadata directory containing both `manifest.json` and `system.json` \
-             in snapshot '{snapshot}' (checked explicit meta_dir, snapshot tags, default '{}', `restic find`, and `restic ls`)",
-            DEFAULT_META_DIR
-        );
-    };
+    for candidate in find_all_meta_dirs_from_paths(&paths) {
+        if let Some(found) =
+            try_stage_small_metadata_candidate(repo, snapshot, &candidate, stage, &mut tried)?
+        {
+            return Ok(found);
+        }
+    }
 
-    let fallback_includes = small_metadata_includes(&discovered);
-    repo.restore(snapshot, stage, &fallback_includes)
-        .with_context(|| {
-            format!(
-                "failed to restore small metadata files from '{discovered}' in snapshot '{snapshot}'"
-            )
-        })?;
-
-    let Some(root) = locate_staged_meta_root(stage, &discovered) else {
-        bail!(
-            "manifest.json not found after restoring small metadata from '{discovered}' in snapshot '{snapshot}'"
-        );
-    };
-    Ok((discovered, root))
+    bail!(
+        "could not find a metadata directory containing both `manifest.json` and `system.json` \
+         in snapshot '{snapshot}' (checked explicit meta_dir, snapshot tags, default '{}', `restic find`, and `restic ls`)",
+        DEFAULT_META_DIR
+    )
 }
 
 fn normalize_docker_volumes_dir(docker_root_dir: &str) -> String {
@@ -988,6 +1266,11 @@ fn normalize_docker_volumes_dir(docker_root_dir: &str) -> String {
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
         .with_context(|| format!("failed to create directory '{}'", dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
+    }
     let mut dir_perms: Vec<(PathBuf, fs::Permissions)> = Vec::new();
     for entry in WalkDir::new(src) {
         let entry = entry.with_context(|| format!("failed walking '{}'", src.display()))?;
@@ -1028,6 +1311,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         } else if entry.file_type().is_dir() {
             fs::create_dir_all(&target)
                 .with_context(|| format!("failed to create directory '{}'", target.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+            }
             if let Ok(meta) = entry.metadata() {
                 #[cfg(unix)]
                 {
@@ -1094,50 +1382,94 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn write_file_mode_0600(path: &Path, content: &str) -> Result<()> {
+    // M11: Refuse symlinks and write via an exclusive 0600 tempfile in the parent directory +
+    // atomic `persist`, eliminating symlink-truncation TOCTOU races on `docker-compose.macos.yml`
+    // and `MIGRATION_REPORT.md`.
+    if let Ok(sym) = fs::symlink_metadata(path) {
+        if sym.file_type().is_symlink() {
+            bail!(
+                "refusing to write '{}' because destination is a symbolic link",
+                path.display()
+            );
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".alpine-vault-out-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| {
+            format!(
+                "failed to create temporary file in '{}' for '{}'",
+                parent.display(),
+                path.display()
+            )
+        })?;
     #[cfg(unix)]
     {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("failed to write '{}'", path.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("failed to write '{}'", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to set 0600 permissions on '{}'", path.display()))?;
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content)
-            .with_context(|| format!("failed to write '{}'", path.display()))?;
-    }
+    use std::io::Write as _;
+    tmp.write_all(content.as_bytes())
+        .with_context(|| format!("failed to write '{}'", path.display()))?;
+    tmp.as_file()
+        .flush()
+        .with_context(|| format!("failed to flush '{}'", path.display()))?;
+    tmp.persist(path).map_err(|err| {
+        anyhow::Error::new(err.error)
+            .context(format!("failed to persist '{}'", path.display()))
+    })?;
     Ok(())
 }
 
-fn move_dir_into_place(src: &Path, dst: &Path) -> Result<()> {
-    if dst.exists() {
-        if !dst.is_dir() {
+/// Pre-validates that `<dest>/meta` (if already present) is either empty or an existing
+/// `alpine-vault` metadata directory so we fail fast BEFORE multi-GB Restic downloads (M10).
+fn validate_meta_dest_eligible(dst: &Path) -> Result<()> {
+    match fs::symlink_metadata(dst) {
+        Ok(sym) if sym.file_type().is_symlink() => {
+            bail!(
+                "refusing to overwrite symbolic link '{}' when placing restored metadata",
+                dst.display()
+            );
+        }
+        Ok(sym) if !sym.is_dir() => {
             bail!(
                 "refusing to overwrite non-directory path '{}' when placing restored metadata",
                 dst.display()
             );
         }
-        let is_non_empty = fs::read_dir(dst)
-            .with_context(|| format!("failed to inspect existing directory '{}'", dst.display()))?
-            .next()
-            .is_some();
-        if is_non_empty && !dst.join("manifest.json").is_file() {
-            bail!(
-                "refusing to delete existing non-empty directory '{}' that does not contain manifest.json; \
-                 choose an empty --dest directory or remove '{}' manually",
-                dst.display(),
-                dst.display()
-            );
+        Ok(_) => {
+            let is_non_empty = fs::read_dir(dst)
+                .with_context(|| format!("failed to inspect existing directory '{}'", dst.display()))?
+                .next()
+                .is_some();
+            if is_non_empty && !crate::inventory::system::is_verified_alpine_vault_meta_dir(dst) {
+                bail!(
+                    "refusing to delete existing non-empty directory '{}' that does not contain '.alpine-vault-meta' or a valid alpine-vault manifest.json + system.json pair; \
+                     choose an empty --dest directory or remove '{}' manually",
+                    dst.display(),
+                    dst.display()
+                );
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("failed to inspect destination '{}'", dst.display())));
+        }
+    }
+    Ok(())
+}
+
+fn move_dir_into_place(src: &Path, dst: &Path) -> Result<()> {
+    validate_meta_dest_eligible(dst)?;
+    if dst.exists() {
         fs::remove_dir_all(dst).with_context(|| {
             format!(
                 "failed to clean existing destination metadata directory '{}'",
@@ -1214,6 +1546,58 @@ struct VolumeImportResult {
     fs_fallback_volumes: Vec<String>,
 }
 
+const LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Returns `true` when Docker VM free space (`vm_avail_bytes`) is insufficient to hold a second
+/// staged copy of a `.tar` archive (`< tar_len * 1.15`), in which case `--overwrite-volumes`
+/// verifies archive integrity via `tar -tf -` first and then wipes `/dst` before direct extraction
+/// instead of hitting a deterministic 2x `Docker.raw` ENOSPC.
+fn should_use_direct_overwrite_for_space(vm_avail_bytes: Option<u64>, tar_len: u64) -> bool {
+    let Some(avail) = vm_avail_bytes else {
+        return false;
+    };
+    let required = tar_len.saturating_add(tar_len.saturating_mul(15) / 100);
+    avail < required
+}
+
+fn parse_df_pk_avail_bytes(stdout: &str) -> Option<u64> {
+    let data_line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
+    let avail_kib = data_line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+    Some(avail_kib.saturating_mul(1024))
+}
+
+fn probe_docker_volume_avail_bytes(
+    runner: &dyn CommandRunner,
+    vol: &str,
+    helper: &str,
+) -> Option<u64> {
+    let dst_mount = format!("{vol}:/dst:ro");
+    let out = runner
+        .run(
+            &CommandSpec::new("docker")
+                .args([
+                    "run",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--entrypoint",
+                    "",
+                    "-v",
+                    &dst_mount,
+                    helper,
+                    "df",
+                    "-Pk",
+                    "/dst",
+                ])
+                .timeout_secs(15),
+        )
+        .ok()?;
+    if !out.success() {
+        return None;
+    }
+    parse_df_pk_avail_bytes(&out.stdout)
+}
+
 fn cleanup_import_container(runner: &dyn CommandRunner, container_name: &str) {
     let _ = runner.run(
         &CommandSpec::new("docker")
@@ -1256,22 +1640,34 @@ fn import_named_volumes(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_named_volumes_with_options(
+/// Result of Pass-1 Docker daemon + volume conflict/in-use preflight (shared between early
+/// fail-fast preflight and Pass-2 volume import so `docker info` / `docker volume inspect` are
+/// never invoked twice — M10).
+struct VolumePreflightState {
+    docker_ready: bool,
+    validated_vols: Vec<String>,
+    existing_vols: HashSet<String>,
+}
+
+/// Checks whether `docker volume inspect` stderr indicates the volume genuinely does not exist
+/// (as opposed to daemon errors, timeouts, or permission denied — H6).
+fn is_docker_missing_volume_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such volume") || lower.contains("not found")
+}
+
+/// Runs Pass 1 validation of Docker daemon availability, volume names, existing-volume conflicts
+/// (when `!overwrite_volumes`), and running-container attachment (when `overwrite_volumes`).
+fn preflight_docker_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
-    meta_dest: &Path,
-    fs_root: &Path,
-    docker_root_dir: &str,
-    helper_image: &str,
     overwrite_volumes: bool,
-    cleanup_archives: bool,
-    volume_timeout_secs: Option<u64>,
-) -> Result<VolumeImportResult> {
+) -> Result<VolumePreflightState> {
     if volumes.is_empty() {
-        return Ok(VolumeImportResult {
+        return Ok(VolumePreflightState {
             docker_ready: true,
-            ..Default::default()
+            validated_vols: Vec::new(),
+            existing_vols: HashSet::new(),
         });
     }
 
@@ -1281,46 +1677,57 @@ fn import_named_volumes_with_options(
         .unwrap_or(false);
     if !docker_ready {
         warn!("Docker daemon is not available; skipping named volume imports");
-        return Ok(VolumeImportResult {
+        return Ok(VolumePreflightState {
             docker_ready: false,
-            ..Default::default()
+            validated_vols: Vec::new(),
+            existing_vols: HashSet::new(),
         });
     }
 
-    // Pass 1 (pre-flight): validate EVERY volume name and check ALL existing volume conflicts
-    // (and in-use running containers when overwriting) BEFORE creating or mutating any Docker
-    // volume so partial state is never left behind.
-    let mut validated_vols: Vec<&str> = Vec::new();
+    let mut validated_vols: Vec<String> = Vec::new();
     for raw_vol in volumes {
         let vol = raw_vol.trim();
         if vol.is_empty() {
             continue;
         }
         validate_docker_volume_name(vol)?;
-        validated_vols.push(vol);
+        validated_vols.push(vol.to_string());
     }
     if validated_vols.is_empty() {
-        return Ok(VolumeImportResult {
+        return Ok(VolumePreflightState {
             docker_ready: true,
-            ..Default::default()
+            validated_vols,
+            existing_vols: HashSet::new(),
         });
     }
 
-    let mut existing_vols: HashSet<&str> = HashSet::new();
+    let mut existing_vols: HashSet<String> = HashSet::new();
     let mut conflicts: Vec<&str> = Vec::new();
-    for &vol in &validated_vols {
-        let volume_exists = runner
+    for vol in &validated_vols {
+        // H6: Propagate runner errors and non-missing daemon failures (timeouts, permission
+        // denied, daemon restart) instead of silently collapsing them to `volume_exists = false`.
+        let inspect_out = runner
             .run(
                 &CommandSpec::new("docker")
-                    .args(["volume", "inspect", vol])
+                    .args(["volume", "inspect", vol.as_str()])
                     .timeout_secs(30),
             )
-            .map(|o| o.success())
-            .unwrap_or(false);
+            .with_context(|| format!("failed to execute `docker volume inspect {vol}`"))?;
+        let volume_exists = if inspect_out.success() {
+            true
+        } else if is_docker_missing_volume_error(&inspect_out.stderr) {
+            false
+        } else {
+            bail!(
+                "`docker volume inspect {vol}` failed unexpectedly (exit {}): {}",
+                inspect_out.status_code,
+                inspect_out.stderr.trim()
+            );
+        };
         if volume_exists {
-            existing_vols.insert(vol);
+            existing_vols.insert(vol.clone());
             if !overwrite_volumes {
-                conflicts.push(vol);
+                conflicts.push(vol.as_str());
             } else {
                 let filter_arg = format!("volume={vol}");
                 let ps_out = runner
@@ -1370,11 +1777,94 @@ fn import_named_volumes_with_options(
         );
     }
 
+    Ok(VolumePreflightState {
+        docker_ready: true,
+        validated_vols,
+        existing_vols,
+    })
+}
+
+/// Computes the recursive byte size of a restored `_data` directory (bounded by `symlink_metadata`
+/// so symlinks are never followed out of tree) for Docker VM free-space comparison (H10).
+fn recursive_dir_size_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn import_named_volumes_with_options(
+    runner: &dyn CommandRunner,
+    volumes: &[String],
+    meta_dest: &Path,
+    fs_root: &Path,
+    docker_root_dir: &str,
+    helper_image: &str,
+    overwrite_volumes: bool,
+    cleanup_archives: bool,
+    volume_timeout_secs: Option<u64>,
+) -> Result<VolumeImportResult> {
+    let preflight = preflight_docker_volumes(runner, volumes, overwrite_volumes)?;
+    import_named_volumes_with_preflight(
+        runner,
+        preflight,
+        meta_dest,
+        fs_root,
+        docker_root_dir,
+        helper_image,
+        overwrite_volumes,
+        cleanup_archives,
+        volume_timeout_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_named_volumes_with_preflight(
+    runner: &dyn CommandRunner,
+    preflight: VolumePreflightState,
+    meta_dest: &Path,
+    fs_root: &Path,
+    docker_root_dir: &str,
+    helper_image: &str,
+    overwrite_volumes: bool,
+    cleanup_archives: bool,
+    volume_timeout_secs: Option<u64>,
+) -> Result<VolumeImportResult> {
+    if !preflight.docker_ready || preflight.validated_vols.is_empty() {
+        return Ok(VolumeImportResult {
+            docker_ready: preflight.docker_ready,
+            ..Default::default()
+        });
+    }
+    let validated_vols = preflight.validated_vols;
+    let existing_vols = preflight.existing_vols;
+
     let helper = {
         let trimmed = helper_image.trim();
         if trimmed.is_empty() {
             DEFAULT_HELPER_IMAGE
         } else {
+            validate_docker_helper_image(trimmed)?;
             trimmed
         }
     };
@@ -1409,7 +1899,9 @@ fn import_named_volumes_with_options(
     }
 
     let docker_volumes_dir = normalize_docker_volumes_dir(docker_root_dir);
-    let archive_dir = meta_dest.join("docker").join("volume_archives");
+    // H4: Confine `{meta_dest}/docker/volume_archives` under `meta_dest` so symlinks inside a
+    // restored snapshot cannot read or delete host files outside `--dest`.
+    let archive_dir = resolve_path_confined_under_root(meta_dest, "/docker/volume_archives")?;
     let mut result = VolumeImportResult {
         docker_ready: true,
         ..Default::default()
@@ -1417,29 +1909,42 @@ fn import_named_volumes_with_options(
     let pid = std::process::id();
 
     // Pass 2: create missing volumes and import data.
-    for (idx, &vol) in validated_vols.iter().enumerate() {
+    for (idx, vol_owned) in validated_vols.iter().enumerate() {
+        let vol = vol_owned.as_str();
         let volume_exists = existing_vols.contains(vol);
         let newly_created = !volume_exists;
 
         let safe_vol = sanitize_archive_stem(vol);
         let tar_name = format!("{safe_vol}.tar");
         let tar_path = archive_dir.join(&tar_name);
-        let host_vol_data = join_snapshot_rel_path(fs_root, &docker_volumes_dir)
-            .join(vol)
-            .join("_data");
+        let host_vol_data = resolve_path_confined_under_root(
+            fs_root,
+            &format!("{docker_volumes_dir}/{vol}/_data"),
+        )?;
         let container_name = format!("alpine-vault-vol-imp-{pid}-{idx}");
 
-        let tar_src_dir = if tar_path.is_file() {
-            let src_dir = fs::canonicalize(&archive_dir).unwrap_or_else(|_| archive_dir.clone());
-            let src_dir_str = src_dir.to_string_lossy().into_owned();
-            validate_docker_bind_host_dir(&src_dir_str, "volume archive directory")?;
-            Some(src_dir_str)
-        } else {
-            None
+        // H4: Require `tar_path` to be a regular non-symlink file confined inside `archive_dir`.
+        let has_tar_archive = match fs::symlink_metadata(&tar_path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                bail!(
+                    "refusing to import Docker volume archive '{}' because it is a symbolic link",
+                    tar_path.display()
+                );
+            }
+            Ok(m) => m.is_file(),
+            Err(_) => false,
         };
-        let fallback_src_dir = if tar_src_dir.is_none() && host_vol_data.is_dir() {
+        let fallback_src_dir = if !has_tar_archive && host_vol_data.is_dir() {
+            let canon_fs_root = fs::canonicalize(fs_root).unwrap_or_else(|_| fs_root.to_path_buf());
             let src_data =
                 fs::canonicalize(&host_vol_data).unwrap_or_else(|_| host_vol_data.clone());
+            if !src_data.starts_with(&canon_fs_root) {
+                bail!(
+                    "restored volume _data path '{}' resolves outside restore filesystem root '{}'",
+                    src_data.display(),
+                    canon_fs_root.display()
+                );
+            }
             let src_data_str = src_data.to_string_lossy().into_owned();
             validate_docker_bind_host_dir(&src_data_str, "restored volume _data directory")?;
             Some(src_data_str)
@@ -1464,32 +1969,51 @@ fn import_named_volumes_with_options(
             }
         }
 
-        if let Some(src_dir_str) = tar_src_dir {
+        if has_tar_archive {
             let dst_mount = format!("{vol}:/dst");
-            let src_mount = format!("{src_dir_str}:/src:ro");
-            if volume_exists && overwrite_volumes {
+            let tar_len = fs::metadata(&tar_path).map(|m| m.len()).unwrap_or(0);
+            let use_direct_overwrite = if volume_exists
+                && overwrite_volumes
+                && tar_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
+            {
+                let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper);
+                let tight = should_use_direct_overwrite_for_space(vm_avail, tar_len);
+                if tight {
+                    warn!(
+                        volume = %vol,
+                        tar_bytes = tar_len,
+                        vm_avail_bytes = vm_avail.unwrap_or(0),
+                        "Docker VM free space is below 1.15x archive size; verifying tar archive first and extracting directly instead of 2x staging"
+                    );
+                }
+                tight
+            } else {
+                false
+            };
+
+            if volume_exists && overwrite_volumes && use_direct_overwrite {
                 let verify_container = format!("alpine-vault-vol-chk-{pid}-{idx}");
-                let tar_in_container = format!("/src/{tar_name}");
                 let mut verify_spec = CommandSpec::new("docker")
                     .args([
                         "run",
+                        "-i",
                         "--rm",
+                        "--user",
+                        "0:0",
                         "--name",
                         &verify_container,
-                        "-v",
-                        &src_mount,
+                        "--entrypoint",
+                        "",
                         helper,
                         "sh",
                         "-c",
-                        "tar -tf \"$1\" >/dev/null",
-                        "_",
-                        &tar_in_container,
+                        "tar -tf - >/dev/null",
                     ])
                     .max_stdout_bytes(64 * 1024);
                 if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
                     verify_spec = verify_spec.timeout_secs(secs);
                 }
-                let verify_out = match runner.run(&verify_spec) {
+                let verify_out = match runner.run_from_file(&verify_spec, &tar_path) {
                     Ok(out) => out,
                     Err(err) => {
                         cleanup_import_container(runner, &verify_container);
@@ -1509,49 +2033,89 @@ fn import_named_volumes_with_options(
                     );
                 }
             }
-            let mut spec = if volume_exists && overwrite_volumes {
-                // Use POSIX/BusyBox-compatible `find` (Alpine BusyBox `find` supports `-maxdepth`
-                // and `! -path` + `-exec rm -rf -- {} +`, whereas `-mindepth` is unsupported).
-                let cmd_str = format!(
-                    "find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {{}} + && tar -xpf /src/{tar_name} -C /dst"
-                );
+            let mut spec = if volume_exists && overwrite_volumes && use_direct_overwrite {
+                // Archive integrity was already verified via `tar -tf -` above; wipe `/dst` and
+                // extract directly to avoid requiring 2x volume space inside Docker Desktop's VM disk.
+                let cmd_str = "set -eu; \
+                    TAR_OWNER=\"\"; if tar --help 2>&1 | grep -q -- --numeric-owner; then TAR_OWNER=\"--numeric-owner\"; fi; \
+                    find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} +; \
+                    exec tar $TAR_OWNER -xpf - -C /dst";
                 CommandSpec::new("docker").args([
                     "run",
+                    "-i",
                     "--rm",
+                    "--user",
+                    "0:0",
                     "--name",
                     &container_name,
+                    "--entrypoint",
+                    "",
                     "-v",
                     &dst_mount,
-                    "-v",
-                    &src_mount,
                     helper,
                     "sh",
                     "-c",
-                    &cmd_str,
+                    cmd_str,
                 ])
-            } else {
-                let tar_in_container = format!("/src/{tar_name}");
+            } else if volume_exists && overwrite_volumes {
+                // Single-pass staged extraction into `/dst/.alpine-vault-import-stage` (no redundant
+                // `tar -tf -` pass): if `tar -xpf -` fails (corrupted archive or ENOSPC), `$STAGE`
+                // is removed and original `/dst` data remains completely untouched.
+                let cmd_str = "set -eu; STAGE=/dst/.alpine-vault-import-stage; \
+                    rm -rf -- \"$STAGE\"; mkdir -p -- \"$STAGE\"; \
+                    TAR_OWNER=\"\"; if tar --help 2>&1 | grep -q -- --numeric-owner; then TAR_OWNER=\"--numeric-owner\"; fi; \
+                    if ! tar $TAR_OWNER -xpf - -C \"$STAGE\"; then rm -rf -- \"$STAGE\"; exit 1; fi; \
+                    ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"; \
+                    ORIG_MODE=\"$(stat -c '%a' \"$STAGE\")\"; \
+                    chmod u+rwx -- \"$STAGE\"; \
+                    find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {} +; \
+                    find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {} /dst/ \\;; \
+                    chown \"$ORIG_UID_GID\" /dst; \
+                    chmod \"$ORIG_MODE\" /dst; \
+                    rmdir -- \"$STAGE\"";
                 CommandSpec::new("docker").args([
                     "run",
+                    "-i",
                     "--rm",
+                    "--user",
+                    "0:0",
                     "--name",
                     &container_name,
+                    "--entrypoint",
+                    "",
                     "-v",
                     &dst_mount,
-                    "-v",
-                    &src_mount,
                     helper,
-                    "tar",
-                    "-xpf",
-                    &tar_in_container,
-                    "-C",
-                    "/dst",
+                    "sh",
+                    "-c",
+                    cmd_str,
+                ])
+            } else {
+                let cmd_str = "set -eu; \
+                    TAR_OWNER=\"\"; if tar --help 2>&1 | grep -q -- --numeric-owner; then TAR_OWNER=\"--numeric-owner\"; fi; \
+                    exec tar $TAR_OWNER -xpf - -C /dst";
+                CommandSpec::new("docker").args([
+                    "run",
+                    "-i",
+                    "--rm",
+                    "--user",
+                    "0:0",
+                    "--name",
+                    &container_name,
+                    "--entrypoint",
+                    "",
+                    "-v",
+                    &dst_mount,
+                    helper,
+                    "sh",
+                    "-c",
+                    cmd_str,
                 ])
             };
             if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
                 spec = spec.timeout_secs(secs);
             }
-            let out = match runner.run(&spec) {
+            let out = match runner.run_from_file(&spec, &tar_path) {
                 Ok(out) => out,
                 Err(err) => {
                     cleanup_import_container(runner, &container_name);
@@ -1585,16 +2149,56 @@ fn import_named_volumes_with_options(
             }
             result.imported.push(vol.to_string());
         } else if let Some(src_data_str) = fallback_src_dir {
-            let copy_cmd = if volume_exists && overwrite_volumes {
-                "find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} + && cp -a /src/. /dst/"
+            // H10: Mirror the `.tar` path's Docker VM free-space check for large `_data` fallback
+            // directories so `--overwrite-volumes` never hits ENOSPC due to 2x staging.
+            let dir_len = recursive_dir_size_bytes(&host_vol_data);
+            let use_direct_overwrite = if volume_exists
+                && overwrite_volumes
+                && dir_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
+            {
+                let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper);
+                let tight = should_use_direct_overwrite_for_space(vm_avail, dir_len);
+                if tight {
+                    warn!(
+                        volume = %vol,
+                        data_bytes = dir_len,
+                        vm_avail_bytes = vm_avail.unwrap_or(0),
+                        "Docker VM free space is below 1.15x _data directory size; copying directly instead of 2x staging"
+                    );
+                }
+                tight
+            } else {
+                false
+            };
+
+            let copy_cmd = if volume_exists && overwrite_volumes && use_direct_overwrite {
+                "set -eu; \
+                 find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} +; \
+                 cp -a /src/. /dst/"
+            } else if volume_exists && overwrite_volumes {
+                "set -eu; STAGE=/dst/.alpine-vault-import-stage; \
+                 rm -rf -- \"$STAGE\"; mkdir -p -- \"$STAGE\"; \
+                 if ! cp -a /src/. \"$STAGE\"/; then rm -rf -- \"$STAGE\"; exit 1; fi; \
+                 ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"; \
+                 ORIG_MODE=\"$(stat -c '%a' \"$STAGE\")\"; \
+                 chmod u+rwx -- \"$STAGE\"; \
+                 find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {} +; \
+                 find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {} /dst/ \\;; \
+                 chown \"$ORIG_UID_GID\" /dst; \
+                 chmod \"$ORIG_MODE\" /dst; \
+                 rmdir -- \"$STAGE\""
             } else {
                 "cp -a /src/. /dst/"
             };
             let mut spec = CommandSpec::new("docker").args([
                 "run",
                 "--rm",
+                "--user",
+                "0:0",
                 "--name",
                 &container_name,
+                "--entrypoint",
+                "",
                 "-v",
                 &format!("{vol}:/dst"),
                 "-v",
@@ -1645,6 +2249,91 @@ fn import_named_volumes_with_options(
     Ok(result)
 }
 
+/// Rejects dangerous macOS restore destination roots (`/`, system/virtual directories, or `$HOME`
+/// itself) so a typo like `--dest /` or `--dest ~` cannot pollute or chmod system/home roots.
+pub fn validate_macos_restore_dest_path(dest: &Path, home_dir: Option<&str>) -> Result<()> {
+    let raw_str = dest.to_string_lossy();
+    let stripped = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+    // M8: Reject literal `:` in `--dest` (excluding Windows drive letter `C:` prefix) because
+    // short-syntax Docker Compose bind mounts (`<dest>/fs/...:/target`) split on `:`.
+    let colon_check_slice = if stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':'
+    {
+        &stripped[2..]
+    } else {
+        stripped
+    };
+    if colon_check_slice.contains(':') {
+        bail!(
+            "refusing restore destination '{}': path contains ':' which breaks Docker Compose bind-mount syntax; choose a path without ':'",
+            dest.display()
+        );
+    }
+    let norm = normalize_posix_path(stripped);
+    let canon = crate::config::canonicalize_best_effort(stripped);
+    let norm_home_lower = home_dir
+        .map(normalize_posix_path)
+        .filter(|h| !h.is_empty() && h != "/")
+        .map(|h| h.to_ascii_lowercase());
+
+    for candidate in [norm.as_str(), canon.as_str()] {
+        let candidate_lower = candidate.to_ascii_lowercase();
+        if candidate_lower.is_empty() || candidate_lower == "/" {
+            bail!(
+                "refusing to restore onto root filesystem '/'; specify a dedicated destination directory such as '~/alpine-restore'"
+            );
+        }
+        for forbidden_tree in [
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/system",
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/private/etc",
+        ] {
+            if path_is_same_or_under(&candidate_lower, forbidden_tree) {
+                bail!(
+                    "refusing to restore into system directory '{}' (under '{forbidden_tree}'); specify a dedicated destination directory such as '~/alpine-restore'",
+                    dest.display()
+                );
+            }
+        }
+        if matches!(
+            candidate_lower.as_str(),
+            "/library"
+                | "/applications"
+                | "/var"
+                | "/private"
+                | "/private/var"
+                | "/volumes"
+                | "/users"
+                | "/tmp"
+                | "/private/tmp"
+        ) {
+            bail!(
+                "refusing to restore directly into shared directory '{}'; specify a dedicated subdirectory such as '~/alpine-restore'",
+                dest.display()
+            );
+        }
+        if let Some(ref home_lower) = norm_home_lower {
+            if candidate_lower == home_lower.as_str() {
+                bail!(
+                    "refusing to restore directly into home directory '{}'; specify a dedicated subdirectory such as '{}/alpine-restore'",
+                    dest.display(),
+                    home_dir.unwrap_or("~").trim_end_matches('/')
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Restores either an Alpine/Linux snapshot or a macOS snapshot onto macOS, selectively
 /// extracting data paths, importing Docker named volumes, remapping `docker-compose.yml`,
 /// and generating `MIGRATION_REPORT.md`.
@@ -1652,17 +2341,25 @@ pub fn run_restore_macos(
     runner: &dyn CommandRunner,
     opts: &MacOsRestoreOptions,
 ) -> Result<MacOsRestoreSummary> {
+    run_restore_macos_with_tuning(runner, opts, &ResticRuntimeTuning::default())
+}
+
+/// Same as [`run_restore_macos`], forwarding Go runtime tuning (`GOGC`, `GOMEMLIMIT`,
+/// `GOMAXPROCS`) to `restic`.
+pub fn run_restore_macos_with_tuning(
+    runner: &dyn CommandRunner,
+    opts: &MacOsRestoreOptions,
+    tuning: &ResticRuntimeTuning,
+) -> Result<MacOsRestoreSummary> {
     let _ = crate::lock::ShutdownFlag::install_signal_handler();
     let _caffeinate_guard = crate::backup::MacOsCaffeinateGuard::acquire(opts.dry_run);
 
     if !runner.which("restic") {
         bail!("restic binary not found in PATH");
     }
-    if !Path::new(&opts.password_file).exists() {
-        bail!(
-            "Restic password file '{}' does not exist",
-            opts.password_file
-        );
+    crate::config::validate_restore_password_file(&opts.password_file)?;
+    if !opts.helper_image.trim().is_empty() {
+        validate_docker_helper_image(&opts.helper_image)?;
     }
 
     // Resolve `--dest` to an absolute path so remapped bind mounts in docker-compose.macos.yml
@@ -1674,6 +2371,8 @@ pub fn run_restore_macos(
     } else {
         opts.dest.clone()
     };
+    let current_home = std::env::var("HOME").ok();
+    validate_macos_restore_dest_path(&dest, current_home.as_deref())?;
 
     let repo = ResticRepo::new(
         runner,
@@ -1681,19 +2380,31 @@ pub fn run_restore_macos(
         &opts.password_file,
         opts.cache_dir.clone(),
     )
-    .with_no_lock(true);
-    let effective_snapshot = repo.resolve_snapshot_id(&opts.snapshot, opts.host.as_deref())?;
+    .with_no_lock(true)
+    .with_tuning(tuning);
+    // L4: When resolving `"latest"`, capture the matched SnapshotInfo in one `restic snapshots`
+    // call so `meta_dir:` tag discovery reuses it without a second `restic snapshots --json` call.
+    let (effective_snapshot, cached_meta_dir_tag, tag_already_resolved) =
+        if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
+            let (id, info) = repo.resolve_snapshot_info(&opts.snapshot, opts.host.as_deref())?;
+            let tag = info.as_ref().and_then(snapshot_info_meta_dir_tag);
+            (id, tag, true)
+        } else {
+            (opts.snapshot.trim().to_string(), None, false)
+        };
 
     // Stage ONLY small metadata files into a temporary directory so `--dry-run` neither pollutes
     // `dest` nor extracts multi-GB `volume_archives` into `/tmp`.
     let small_stage = tempfile::tempdir()
         .context("failed to create temporary metadata staging directory")?;
-    let (meta_dir_in_snap, staged_meta_root) = stage_small_metadata(
+    let (meta_dir_in_snap, staged_meta_root) = stage_small_metadata_with_tag(
         &repo,
         &effective_snapshot,
         opts.host.as_deref(),
         opts.meta_dir.as_deref(),
         small_stage.path(),
+        cached_meta_dir_tag.as_deref(),
+        tag_already_resolved,
     )?;
 
     let manifest_raw = fs::read_to_string(staged_meta_root.join("manifest.json"))
@@ -1792,6 +2503,9 @@ pub fn run_restore_macos(
         .as_ref()
         .map(|_| dest.join("docker-compose.macos.yml"));
 
+    // M10: Validate `<dest>/meta` eligibility BEFORE `--dry-run` returns or multi-GB downloads start.
+    validate_meta_dest_eligible(&meta_dest)?;
+
     if opts.dry_run {
         info!(
             snapshot = %effective_snapshot,
@@ -1813,10 +2527,31 @@ pub fn run_restore_macos(
         });
     }
 
+    // M10: Run Pass-1 Docker volume conflict / in-use container preflight BEFORE creating `<dest>`
+    // or downloading multi-GB `restic restore` payloads.
+    let vol_preflight =
+        preflight_docker_volumes(runner, &manifest.named_volumes, opts.overwrite_volumes)?;
+
     drop(small_stage);
 
     fs::create_dir_all(&fs_root)
         .with_context(|| format!("failed to create '{}'", fs_root.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // M11: Tighten `<dest>` itself to `0700` (in addition to `<dest>/fs` and `<dest>/meta`)
+        // so `docker-compose.macos.yml` / `MIGRATION_REPORT.md` / staging dirs are never readable
+        // by other local users.
+        for dir_to_lock in [&dest, &fs_root] {
+            if let Err(err) = fs::set_permissions(dir_to_lock, fs::Permissions::from_mode(0o700)) {
+                warn!(
+                    path = %dir_to_lock.display(),
+                    error = %err,
+                    "failed to set 0700 permissions on restore directory"
+                );
+            }
+        }
+    }
 
     // Extract full meta_dir (including Brewfile, db_dumps, volume_archives) into a staging
     // directory inside `dest` (same filesystem) and move into `<dest>/meta` via O(1) rename.
@@ -1826,10 +2561,11 @@ pub fn run_restore_macos(
             dest.display()
         )
     })?;
+    let escaped_meta_include = escape_restic_pattern(&meta_dir_in_snap);
     repo.restore(
         &effective_snapshot,
         full_meta_stage.path(),
-        std::slice::from_ref(&meta_dir_in_snap),
+        std::slice::from_ref(&escaped_meta_include),
     )
     .with_context(|| {
         format!(
@@ -1857,11 +2593,11 @@ pub fn run_restore_macos(
     }
     drop(full_meta_stage);
 
-    // Eliminate 2x volume download:
-    // - If every non-empty named volume already has a restored `.tar` archive under
-    //   `<dest>/meta/docker/volume_archives/`, skip restoring `{docker_root}/volumes`.
-    // - If only a subset of volumes lack `.tar` archives, strip `{docker_root}/volumes` and
-    //   add ONLY `{docker_root}/volumes/{missing_vol}` for each volume missing its `.tar`.
+    // Eliminate unnecessary/duplicate volume downloads (including unmounted anonymous 64-hex volumes):
+    // - If `manifest.named_volumes` is empty or every named volume already has a restored `.tar`
+    //   archive under `<dest>/meta/docker/volume_archives/`, skip restoring `{docker_root}/volumes`.
+    // - Otherwise, strip the whole `{docker_root}/volumes` directory and restore ONLY
+    //   `{docker_root}/volumes/{missing_vol}` for each named volume missing its `.tar` archive.
     let docker_volumes_dir = normalize_docker_volumes_dir(&manifest.docker_root_dir);
     let mut effective_includes = includes;
     let non_empty_volumes: Vec<&str> = manifest
@@ -1870,15 +2606,25 @@ pub fn run_restore_macos(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let archive_dir = meta_dest.join("docker").join("volume_archives");
-    if !non_empty_volumes.is_empty() {
+    // H4: Confine `archive_dir` inside `meta_dest` and reject symlinks before checking/removing.
+    let archive_dir = resolve_path_confined_under_root(&meta_dest, "/docker/volume_archives")?;
+    if non_empty_volumes.is_empty() {
+        let before_len = effective_includes.len();
+        effective_includes.retain(|p| p != &docker_volumes_dir);
+        if effective_includes.len() < before_len {
+            info!(
+                docker_volumes_dir = %docker_volumes_dir,
+                "no Docker named volumes recorded in manifest; skipping Docker volumes directory extraction"
+            );
+        }
+    } else {
         let mut missing_tar_volumes: Vec<&str> = Vec::new();
-        let mut has_any_tar = false;
         for &vol in &non_empty_volumes {
             let safe_vol = sanitize_archive_stem(vol);
-            if archive_dir.join(format!("{safe_vol}.tar")).is_file() {
-                has_any_tar = true;
-            } else {
+            let candidate_tar = archive_dir.join(format!("{safe_vol}.tar"));
+            let is_regular_tar = fs::symlink_metadata(&candidate_tar)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+            if !is_regular_tar {
                 missing_tar_volumes.push(vol);
             }
         }
@@ -1894,7 +2640,7 @@ pub fn run_restore_macos(
                      skipping duplicate Docker volumes directory extraction"
                 );
             }
-        } else if has_any_tar {
+        } else {
             let before_len = effective_includes.len();
             effective_includes.retain(|p| p != &docker_volumes_dir);
             if effective_includes.len() < before_len {
@@ -1910,7 +2656,7 @@ pub fn run_restore_macos(
                     missing_tar_count = missing_tar_volumes.len(),
                     total_volumes = non_empty_volumes.len(),
                     docker_volumes_dir = %docker_volumes_dir,
-                    "narrowed Docker volumes extraction to only volume(s) missing `.tar` archives"
+                    "narrowed Docker volumes extraction to only named volume(s) missing `.tar` archives"
                 );
             }
         }
@@ -1942,7 +2688,7 @@ pub fn run_restore_macos(
     }
 
     if !effective_includes.is_empty() {
-        let excludes: Vec<String> = if manifest.source_os.is_linux() {
+        let mut excludes: Vec<String> = if manifest.source_os.is_linux() {
             vec![
                 "/etc/shadow".to_string(),
                 "/etc/gshadow".to_string(),
@@ -1952,12 +2698,53 @@ pub fn run_restore_macos(
         } else {
             Vec::new()
         };
-        if let Err(err) = repo.restore_with_excludes(
+        // H14d: Exclude `meta_dir_in_snap` from the `<dest>/fs` pass (already restored into
+        // `<dest>/meta`) unless explicitly requested in `--include`, avoiding 2x download/storage
+        // and leftover uncleaned plaintext `db_dumps`/`containers-inspect.json`.
+        let norm_meta_in_snap = normalize_posix_path(&meta_dir_in_snap);
+        let explicitly_requested_meta = opts
+            .extra_includes
+            .iter()
+            .any(|p| path_is_same_or_under(&norm_meta_in_snap, p));
+        if !norm_meta_in_snap.is_empty()
+            && norm_meta_in_snap != "/"
+            && !explicitly_requested_meta
+            && !excludes.contains(&norm_meta_in_snap)
+        {
+            excludes.push(norm_meta_in_snap);
+        }
+
+        // H7: Escape Restic glob metacharacters (`\`, `*`, `?`, `[`) in literal paths so
+        // directories like `/Users/alice/Documents/[2025]` match literally.
+        let escaped_includes: Vec<String> = effective_includes
+            .iter()
+            .map(|p| escape_restic_pattern(p))
+            .collect();
+        let escaped_excludes: Vec<String> = excludes
+            .iter()
+            .map(|p| escape_restic_pattern(p))
+            .collect();
+
+        let restore_res = repo.restore_with_excludes(
             &effective_snapshot,
             &fs_root,
-            &effective_includes,
-            &excludes,
-        ) {
+            &escaped_includes,
+            &escaped_excludes,
+        );
+        // M13: Re-apply 0700 to `<dest>/fs` AFTER `restic restore` (which resets the target dir's
+        // permissions back to the backed-up `/` directory's 0755 mode in post-order).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&fs_root, fs::Permissions::from_mode(0o700)) {
+                warn!(
+                    path = %fs_root.display(),
+                    error = %err,
+                    "failed to re-apply 0700 permissions on restored filesystem directory"
+                );
+            }
+        }
+        if let Err(err) = restore_res {
             let restore_err = err.context(format!(
                 "failed to selectively restore {} path(s) into '{}'",
                 effective_includes.len(),
@@ -1976,7 +2763,7 @@ pub fn run_restore_macos(
                 (!host_arch.is_empty()).then_some(host_arch.as_str()),
                 &local_build_images,
             );
-            if let Err(write_err) = fs::write(&report_path, report_md) {
+            if let Err(write_err) = write_file_mode_0600(&report_path, &report_md) {
                 warn!(
                     path = %report_path.display(),
                     error = %write_err,
@@ -1988,9 +2775,9 @@ pub fn run_restore_macos(
     }
 
     let vol_timeout = (opts.volume_timeout_secs > 0).then_some(opts.volume_timeout_secs);
-    let vol_import = import_named_volumes_with_options(
+    let vol_import = import_named_volumes_with_preflight(
         runner,
-        &manifest.named_volumes,
+        vol_preflight,
         &meta_dest,
         &fs_root,
         &manifest.docker_root_dir,
@@ -2015,7 +2802,12 @@ pub fn run_restore_macos(
     };
 
     let imported_volumes = vol_import.imported;
-    if opts.cleanup_archives && docker_ready && archive_dir.is_dir() {
+    // H4: Only delete `archive_dir` when it is a real non-symlink directory confined under `meta_dest`.
+    if opts.cleanup_archives
+        && docker_ready
+        && fs::symlink_metadata(&archive_dir)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    {
         fs::remove_dir_all(&archive_dir).with_context(|| {
             format!(
                 "failed to remove restored Docker volume archives directory '{}'",
@@ -2064,7 +2856,7 @@ pub fn run_restore_macos(
         (!host_arch.is_empty()).then_some(host_arch.as_str()),
         &local_build_images,
     );
-    fs::write(&report_path, report_md)
+    write_file_mode_0600(&report_path, &report_md)
         .with_context(|| format!("failed to write '{}'", report_path.display()))?;
 
     let mut containers_started = false;
@@ -2400,12 +3192,14 @@ git@community
                         let expected_manifest_inc = format!("{}/manifest.json", self.meta_dir_posix);
                         let is_small_meta_restore =
                             spec.args.iter().any(|a| a == &expected_manifest_inc);
-                        let is_full_meta_restore =
-                            spec.args.iter().any(|a| a == &self.meta_dir_posix);
+                        let is_full_meta_restore = spec
+                            .args
+                            .windows(2)
+                            .any(|w| w[0] == "--include" && w[1] == self.meta_dir_posix);
 
                         if is_small_meta_restore || is_full_meta_restore {
                             let meta_root =
-                                join_snapshot_rel_path(target_path, &self.meta_dir_posix);
+                                join_snapshot_rel_path(target_path, &self.meta_dir_posix)?;
                             fs::create_dir_all(meta_root.join("docker"))?;
                             fs::write(
                                 meta_root.join("manifest.json"),
@@ -2665,8 +3459,10 @@ services:
         assert!(calls.iter().any(|c| {
             c.program == "docker"
                 && c.args.contains(&"registry.local/alpine:3.20".to_string())
-                && c.args.contains(&"tar".to_string())
-                && c.args.contains(&"-xpf".to_string())
+                && c.args.contains(&"-i".to_string())
+                && c.args
+                    .iter()
+                    .any(|a| a.contains("tar $TAR_OWNER -xpf - -C /dst"))
         }));
         assert!(calls.iter().any(|c| {
             c.program == "docker"
@@ -2751,9 +3547,10 @@ services:
         assert!(calls.iter().any(|c| {
             c.program == "docker"
                 && c.args.contains(&"my-mirror/alpine:3.20".to_string())
+                && c.args.contains(&"-i".to_string())
                 && c.args.iter().any(|a| {
-                    a.contains("find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} +")
-                        && a.contains("tar -xpf /src/pg_data.tar -C /dst")
+                    a.contains("tar $TAR_OWNER -xpf - -C \"$STAGE\"")
+                        && a.contains("find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {} +")
                 })
         }));
     }
@@ -3823,9 +4620,10 @@ networks:
             "unrelated user file must remain untouched"
         );
 
-        // 2. Existing previous alpine-vault meta directory WITH manifest.json -> allowed to replace
+        // 2. Existing previous alpine-vault meta directory WITH `.alpine-vault-meta` marker -> allowed to replace
         let prev_meta = dir.path().join("prev_meta");
         fs::create_dir_all(&prev_meta).unwrap();
+        fs::write(prev_meta.join(".alpine-vault-meta"), "alpine-vault-meta-v1\n").unwrap();
         fs::write(prev_meta.join("manifest.json"), "{\"old\":true}").unwrap();
         move_dir_into_place(&src, &prev_meta).expect("replacing previous meta dir should succeed");
         assert_eq!(
@@ -4169,29 +4967,22 @@ networks:
         assert_eq!(res.imported, vec!["pg_data".to_string()]);
 
         let calls = mock.calls();
-        let precheck = calls
-            .iter()
-            .find(|c| {
-                c.program == "docker"
-                    && c.args.first().map(String::as_str) == Some("run")
-                    && c.args
-                        .iter()
-                        .any(|a| a == "tar -tf \"$1\" >/dev/null")
-            })
-            .expect("expected shell-wrapped tar -tf precheck call");
-        assert!(precheck.args.contains(&"sh".to_string()));
-        assert!(precheck.args.contains(&"-c".to_string()));
-        assert!(precheck.args.contains(&"_".to_string()));
-        assert!(precheck.args.contains(&"/src/pg_data.tar".to_string()));
-        assert_eq!(precheck.max_stdout_bytes, Some(64 * 1024));
-        assert_eq!(precheck.timeout_secs, None);
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.program == "docker" && c.args.iter().any(|a| a.contains("tar -tf"))),
+            "single-pass staged overwrite should not run redundant tar -tf pass"
+        );
 
         let extract_call = calls
             .iter()
             .find(|c| {
                 c.program == "docker"
                     && c.args.first().map(String::as_str) == Some("run")
-                    && c.args.iter().any(|a| a.contains("tar -xpf /src/pg_data.tar -C /dst"))
+                    && c.args.contains(&"-i".to_string())
+                    && c.args
+                        .iter()
+                        .any(|a| a.contains("tar $TAR_OWNER -xpf - -C \"$STAGE\""))
             })
             .expect("expected tar extraction docker run call");
         assert_eq!(extract_call.timeout_secs, None);
@@ -4254,5 +5045,643 @@ networks:
             tar2.exists(),
             "vol_two.tar must NOT be deleted when vol_two import fails"
         );
+    }
+
+    #[test]
+    fn test_move_dir_rejects_unrelated_pwa_manifest_and_overwrite_stages_before_wipe() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. move_dir_into_place refuses to wipe a non-empty dir containing only an unrelated PWA manifest.json
+        let src = dir.path().join("staged_meta");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("manifest.json"), "{}").unwrap();
+
+        let pwa_dst = dir.path().join("webapp_meta");
+        fs::create_dir_all(&pwa_dst).unwrap();
+        fs::write(
+            pwa_dst.join("manifest.json"),
+            r#"{"name":"PWA App","start_url":"/"}"#,
+        )
+        .unwrap();
+        fs::write(pwa_dst.join("app.js"), b"console.log('keep')").unwrap();
+
+        let move_err = move_dir_into_place(&src, &pwa_dst)
+            .expect_err("unrelated PWA manifest.json must NOT authorize rm -rf")
+            .to_string();
+        assert!(move_err.contains("refusing to delete"), "unexpected error: {move_err}");
+        assert!(pwa_dst.join("app.js").is_file());
+
+        // 2. --overwrite-volumes extracts into staging dir BEFORE removing old /dst entries
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("pg_data.tar"), b"fake-tar").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+        mock.push_response(
+            "docker ps -q --filter volume=pg_data",
+            CommandOutput::ok(""),
+        );
+        mock.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
+
+        import_named_volumes(
+            &mock,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            true,
+        )
+        .unwrap();
+
+        let extract_cmd = mock
+            .calls()
+            .into_iter()
+            .find(|c| {
+                c.program == "docker"
+                    && c.args.first().map(String::as_str) == Some("run")
+                    && c.args.iter().any(|a| a.contains("tar $TAR_OWNER -xpf -"))
+            })
+            .expect("expected tar extraction command");
+        let script = extract_cmd
+            .args
+            .iter()
+            .find(|a| a.contains("tar $TAR_OWNER -xpf -"))
+            .expect("expected shell script arg");
+        let idx_tar = script.find("tar $TAR_OWNER -xpf -").unwrap();
+        let idx_wipe_dst = script.find("find /dst -maxdepth 1").unwrap();
+        assert!(
+            script.contains(".alpine-vault-import-stage") && idx_tar < idx_wipe_dst,
+            "overwrite must stage tar extraction BEFORE wiping existing /dst data: {script}"
+        );
+        let idx_save_uid = script
+            .find("ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"")
+            .expect("staged overwrite must capture volume root UID:GID before chmod");
+        let idx_chmod_stage = script
+            .find("chmod u+rwx -- \"$STAGE\"")
+            .expect("staged overwrite must ensure $STAGE is writable before moving entries");
+        let idx_chown = script
+            .find("chown \"$ORIG_UID_GID\" /dst")
+            .expect("staged overwrite must restore volume root UID:GID onto /dst");
+        let idx_chmod = script
+            .find("chmod \"$ORIG_MODE\" /dst")
+            .expect("staged overwrite must restore volume root mode onto /dst");
+        let idx_rmdir = script.find("rmdir -- \"$STAGE\"").unwrap();
+        assert!(idx_save_uid < idx_chmod_stage && idx_chmod_stage < idx_wipe_dst);
+        assert!(idx_chown < idx_rmdir && idx_chmod < idx_rmdir);
+
+        // 3. Empty or directory --password-file is rejected before invoking restic
+        let empty_pw = dir.path().join("empty.key");
+        fs::write(&empty_pw, " \n").unwrap();
+        let bad_mock = MockRunner::new();
+        bad_mock.allow_bin("restic");
+        let pw_err = run_restore_macos(
+            &bad_mock,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: empty_pw.to_string_lossy().into_owned(),
+                dest: dir.path().join("out"),
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: None,
+                cache_dir: None,
+                cleanup_archives: false,
+                force_amd64: false,
+                no_start: true,
+                dry_run: true,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                volume_timeout_secs: 0,
+                extra_includes: vec![],
+            },
+        )
+        .expect_err("empty password_file must be rejected")
+        .to_string();
+        assert!(pw_err.contains("empty"), "unexpected pw error: {pw_err}");
+    }
+
+    #[test]
+    fn test_p1_macos_restore_dest_and_helper_image_validation() {
+        let home = Some("/Users/alice");
+        for dangerous in [
+            "/",
+            "/System",
+            "/System/Library",
+            "/etc",
+            "/etc/nginx",
+            "/usr/local",
+            "/Library",
+            "/Applications",
+            "/Volumes",
+            "/Users",
+            "/tmp",
+            "/private/tmp",
+            "/Users/alice",
+            "/Users/alice/",
+        ] {
+            assert!(
+                validate_macos_restore_dest_path(Path::new(dangerous), home).is_err(),
+                "dangerous --dest '{dangerous}' must be rejected"
+            );
+        }
+
+        for safe in [
+            "/Users/alice/alpine-restore",
+            "/Volumes/ExtDisk/alpine-restore",
+            "/private/tmp/restore-test-dir",
+        ] {
+            assert!(
+                validate_macos_restore_dest_path(Path::new(safe), home).is_ok(),
+                "safe --dest '{safe}' should be accepted"
+            );
+        }
+
+        // Unsafe --helper-image with leading '-' is rejected before invoking restic/docker
+        let dir = tempfile::tempdir().unwrap();
+        let pw_file = dir.path().join("restic.key");
+        fs::write(&pw_file, "secret\n").unwrap();
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        let img_err = run_restore_macos(
+            &mock,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: dir.path().join("out"),
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: None,
+                cache_dir: None,
+                cleanup_archives: false,
+                force_amd64: false,
+                no_start: true,
+                dry_run: true,
+                helper_image: "--privileged".into(),
+                overwrite_volumes: false,
+                volume_timeout_secs: 0,
+                extra_includes: vec![],
+            },
+        )
+        .expect_err("leading '-' helper_image must be rejected")
+        .to_string();
+        assert!(img_err.contains("invalid Docker helper image"));
+        assert!(mock.calls().is_empty());
+
+        // Alpine snapshot without tar archives (e.g. default export_docker_volumes="auto") MUST
+        // narrow `/var/lib/docker/volumes` to only listed named volumes (skipping anonymous volumes),
+        // and omit `/var/lib/docker/volumes` entirely when `named_volumes` is empty.
+        let alpine_no_tar_manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-23T00:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["pg_data".into()],
+            bind_mount_sources: vec![],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec![],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: std::collections::BTreeMap::new(),
+        };
+        let dest_no_tar = dir.path().join("no_tar_restore");
+        let inner_no_tar = MockRunner::new();
+        inner_no_tar.allow_bin("restic");
+        inner_no_tar.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        inner_no_tar.push_response("docker info", CommandOutput::err(1, "no docker"));
+        let runner_no_tar = MacOsRestoreMockRunner {
+            inner: inner_no_tar,
+            manifest: alpine_no_tar_manifest.clone(),
+            meta_dir_posix: DEFAULT_META_DIR.into(),
+            compose_yaml: None,
+            tar_volumes: vec![],
+            fs_fallback_volumes: vec!["pg_data".into()],
+        };
+        let summary_no_tar = run_restore_macos(
+            &runner_no_tar,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: dest_no_tar,
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: None,
+                cache_dir: None,
+                cleanup_archives: false,
+                force_amd64: false,
+                no_start: true,
+                dry_run: false,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                volume_timeout_secs: 0,
+                extra_includes: vec![],
+            },
+        )
+        .unwrap();
+        assert!(
+            !summary_no_tar
+                .extracted_paths
+                .iter()
+                .any(|p| p == "/var/lib/docker/volumes"),
+            "whole /var/lib/docker/volumes must be narrowed even when no tar archives exist: {:?}",
+            summary_no_tar.extracted_paths
+        );
+        assert!(
+            summary_no_tar
+                .extracted_paths
+                .iter()
+                .any(|p| p == "/var/lib/docker/volumes/pg_data"),
+            "specific named volume subpath must be included: {:?}",
+            summary_no_tar.extracted_paths
+        );
+
+        // When named_volumes is empty, `/var/lib/docker/volumes` must be omitted completely
+        let mut empty_vol_manifest = alpine_no_tar_manifest;
+        empty_vol_manifest.named_volumes.clear();
+        let dest_empty_vol = dir.path().join("empty_vol_restore");
+        let inner_empty_vol = MockRunner::new();
+        inner_empty_vol.allow_bin("restic");
+        inner_empty_vol.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        let runner_empty_vol = MacOsRestoreMockRunner {
+            inner: inner_empty_vol,
+            manifest: empty_vol_manifest,
+            meta_dir_posix: DEFAULT_META_DIR.into(),
+            compose_yaml: None,
+            tar_volumes: vec![],
+            fs_fallback_volumes: vec![],
+        };
+        let summary_empty = run_restore_macos(
+            &runner_empty_vol,
+            &MacOsRestoreOptions {
+                repo: "/tmp/repo".into(),
+                password_file: pw_file.to_string_lossy().into_owned(),
+                dest: dest_empty_vol,
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: None,
+                cache_dir: None,
+                cleanup_archives: false,
+                force_amd64: false,
+                no_start: true,
+                dry_run: false,
+                helper_image: DEFAULT_HELPER_IMAGE.into(),
+                overwrite_volumes: false,
+                volume_timeout_secs: 0,
+                extra_includes: vec![],
+            },
+        )
+        .unwrap();
+        assert!(
+            !summary_empty
+                .extracted_paths
+                .iter()
+                .any(|p| p.starts_with("/var/lib/docker/volumes")),
+            "empty named_volumes must skip Docker volumes extraction completely: {:?}",
+            summary_empty.extracted_paths
+        );
+    }
+
+    #[test]
+    fn test_audit_case_insensitive_dest_validation_stdin_tar_import_root_user_numeric_owner_and_report_scrub_note(
+    ) {
+        // 1. Case-insensitive APFS bypass attempts must be rejected
+        let home = Some("/Users/alice");
+        for ci_dangerous in [
+            "/users/alice",
+            "/USERS/ALICE/",
+            "/library",
+            "/system/Library",
+            "/applications",
+            "/volumes",
+            "/PRIVATE/tmp",
+        ] {
+            assert!(
+                validate_macos_restore_dest_path(Path::new(ci_dangerous), home).is_err(),
+                "case-variant dangerous --dest '{ci_dangerous}' must be rejected on APFS"
+            );
+        }
+
+        // 2. Tar volume import streams via stdin (`docker run -i --rm --user 0:0`), never host `-v ...:/src:ro`,
+        //    probes `--numeric-owner`, and makes `$STAGE` writable before moving on overwrite.
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("pg_data.tar"), b"fake-tar-stream").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+        mock.push_response(
+            "docker ps -q --filter volume=pg_data",
+            CommandOutput::ok(""),
+        );
+        mock.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
+
+        let res = import_named_volumes(
+            &mock,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            true,
+        )
+        .expect("stdin tar overwrite import should succeed");
+        assert_eq!(res.imported, vec!["pg_data".to_string()]);
+
+        let run_calls: Vec<_> = mock
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("run"))
+            .collect();
+        assert_eq!(run_calls.len(), 1, "expected single-pass staged extract docker run call");
+        for call in &run_calls {
+            assert!(
+                call.args.contains(&"-i".to_string()),
+                "stdin tar import must pass -i: {:?}",
+                call.args
+            );
+            let user_idx = call
+                .args
+                .iter()
+                .position(|a| a == "--user")
+                .expect("docker run must pass --user 0:0");
+            assert_eq!(call.args.get(user_idx + 1).map(String::as_str), Some("0:0"));
+            assert!(
+                !call.args.iter().any(|a| a.ends_with(":/src:ro")),
+                "tar import must stream via stdin instead of host -v :/src:ro bind mount: {:?}",
+                call.args
+            );
+        }
+        assert!(
+            run_calls[0]
+                .args
+                .iter()
+                .any(|a| a.contains("--numeric-owner") && a.contains("chmod u+rwx")),
+            "extract script must probe --numeric-owner and ensure $STAGE is writable: {:?}",
+            run_calls[0].args
+        );
+
+        // 3. MIGRATION_REPORT.md reminds operator to scrub plaintext db_dumps & containers-inspect.json
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: "2026-12-23T00:00:00Z".into(),
+            source_os: TargetOs::Alpine,
+            arch: "x86_64".into(),
+            backup_mode: BackupMode::FullSystem,
+            include_paths: vec![],
+            docker_available: true,
+            container_count: 1,
+            named_volumes: vec!["pg_data".into()],
+            bind_mount_sources: vec![],
+            compose_file_paths: vec![],
+            has_brewfile: false,
+            db_dumps: vec!["pg.sql".into()],
+            docker_root_dir: "/var/lib/docker".into(),
+            excluded_docker_volumes: vec![],
+            running_volume_containers: Default::default(),
+        };
+        let report = generate_migration_report(
+            &manifest,
+            dir.path(),
+            &[],
+            &["pg_data".into()],
+            None,
+            None,
+            Some("arm64"),
+            &[],
+        );
+        assert!(
+            report.contains("containers-inspect.json") && report.contains("db_dumps"),
+            "MIGRATION_REPORT.md should remind operator to remove plaintext sensitive metadata after migration"
+        );
+    }
+
+    #[test]
+    fn test_remap_compose_strips_linux_bind_propagation_flags_with_warnings() {
+        let input = r#"
+services:
+  clouddrive2:
+    image: cloudnas/clouddrive2:latest
+    volumes:
+      - /mnt/clouddrive:/CloudNAS:shared
+      - /srv/media:/media:ro,rslave
+      - /srv/cfg:/cfg:rprivate
+      - type: bind
+        source: /srv/long
+        target: /long
+        bind:
+          propagation: rshared
+"#;
+        let fs_root = Path::new("/Users/alice/alpine-restore/fs");
+        let (remapped, warnings) =
+            remap_compose_for_macos(input, fs_root, false, &[]).expect("remap compose");
+        let parsed: Value = serde_yaml::from_str(&remapped).expect("parse remapped yaml");
+        let vols = parsed["services"]["clouddrive2"]["volumes"]
+            .as_sequence()
+            .unwrap();
+
+        assert_eq!(
+            vols[0].as_str(),
+            Some("/Users/alice/alpine-restore/fs/mnt/clouddrive:/CloudNAS")
+        );
+        assert_eq!(
+            vols[1].as_str(),
+            Some("/Users/alice/alpine-restore/fs/srv/media:/media:ro")
+        );
+        assert_eq!(
+            vols[2].as_str(),
+            Some("/Users/alice/alpine-restore/fs/srv/cfg:/cfg")
+        );
+        assert_eq!(
+            vols[3]["source"].as_str(),
+            Some("/Users/alice/alpine-restore/fs/srv/long")
+        );
+        assert!(
+            vols[3].as_mapping().unwrap().get(Value::String("bind".into())).is_none(),
+            "empty bind mapping after stripping propagation should be removed: {:?}",
+            vols[3]
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("shared") && w.contains("propagation")),
+            "expected warning for stripped shared propagation: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("rslave") && w.contains("propagation")),
+            "expected warning for stripped rslave propagation: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("rshared") && w.contains("propagation")),
+            "expected warning for stripped long-syntax rshared propagation: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_overwrite_volumes_avoids_redundant_tar_tf_when_staging_and_uses_prechecked_direct_mode_on_low_vm_space(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dest = dir.path().join("meta");
+        let fs_root = dir.path().join("fs");
+        let archive_dir = meta_dest.join("docker/volume_archives");
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("pg_data.tar"), b"fake-tar-payload").unwrap();
+
+        // 1. Default path (sufficient space): single-pass staged extraction with NO redundant `tar -tf` pass
+        let mock_staged = MockRunner::new();
+        mock_staged.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock_staged.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::ok("[{\"Name\":\"pg_data\"}]"),
+        );
+        mock_staged.push_response(
+            "docker ps -q --filter volume=pg_data",
+            CommandOutput::ok(""),
+        );
+        mock_staged.push_response(
+            "docker image inspect alpine:latest",
+            CommandOutput::ok("[{\"Id\":\"sha256:abc\"}]"),
+        );
+        import_named_volumes(
+            &mock_staged,
+            &["pg_data".to_string()],
+            &meta_dest,
+            &fs_root,
+            "/var/lib/docker",
+            "alpine:latest",
+            true,
+        )
+        .expect("single-pass staged overwrite should succeed");
+
+        let staged_run_calls: Vec<_> = mock_staged
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("run"))
+            .collect();
+        assert!(
+            !staged_run_calls
+                .iter()
+                .any(|c| c.args.iter().any(|a| a.contains("tar -tf"))),
+            "staged overwrite must NOT perform a redundant full tar -tf stream pass: {staged_run_calls:?}"
+        );
+        assert!(
+            staged_run_calls
+                .iter()
+                .any(|c| c.args.iter().any(|a| a.contains(".alpine-vault-import-stage"))),
+            "expected single-pass staged extraction"
+        );
+
+        // 2. Helper decision logic: when VM free space < tar_len * 1.15, chooses prechecked direct mode
+        //    (avoiding 2x Docker.raw ENOSPC); when VM free space suffices or is unknown, uses staged mode.
+        assert!(should_use_direct_overwrite_for_space(Some(500), 1000));
+        assert!(should_use_direct_overwrite_for_space(Some(1100), 1000));
+        assert!(!should_use_direct_overwrite_for_space(Some(1200), 1000));
+        assert!(!should_use_direct_overwrite_for_space(None, 1000));
+
+        // 3. C2: join_snapshot_rel_path rejects relative traversal paths
+        assert!(join_snapshot_rel_path(dir.path(), "../../../etc").is_err());
+        assert!(join_snapshot_rel_path(dir.path(), "relative/meta").is_err());
+    }
+
+    #[test]
+    fn test_round5_macos_restore_socket_norm_colon_dest_volume_inspect_err_and_early_preflight() {
+        // M8: `--dest` containing `:` is rejected (while Windows drive letter `C:\...` is allowed)
+        assert!(validate_macos_restore_dest_path(Path::new("/Users/alice/my:restore"), None).is_err());
+        assert!(validate_macos_restore_dest_path(Path::new(r"C:\Users\alice\restore"), None).is_ok());
+
+        // M9: Compose remap normalizes `/run/docker.sock` -> `/var/run/docker.sock` and strips propagation
+        let compose = r#"
+services:
+  portainer:
+    image: portainer/portainer-ce
+    volumes:
+      - /run/docker.sock:/var/run/docker.sock:ro,rprivate
+      - type: bind
+        source: /run/docker.sock
+        target: /tmp/docker.sock
+        bind:
+          propagation: rprivate
+"#;
+        let (remapped, warnings) =
+            remap_compose_for_macos(compose, Path::new("/Users/alice/restore/fs"), false, &[])
+                .unwrap();
+        assert!(remapped.contains("- /var/run/docker.sock:/var/run/docker.sock:ro"));
+        assert!(!remapped.contains("- /run/docker.sock:"));
+        assert!(remapped.contains("source: /var/run/docker.sock"));
+        assert!(!remapped.contains("source: /run/docker.sock"));
+        assert!(!remapped.contains("rprivate"));
+        assert!(warnings.iter().any(|w| w.contains("normalized Docker socket")));
+
+        // H6: Non-missing `docker volume inspect` failure (daemon timeout / permission denied) errors loudly
+        let mock = MockRunner::new();
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response(
+            "docker volume inspect pg_data",
+            CommandOutput::err(1, "permission denied while trying to connect to the Docker daemon socket"),
+        );
+        let inspect_err = preflight_docker_volumes(&mock, &["pg_data".to_string()], false)
+            .err()
+            .expect("daemon permission error must not be treated as missing volume");
+        assert!(inspect_err.to_string().contains("permission denied"));
+
+        // M10: Early `<dest>/meta` preflight rejects non-empty non-alpine-vault dir BEFORE full restore
+        let dir = tempfile::tempdir().unwrap();
+        let bad_meta = dir.path().join("meta");
+        fs::create_dir_all(&bad_meta).unwrap();
+        fs::write(bad_meta.join("user_file.txt"), b"important").unwrap();
+        assert!(validate_meta_dest_eligible(&bad_meta).is_err());
+
+        // H10: recursive_dir_size_bytes computes total size of `_data` fallback directory
+        let data_dir = dir.path().join("_data");
+        fs::create_dir_all(data_dir.join("sub")).unwrap();
+        fs::write(data_dir.join("a.bin"), vec![0u8; 123]).unwrap();
+        fs::write(data_dir.join("sub/b.bin"), vec![0u8; 456]).unwrap();
+        assert_eq!(recursive_dir_size_bytes(&data_dir), 579);
+
+        // H7: small_metadata_includes escapes glob metacharacters
+        let escaped = small_metadata_includes("/var/backups/[prod]/meta");
+        assert_eq!(escaped[0], r"/var/backups/\[prod]/meta/manifest.json");
+
+        // H4: resolve_path_confined_under_root confines `{meta_dest}/docker/volume_archives`
+        // inside `meta_dest` (absolute symlink cannot escape onto host outside `--dest`).
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("victim.txt");
+            fs::write(&outside_file, b"keep-me").unwrap();
+            let meta_root = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), meta_root.path().join("docker")).unwrap();
+            let confined =
+                resolve_path_confined_under_root(meta_root.path(), "/docker/volume_archives")
+                    .unwrap();
+            assert!(
+                confined.starts_with(meta_root.path()),
+                "confined archive_dir '{}' must stay inside meta_root '{}'",
+                confined.display(),
+                meta_root.path().display()
+            );
+            assert!(outside_file.exists());
+        }
     }
 }

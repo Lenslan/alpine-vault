@@ -134,13 +134,13 @@ where
             );
         }
         Err(LockAttemptError::Io(primary_err)) => {
-            // Only refuse fallback when the primary lock file itself already exists and
-            // cannot be opened due to PermissionDenied (e.g. owned by root -> real split-brain
-            // hazard). If `!primary.exists()` (e.g. non-root user on unwritable `/run`),
-            // fall back cleanly to `fallback` when `primary != fallback`.
-            if primary_err.kind() == io::ErrorKind::PermissionDenied && primary.exists() {
+            // L2: Use `symlink_metadata` (not `Path::exists`) so a dangling symlink planted at the
+            // primary lock path still triggers a hard refusal instead of silently falling back.
+            if primary_err.kind() == io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(primary).is_ok()
+            {
                 bail!(
-                    "cannot open primary lock '{}' (permission denied — lock file already exists and is likely owned by another user such as root; run as the same user)",
+                    "cannot open primary lock '{}' (permission denied — lock path already exists or is a symbolic link, likely owned by another user such as root; run as the same user or remove the symlink)",
                     primary.display()
                 );
             }
@@ -495,7 +495,11 @@ mod tests {
             fs::set_permissions(&unwritable_dir, fs::Permissions::from_mode(0o555))
                 .expect("chmod 555");
             let probe_denied = matches!(
-                OpenOptions::new().create(true).write(true).open(&primary),
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&primary),
                 Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
             );
             if probe_denied {
@@ -530,5 +534,22 @@ mod tests {
         flag.request_immediate();
         assert!(cloned.is_requested());
         assert!(cloned.is_immediate_requested());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_round6_dangling_symlink_primary_lock_refuses_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary.lock");
+        let fallback = dir.path().join("fallback.lock");
+        let nonexistent_target = dir.path().join("does-not-exist-target");
+        std::os::unix::fs::symlink(&nonexistent_target, &primary).unwrap();
+        assert!(!primary.exists(), "dangling symlink must have exists() == false");
+        assert!(fs::symlink_metadata(&primary).is_ok());
+
+        let err = FileLock::acquire(&primary, &fallback)
+            .expect_err("dangling symlink at primary lock must refuse fallback");
+        assert!(err.to_string().contains("permission denied"));
+        assert!(!fallback.exists(), "fallback lock must NOT be created");
     }
 }

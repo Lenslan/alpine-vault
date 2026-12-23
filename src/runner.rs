@@ -12,14 +12,17 @@ pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
     pub envs: Vec<(String, String)>,
+    pub env_removes: Vec<String>,
     pub stdin_data: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
     pub grace_period_secs: Option<u64>,
     pub stream_stderr: bool,
     pub ignore_shutdown: bool,
+    pub keep_output_file_on_exit_one: bool,
     pub max_stdout_bytes: Option<usize>,
     pub stdout_line_suffix_filter: Vec<String>,
     pub priority_stdout_substrings: Vec<String>,
+    pub priority_stdout_prefixes: Vec<String>,
 }
 
 impl CommandSpec {
@@ -28,14 +31,17 @@ impl CommandSpec {
             program: program.into(),
             args: Vec::new(),
             envs: Vec::new(),
+            env_removes: Vec::new(),
             stdin_data: None,
             timeout_secs: None,
             grace_period_secs: None,
             stream_stderr: false,
             ignore_shutdown: false,
+            keep_output_file_on_exit_one: false,
             max_stdout_bytes: None,
             stdout_line_suffix_filter: Vec::new(),
             priority_stdout_substrings: Vec::new(),
+            priority_stdout_prefixes: Vec::new(),
         }
     }
 
@@ -55,6 +61,14 @@ impl CommandSpec {
 
     pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.envs.push((k.into(), v.into()));
+        self
+    }
+
+    pub fn env_remove(mut self, k: impl Into<String>) -> Self {
+        let key = k.into();
+        if !key.is_empty() {
+            self.env_removes.push(key);
+        }
         self
     }
 
@@ -83,6 +97,11 @@ impl CommandSpec {
         self
     }
 
+    pub fn keep_output_file_on_exit_one(mut self, enabled: bool) -> Self {
+        self.keep_output_file_on_exit_one = enabled;
+        self
+    }
+
     pub fn max_stdout_bytes(mut self, limit: usize) -> Self {
         self.max_stdout_bytes = Some(limit);
         self
@@ -107,6 +126,19 @@ impl CommandSpec {
         S: Into<String>,
     {
         self.priority_stdout_substrings = needles
+            .into_iter()
+            .map(Into::into)
+            .filter(|s| !s.is_empty())
+            .collect();
+        self
+    }
+
+    pub fn priority_stdout_prefixes<I, S>(mut self, prefixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.priority_stdout_prefixes = prefixes
             .into_iter()
             .map(Into::into)
             .filter(|s| !s.is_empty())
@@ -149,7 +181,7 @@ pub trait CommandRunner: Send + Sync {
 
     fn run_to_file(&self, spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
         let out = self.run(spec)?;
-        if out.success() {
+        if out.success() || (spec.keep_output_file_on_exit_one && out.status_code == 1) {
             std::fs::write(stdout_path, out.stdout.as_bytes()).with_context(|| {
                 format!(
                     "failed to write command output to {}",
@@ -158,6 +190,17 @@ pub trait CommandRunner: Send + Sync {
             })?;
         }
         Ok(out)
+    }
+
+    fn run_from_file(&self, spec: &CommandSpec, stdin_path: &Path) -> Result<CommandOutput> {
+        let _ = std::fs::metadata(stdin_path).with_context(|| {
+            format!(
+                "failed to open input file '{}' for command `{}`",
+                stdin_path.display(),
+                spec.program
+            )
+        })?;
+        self.run(spec)
     }
 
     fn which(&self, program: &str) -> bool {
@@ -242,8 +285,12 @@ fn read_line_capped<R: BufRead>(
 
 const DEFAULT_FILTERED_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
-fn matches_priority_error_item(line: &[u8], priority_paths: &[String]) -> bool {
-    if priority_paths.is_empty() {
+fn matches_priority_error_item(
+    line: &[u8],
+    normalized_exact_paths: &[String],
+    normalized_prefixes: &[String],
+) -> bool {
+    if normalized_exact_paths.is_empty() && normalized_prefixes.is_empty() {
         return false;
     }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) else {
@@ -261,10 +308,10 @@ fn matches_priority_error_item(line: &[u8], priority_paths: &[String]) -> bool {
     if norm_item.is_empty() {
         return false;
     }
-    priority_paths.iter().any(|p| {
-        let norm_p = crate::platform::normalize_posix_path(p);
-        !norm_p.is_empty() && norm_p == norm_item
-    })
+    normalized_exact_paths.iter().any(|p| p == &norm_item)
+        || normalized_prefixes
+            .iter()
+            .any(|prefix| crate::platform::path_is_same_or_under(&norm_item, prefix))
 }
 
 #[derive(Default)]
@@ -277,14 +324,25 @@ struct BoundedStdoutState {
 }
 
 impl BoundedStdoutState {
-    fn push_line(&mut self, line_buf: &[u8], limit: usize, priority_substrings: &[String]) {
+    fn push_line(
+        &mut self,
+        line_buf: &[u8],
+        limit: usize,
+        normalized_exact_paths: &[String],
+        normalized_prefixes: &[String],
+    ) {
         if limit == 0 || line_buf.is_empty() {
             return;
         }
         if is_summary_json_line(line_buf) {
             append_bounded(&mut self.summary, line_buf, limit);
         } else if is_error_json_line(line_buf) {
-            if matches_priority_error_item(line_buf, priority_substrings) {
+            if self.pinned_errors.len() >= limit && self.errors.len() >= limit {
+                return;
+            }
+            if self.pinned_errors.len() < limit
+                && matches_priority_error_item(line_buf, normalized_exact_paths, normalized_prefixes)
+            {
                 append_bounded(&mut self.pinned_errors, line_buf, limit);
             } else {
                 append_bounded(&mut self.errors, line_buf, limit);
@@ -345,6 +403,7 @@ fn read_bounded_stdout_into<R: Read>(
     reader: R,
     limit: usize,
     priority_substrings: &[String],
+    priority_prefixes: &[String],
     state: &Arc<Mutex<BoundedStdoutState>>,
 ) -> std::io::Result<()> {
     let mut buf_reader = BufReader::new(reader);
@@ -354,6 +413,16 @@ fn read_bounded_stdout_into<R: Read>(
     } else {
         limit.max(64 * 1024)
     };
+    let normalized_exact: Vec<String> = priority_substrings
+        .iter()
+        .map(|p| crate::platform::normalize_posix_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let normalized_prefixes: Vec<String> = priority_prefixes
+        .iter()
+        .map(|p| crate::platform::normalize_posix_path(p))
+        .filter(|p| !p.is_empty() && p != "/")
+        .collect();
 
     loop {
         let n = read_line_capped(&mut buf_reader, &mut line_buf, max_line)?;
@@ -363,10 +432,12 @@ fn read_bounded_stdout_into<R: Read>(
         if limit == 0 {
             continue;
         }
-        state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_line(&line_buf, limit, priority_substrings);
+        state.lock().unwrap_or_else(|e| e.into_inner()).push_line(
+            &line_buf,
+            limit,
+            &normalized_exact,
+            &normalized_prefixes,
+        );
     }
     Ok(())
 }
@@ -432,7 +503,7 @@ fn read_bounded_stdout_with_priority<R: Read>(
     priority_substrings: &[String],
 ) -> std::io::Result<Vec<u8>> {
     let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
-    read_bounded_stdout_into(reader, limit, priority_substrings, &state)?;
+    read_bounded_stdout_into(reader, limit, priority_substrings, &[], &state)?;
     let out = state.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
     Ok(out)
 }
@@ -455,54 +526,112 @@ fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
     if limit == 0 || data.is_empty() {
         return;
     }
+    let mut dropped = false;
     if data.len() >= limit {
         tail.clear();
         tail.extend(&data[data.len() - limit..]);
-        return;
+        dropped = true;
+    } else {
+        let overflow = (tail.len() + data.len()).saturating_sub(limit);
+        if overflow > 0 {
+            tail.drain(..overflow);
+            dropped = true;
+        }
+        tail.extend(data);
     }
-    let overflow = (tail.len() + data.len()).saturating_sub(limit);
-    if overflow > 0 {
-        tail.drain(..overflow);
+    // M7-runner: When rolling truncation drops the start of the buffer, advance past any leading
+    // partial line fragment up to and including the first '\n' so line-based stderr parsers
+    // (e.g. `is_tar_live_change_warning`) never inspect a truncated mid-line suffix.
+    if dropped {
+        if let Some(nl_pos) = tail.iter().position(|&b| b == b'\n') {
+            if nl_pos + 1 < tail.len() {
+                tail.drain(..=nl_pos);
+            }
+        }
     }
-    tail.extend(data);
+}
+
+#[derive(Default)]
+struct BoundedStderrState {
+    pinned_errors: Vec<u8>,
+    tail: VecDeque<u8>,
+}
+
+impl BoundedStderrState {
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.tail.len() + self.pinned_errors.len() + 1);
+        out.extend(self.tail.iter().copied());
+        if !self.pinned_errors.is_empty() {
+            if !out.is_empty() && !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&self.pinned_errors);
+        }
+        out
+    }
 }
 
 fn read_bounded_stderr_into<R: Read>(
     reader: R,
     limit: usize,
     stream_program: Option<&str>,
-    tail: &Arc<Mutex<VecDeque<u8>>>,
+    priority_substrings: &[String],
+    priority_prefixes: &[String],
+    state: &Arc<Mutex<BoundedStderrState>>,
 ) -> std::io::Result<()> {
-    match stream_program {
-        None => {
-            let mut reader = reader;
-            let mut chunk = [0u8; 8192];
-            loop {
-                let n = reader.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-                push_rolling_tail(&mut guard, &chunk[..n], limit);
-            }
-        }
-        Some(program) => {
-            let mut reader = BufReader::new(reader);
-            let mut line_buf = Vec::new();
-            let max_line = if limit == 0 {
-                0
-            } else {
-                limit.max(64 * 1024)
+    let normalized_exact: Vec<String> = priority_substrings
+        .iter()
+        .map(|p| crate::platform::normalize_posix_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let normalized_prefixes: Vec<String> = priority_prefixes
+        .iter()
+        .map(|p| crate::platform::normalize_posix_path(p))
+        .filter(|p| !p.is_empty() && p != "/")
+        .collect();
+    let has_priority = !normalized_exact.is_empty() || !normalized_prefixes.is_empty();
+
+    if stream_program.is_none() && !has_priority {
+        let mut reader = reader;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = match reader.read(&mut chunk) {
+                Ok(n) => n,
+                Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             };
-            loop {
-                let n = read_line_capped(&mut reader, &mut line_buf, max_line)?;
-                if n == 0 {
-                    break;
-                }
+            if n == 0 {
+                break;
+            }
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            push_rolling_tail(&mut guard.tail, &chunk[..n], limit);
+        }
+    } else {
+        let mut reader = BufReader::new(reader);
+        let mut line_buf = Vec::new();
+        let max_line = if limit == 0 {
+            0
+        } else {
+            limit.max(64 * 1024)
+        };
+        loop {
+            let n = read_line_capped(&mut reader, &mut line_buf, max_line)?;
+            if n == 0 {
+                break;
+            }
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if has_priority
+                    && guard.pinned_errors.len() < limit
+                    && is_error_json_line(&line_buf)
+                    && matches_priority_error_item(&line_buf, &normalized_exact, &normalized_prefixes)
                 {
-                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    push_rolling_tail(&mut guard, &line_buf, limit);
+                    append_bounded(&mut guard.pinned_errors, &line_buf, limit);
+                } else {
+                    push_rolling_tail(&mut guard.tail, &line_buf, limit);
                 }
+            }
+            if let Some(program) = stream_program {
                 let line_lossy = String::from_utf8_lossy(&line_buf);
                 let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
                 if !trimmed.is_empty() {
@@ -522,10 +651,28 @@ fn read_bounded_stderr<R: Read>(
     limit: usize,
     stream_program: Option<&str>,
 ) -> std::io::Result<Vec<u8>> {
-    let tail = Arc::new(Mutex::new(VecDeque::new()));
-    read_bounded_stderr_into(reader, limit, stream_program, &tail)?;
-    let guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(guard.iter().copied().collect())
+    read_bounded_stderr_with_priority(reader, limit, stream_program, &[], &[])
+}
+
+#[cfg(test)]
+fn read_bounded_stderr_with_priority<R: Read>(
+    reader: R,
+    limit: usize,
+    stream_program: Option<&str>,
+    priority_substrings: &[String],
+    priority_prefixes: &[String],
+) -> std::io::Result<Vec<u8>> {
+    let state = Arc::new(Mutex::new(BoundedStderrState::default()));
+    read_bounded_stderr_into(
+        reader,
+        limit,
+        stream_program,
+        priority_substrings,
+        priority_prefixes,
+        &state,
+    )?;
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(guard.snapshot())
 }
 
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -533,7 +680,7 @@ const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 enum SharedPipeBuffer {
     Raw(Arc<Mutex<Vec<u8>>>),
     BoundedStdout(Arc<Mutex<BoundedStdoutState>>),
-    RollingTail(Arc<Mutex<VecDeque<u8>>>),
+    BoundedStderr(Arc<Mutex<BoundedStderrState>>),
 }
 
 impl SharedPipeBuffer {
@@ -543,9 +690,8 @@ impl SharedPipeBuffer {
             Self::BoundedStdout(state) => {
                 state.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
             }
-            Self::RollingTail(tail) => {
-                let guard = tail.lock().unwrap_or_else(|e| e.into_inner());
-                guard.iter().copied().collect()
+            Self::BoundedStderr(state) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
             }
         }
     }
@@ -561,28 +707,36 @@ fn spawn_stdout_reader<R: Read + Send + 'static>(
     max_stdout_bytes: Option<usize>,
     stdout_line_suffix_filter: &[String],
     priority_stdout_substrings: &[String],
-) -> Option<PipeReaderHandle> {
-    pipe.map(|reader| {
-        let (tx, rx) = mpsc::channel();
-        if !stdout_line_suffix_filter.is_empty() {
-            let shared = Arc::new(Mutex::new(Vec::new()));
-            let shared_bg = Arc::clone(&shared);
-            let suffixes = stdout_line_suffix_filter.to_vec();
-            let limit = max_stdout_bytes.unwrap_or(DEFAULT_FILTERED_STDOUT_BYTES);
-            thread::spawn(move || {
+    priority_stdout_prefixes: &[String],
+) -> Result<Option<PipeReaderHandle>> {
+    let Some(reader) = pipe else {
+        return Ok(None);
+    };
+    let (tx, rx) = mpsc::channel();
+    if !stdout_line_suffix_filter.is_empty() {
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let shared_bg = Arc::clone(&shared);
+        let suffixes = stdout_line_suffix_filter.to_vec();
+        let limit = max_stdout_bytes.unwrap_or(DEFAULT_FILTERED_STDOUT_BYTES);
+        thread::Builder::new()
+            .name("av-stdout-filter".to_string())
+            .spawn(move || {
                 let res = read_filtered_stdout_into(reader, &suffixes, limit, &shared_bg);
                 let _ = tx.send(res);
-            });
-            return PipeReaderHandle {
-                done_rx: rx,
-                buffer: SharedPipeBuffer::Raw(shared),
-            };
-        }
-        match max_stdout_bytes {
-            None => {
-                let shared = Arc::new(Mutex::new(Vec::new()));
-                let shared_bg = Arc::clone(&shared);
-                thread::spawn(move || {
+            })
+            .context("failed to spawn stdout filter reader thread")?;
+        return Ok(Some(PipeReaderHandle {
+            done_rx: rx,
+            buffer: SharedPipeBuffer::Raw(shared),
+        }));
+    }
+    match max_stdout_bytes {
+        None => {
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            let shared_bg = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("av-stdout-raw".to_string())
+                .spawn(move || {
                     let mut reader = reader;
                     let mut chunk = [0u8; 8192];
                     let res = loop {
@@ -601,51 +755,66 @@ fn spawn_stdout_reader<R: Read + Send + 'static>(
                         }
                     };
                     let _ = tx.send(res);
-                });
-                PipeReaderHandle {
-                    done_rx: rx,
-                    buffer: SharedPipeBuffer::Raw(shared),
-                }
-            }
-            Some(limit) => {
-                let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
-                let state_bg = Arc::clone(&state);
-                let priority = priority_stdout_substrings.to_vec();
-                thread::spawn(move || {
-                    let res = read_bounded_stdout_into(reader, limit, &priority, &state_bg);
-                    let _ = tx.send(res);
-                });
-                PipeReaderHandle {
-                    done_rx: rx,
-                    buffer: SharedPipeBuffer::BoundedStdout(state),
-                }
-            }
+                })
+                .context("failed to spawn stdout reader thread")?;
+            Ok(Some(PipeReaderHandle {
+                done_rx: rx,
+                buffer: SharedPipeBuffer::Raw(shared),
+            }))
         }
-    })
+        Some(limit) => {
+            let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
+            let state_bg = Arc::clone(&state);
+            let priority = priority_stdout_substrings.to_vec();
+            let prefixes = priority_stdout_prefixes.to_vec();
+            thread::Builder::new()
+                .name("av-stdout-bounded".to_string())
+                .spawn(move || {
+                    let res =
+                        read_bounded_stdout_into(reader, limit, &priority, &prefixes, &state_bg);
+                    let _ = tx.send(res);
+                })
+                .context("failed to spawn bounded stdout reader thread")?;
+            Ok(Some(PipeReaderHandle {
+                done_rx: rx,
+                buffer: SharedPipeBuffer::BoundedStdout(state),
+            }))
+        }
+    }
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
     stream_program: Option<String>,
-) -> Option<PipeReaderHandle> {
-    pipe.map(|reader| {
-        let (tx, rx) = mpsc::channel();
-        let tail = Arc::new(Mutex::new(VecDeque::new()));
-        let tail_bg = Arc::clone(&tail);
-        thread::spawn(move || {
+    priority_substrings: &[String],
+    priority_prefixes: &[String],
+) -> Result<Option<PipeReaderHandle>> {
+    let Some(reader) = pipe else {
+        return Ok(None);
+    };
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(Mutex::new(BoundedStderrState::default()));
+    let state_bg = Arc::clone(&state);
+    let priority = priority_substrings.to_vec();
+    let prefixes = priority_prefixes.to_vec();
+    thread::Builder::new()
+        .name("av-stderr-reader".to_string())
+        .spawn(move || {
             let res = read_bounded_stderr_into(
                 reader,
                 MAX_STDERR_BYTES,
                 stream_program.as_deref(),
-                &tail_bg,
+                &priority,
+                &prefixes,
+                &state_bg,
             );
             let _ = tx.send(res);
-        });
-        PipeReaderHandle {
-            done_rx: rx,
-            buffer: SharedPipeBuffer::RollingTail(tail),
-        }
-    })
+        })
+        .context("failed to spawn stderr reader thread")?;
+    Ok(Some(PipeReaderHandle {
+        done_rx: rx,
+        buffer: SharedPipeBuffer::BoundedStderr(state),
+    }))
 }
 
 fn join_pipe_reader_with_timeout(
@@ -685,21 +854,27 @@ fn join_pipe_reader(
 fn spawn_stdin_writer(
     stdin: Option<std::process::ChildStdin>,
     stdin_data: Option<&[u8]>,
-) -> Option<thread::JoinHandle<std::io::Result<()>>> {
-    let data = stdin_data?.to_vec();
-    let mut pipe = stdin?;
-    Some(thread::spawn(move || {
-        use std::io::Write;
-        let res = pipe.write_all(&data);
-        drop(pipe);
-        res
-    }))
+) -> Result<Option<thread::JoinHandle<std::io::Result<()>>>> {
+    let (Some(data), Some(mut pipe)) = (stdin_data.map(|d| d.to_vec()), stdin) else {
+        return Ok(None);
+    };
+    let handle = thread::Builder::new()
+        .name("av-stdin-writer".to_string())
+        .spawn(move || {
+            use std::io::Write;
+            let res = pipe.write_all(&data);
+            drop(pipe);
+            res
+        })
+        .context("failed to spawn stdin writer thread")?;
+    Ok(Some(handle))
 }
 
 #[cfg(unix)]
 fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
     // Try GNU coreutils `kill -s <SIG> -- -<pgid>` first; fall back to `kill -<SIG> -<pgid>`
-    // for Alpine BusyBox and macOS BSD `/bin/kill` (which reject `--` after `-s <SIG>`).
+    // for Alpine BusyBox and macOS BSD `/bin/kill`, and finally to POSIX `sh` builtin `kill`
+    // for minimal Linux environments without a standalone `/bin/kill` binary.
     let gnu_ok = Command::new("kill")
         .args(["-s", sig_name, "--", neg_pgid])
         .stdin(Stdio::null())
@@ -708,10 +883,27 @@ fn send_pgid_signal(sig_name: &str, neg_pgid: &str) {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if !gnu_ok {
-        let sig_flag = format!("-{sig_name}");
-        let _ = Command::new("kill")
-            .args([sig_flag.as_str(), neg_pgid])
+    if gnu_ok {
+        return;
+    }
+    let sig_flag = format!("-{sig_name}");
+    let bsd_ok = Command::new("kill")
+        .args([sig_flag.as_str(), neg_pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !bsd_ok {
+        let _ = Command::new("sh")
+            .args([
+                "-c",
+                "kill -s \"$1\" -- \"$2\" 2>/dev/null || kill -\"$1\" \"$2\" 2>/dev/null",
+                "_",
+                sig_name,
+                neg_pgid,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -855,10 +1047,41 @@ fn wait_with_optional_timeout(
     )
 }
 
+const ABORT_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const ABORT_STDERR_SNIPPET_BYTES: usize = 1024;
+
+fn attach_partial_stderr(
+    err: anyhow::Error,
+    stderr_handle: Option<PipeReaderHandle>,
+    program: &str,
+) -> anyhow::Error {
+    let raw = join_pipe_reader_with_timeout(
+        stderr_handle,
+        program,
+        "stderr",
+        ABORT_STDERR_DRAIN_TIMEOUT,
+    );
+    let snippet_slice = if raw.len() > ABORT_STDERR_SNIPPET_BYTES {
+        &raw[raw.len() - ABORT_STDERR_SNIPPET_BYTES..]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(snippet_slice);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        err
+    } else {
+        anyhow::anyhow!("{err} (partial stderr: {trimmed})")
+    }
+}
+
 impl CommandRunner for RealRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args);
+        for k in &spec.env_removes {
+            cmd.env_remove(k);
+        }
         for (k, v) in &spec.envs {
             cmd.env(k, v);
         }
@@ -878,25 +1101,50 @@ impl CommandRunner for RealRunner {
             .spawn()
             .with_context(|| format!("failed to spawn command `{}`", spec.program))?;
 
-        let stdout_handle = spawn_stdout_reader(
+        let stdout_handle = match spawn_stdout_reader(
             child.stdout.take(),
             spec.max_stdout_bytes,
             &spec.stdout_line_suffix_filter,
             &spec.priority_stdout_substrings,
-        );
-        let stderr_handle = spawn_pipe_reader(
+            &spec.priority_stdout_prefixes,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                return Err(err);
+            }
+        };
+        let stderr_handle = match spawn_pipe_reader(
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
-        );
-        let _stdin_handle = spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref());
+            &spec.priority_stdout_substrings,
+            &spec.priority_stdout_prefixes,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                return Err(err);
+            }
+        };
+        let _stdin_handle = match spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref())
+        {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                return Err(err);
+            }
+        };
 
-        let status = wait_with_optional_timeout(
+        let status = match wait_with_optional_timeout(
             &mut child,
             &spec.program,
             spec.timeout_secs,
             spec.grace_period_secs,
             spec.ignore_shutdown,
-        )?;
+        ) {
+            Ok(status) => status,
+            Err(err) => return Err(attach_partial_stderr(err, stderr_handle, &spec.program)),
+        };
         let stdout = join_pipe_reader(stdout_handle, &spec.program, "stdout");
         let stderr = join_pipe_reader(stderr_handle, &spec.program, "stderr");
 
@@ -928,6 +1176,9 @@ impl CommandRunner for RealRunner {
 
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args);
+        for k in &spec.env_removes {
+            cmd.env_remove(k);
+        }
         for (k, v) in &spec.envs {
             cmd.env(k, v);
         }
@@ -957,11 +1208,28 @@ impl CommandRunner for RealRunner {
             }
         };
 
-        let stderr_handle = spawn_pipe_reader(
+        let stderr_handle = match spawn_pipe_reader(
             child.stderr.take(),
             spec.stream_stderr.then(|| spec.program.clone()),
-        );
-        let _stdin_handle = spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref());
+            &spec.priority_stdout_substrings,
+            &spec.priority_stdout_prefixes,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                let _ = std::fs::remove_file(stdout_path);
+                return Err(err);
+            }
+        };
+        let _stdin_handle = match spawn_stdin_writer(child.stdin.take(), spec.stdin_data.as_deref())
+        {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                let _ = std::fs::remove_file(stdout_path);
+                return Err(err);
+            }
+        };
 
         let status = match wait_with_optional_timeout(
             &mut child,
@@ -973,19 +1241,96 @@ impl CommandRunner for RealRunner {
             Ok(status) => status,
             Err(err) => {
                 let _ = std::fs::remove_file(stdout_path);
-                return Err(err);
+                return Err(attach_partial_stderr(err, stderr_handle, &spec.program));
             }
         };
 
         let stderr = join_pipe_reader(stderr_handle, &spec.program, "stderr");
         let status_code = status.code().unwrap_or(-1);
-        if status_code != 0 {
+        if status_code != 0 && !(spec.keep_output_file_on_exit_one && status_code == 1) {
             let _ = std::fs::remove_file(stdout_path);
         }
 
         Ok(CommandOutput {
             status_code,
             stdout: String::new(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
+
+    fn run_from_file(&self, spec: &CommandSpec, stdin_path: &Path) -> Result<CommandOutput> {
+        let file = std::fs::File::open(stdin_path).with_context(|| {
+            format!(
+                "failed to open input file `{}` for command `{}`",
+                stdin_path.display(),
+                spec.program
+            )
+        })?;
+
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        for k in &spec.env_removes {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &spec.envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::from(file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn command `{}`", spec.program))?;
+        drop(cmd);
+
+        let stdout_handle = match spawn_stdout_reader(
+            child.stdout.take(),
+            spec.max_stdout_bytes,
+            &spec.stdout_line_suffix_filter,
+            &spec.priority_stdout_substrings,
+            &spec.priority_stdout_prefixes,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                return Err(err);
+            }
+        };
+        let stderr_handle = match spawn_pipe_reader(
+            child.stderr.take(),
+            spec.stream_stderr.then(|| spec.program.clone()),
+            &spec.priority_stdout_substrings,
+            &spec.priority_stdout_prefixes,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                terminate_child(&mut child, Some(0));
+                return Err(err);
+            }
+        };
+
+        let status = match wait_with_optional_timeout(
+            &mut child,
+            &spec.program,
+            spec.timeout_secs,
+            spec.grace_period_secs,
+            spec.ignore_shutdown,
+        ) {
+            Ok(status) => status,
+            Err(err) => return Err(attach_partial_stderr(err, stderr_handle, &spec.program)),
+        };
+        let stdout = join_pipe_reader(stdout_handle, &spec.program, "stdout");
+        let stderr = join_pipe_reader(stderr_handle, &spec.program, "stderr");
+
+        Ok(CommandOutput {
+            status_code: status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     }
@@ -1390,25 +1735,24 @@ mod tests {
 
         let limit = 1024;
 
-        // 1. Non-streamed stderr caps retained bytes to rolling tail
+        // 1. Non-streamed stderr caps retained bytes to whole trailing lines within `limit` (M7-runner)
         let raw_tail = read_bounded_stderr(Cursor::new(payload.as_bytes()), limit, None).unwrap();
-        assert_eq!(raw_tail.len(), limit);
-        assert_eq!(
-            raw_tail.as_slice(),
-            &payload.as_bytes()[payload.len() - limit..]
-        );
+        assert!(raw_tail.len() <= limit && !raw_tail.is_empty());
         let raw_str = String::from_utf8_lossy(&raw_tail);
+        assert!(
+            raw_str.starts_with("stderr-error-line-"),
+            "rolling tail must advance to a clean line boundary, got: {raw_str:?}"
+        );
         assert!(raw_str.contains("stderr-error-line-04999"));
         assert!(!raw_str.contains("stderr-error-line-00000"));
 
-        // 2. Streamed stderr still drains every line while capping retained memory to rolling tail
+        // 2. Streamed stderr still drains every line while capping retained memory to whole trailing lines
         let streamed_tail =
             read_bounded_stderr(Cursor::new(payload.as_bytes()), limit, Some("restic")).unwrap();
-        assert_eq!(streamed_tail.len(), limit);
-        assert_eq!(
-            streamed_tail.as_slice(),
-            &payload.as_bytes()[payload.len() - limit..]
-        );
+        assert!(streamed_tail.len() <= limit && !streamed_tail.is_empty());
+        let streamed_str = String::from_utf8_lossy(&streamed_tail);
+        assert!(streamed_str.starts_with("stderr-error-line-"));
+        assert!(streamed_str.contains("stderr-error-line-04999"));
 
         // 3. Single oversized chunk larger than limit keeps exact trailing `limit` bytes
         let huge_line = vec![b'A'; 4096];
@@ -1534,7 +1878,7 @@ mod tests {
             entered_block_tx: Some(ready_tx1),
             release_rx: rx1,
         };
-        let handle1 = spawn_stdout_reader(Some(reader1), None, &[], &[]);
+        let handle1 = spawn_stdout_reader(Some(reader1), None, &[], &[], &[]).unwrap();
         ready_rx1.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial1 = join_pipe_reader_with_timeout(
             handle1,
@@ -1557,7 +1901,7 @@ mod tests {
             entered_block_tx: Some(ready_tx2),
             release_rx: rx2,
         };
-        let handle2 = spawn_stdout_reader(Some(reader2), Some(1024), &[], &[]);
+        let handle2 = spawn_stdout_reader(Some(reader2), Some(1024), &[], &[], &[]).unwrap();
         ready_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial2 = join_pipe_reader_with_timeout(
             handle2,
@@ -1580,7 +1924,7 @@ mod tests {
             entered_block_tx: Some(ready_tx3),
             release_rx: rx3,
         };
-        let handle3 = spawn_pipe_reader(Some(reader3), None);
+        let handle3 = spawn_pipe_reader(Some(reader3), None, &[], &[]).unwrap();
         ready_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
         let partial3 = join_pipe_reader_with_timeout(
             handle3,
@@ -1790,5 +2134,171 @@ mod tests {
             "exact top-level error must survive child-path error storm and '/' in priority list"
         );
         assert!(captured_str.contains(summary_line));
+    }
+
+    #[test]
+    fn test_env_remove_strips_inherited_env_and_priority_prefixes_pin_meta_dir_children() {
+        use std::io::Cursor;
+
+        // 1. CommandSpec::env_remove removes variables from child process environment
+        let spec = if cfg!(windows) {
+            CommandSpec::new("cmd")
+                .args(["/C", "if defined ALPINE_VAULT_TEST_REMOVED (echo PRESENT) else (echo ABSENT)"])
+                .env_remove("ALPINE_VAULT_TEST_REMOVED")
+        } else {
+            CommandSpec::new("sh")
+                .args(["-c", "if [ -n \"${ALPINE_VAULT_TEST_REMOVED:-}\" ]; then echo PRESENT; else echo ABSENT; fi"])
+                .env_remove("ALPINE_VAULT_TEST_REMOVED")
+        };
+        assert_eq!(
+            spec.env_removes,
+            vec!["ALPINE_VAULT_TEST_REMOVED".to_string()]
+        );
+        std::env::set_var("ALPINE_VAULT_TEST_REMOVED", "secret-val");
+        let out = RealRunner.run(&spec).expect("RealRunner env_remove");
+        std::env::remove_var("ALPINE_VAULT_TEST_REMOVED");
+        assert!(out.success());
+        assert_eq!(out.stdout.trim(), "ABSENT");
+
+        // 2. priority_stdout_prefixes pins child errors under meta_dir behind massive non-meta error storms
+        let mut payload = String::new();
+        for i in 0..1000 {
+            payload.push_str(&format!(
+                "{{\"message_type\":\"error\",\"during\":\"archival\",\"item\":\"/var/cache/noise/file-{i:05}\",\"error\":\"permission denied\"}}\n"
+            ));
+        }
+        let meta_child_error = r#"{"message_type":"error","during":"archival","item":"/var/backups/meta/db_dumps/prod.sql","error":"i/o error"}"#;
+        payload.push_str(meta_child_error);
+        payload.push('\n');
+        let summary_line = r#"{"message_type":"summary","total_files_processed":500,"snapshot_id":"metapin12345"}"#;
+        payload.push_str(summary_line);
+        payload.push('\n');
+
+        let state = Arc::new(Mutex::new(BoundedStdoutState::default()));
+        read_bounded_stdout_into(
+            Cursor::new(payload.as_bytes()),
+            1024,
+            &["/".to_string(), "/var/backups/meta".to_string()],
+            &["/var/backups/meta".to_string()],
+            &state,
+        )
+        .unwrap();
+        let captured = String::from_utf8(state.lock().unwrap().snapshot()).unwrap();
+        assert!(
+            captured.contains(meta_child_error),
+            "meta_dir child error must be pinned via priority_stdout_prefixes"
+        );
+        assert!(captured.contains(summary_line));
+    }
+
+    #[test]
+    fn test_real_runner_timeout_preserves_partial_stderr_context() {
+        let spec = if cfg!(windows) {
+            CommandSpec::new("cmd")
+                .args([
+                    "/C",
+                    "echo waiting-for-db-lock 1>&2 && ping -n 6 127.0.0.1 >nul",
+                ])
+                .timeout_secs(1)
+        } else {
+            CommandSpec::new("sh")
+                .args(["-c", "echo waiting-for-db-lock >&2; sleep 5"])
+                .timeout_secs(1)
+        };
+        let err = RealRunner
+            .run(&spec)
+            .expect_err("slow command should time out")
+            .to_string();
+        assert!(
+            err.contains("timed out after 1s"),
+            "missing timeout label: {err}"
+        );
+        assert!(
+            err.contains("waiting-for-db-lock"),
+            "timeout error must preserve partial stderr diagnostics: {err}"
+        );
+
+        // Also verify run_to_file preserves partial stderr on timeout
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("partial_timeout.out");
+        let file_err = RealRunner
+            .run_to_file(&spec, &out_file)
+            .expect_err("slow run_to_file should time out")
+            .to_string();
+        assert!(
+            file_err.contains("waiting-for-db-lock"),
+            "run_to_file timeout error must preserve partial stderr: {file_err}"
+        );
+        assert!(!out_file.exists());
+    }
+
+    #[test]
+    fn test_run_from_file_streams_stdin_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_path = dir.path().join("payload.txt");
+        std::fs::write(&input_path, b"streamed-tar-bytes-12345\n").unwrap();
+
+        let spec = if cfg!(windows) {
+            CommandSpec::new("findstr").arg("streamed-tar")
+        } else {
+            CommandSpec::new("cat")
+        };
+        let out = RealRunner
+            .run_from_file(&spec, &input_path)
+            .expect("run_from_file should stream file into child stdin");
+        assert!(out.success());
+        assert!(out.stdout.contains("streamed-tar-bytes-12345"));
+    }
+
+    #[test]
+    fn test_read_bounded_stderr_retries_on_eintr() {
+        struct EintrOnceReader {
+            interrupted: bool,
+            payload: std::io::Cursor<Vec<u8>>,
+        }
+        impl Read for EintrOnceReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                self.payload.read(buf)
+            }
+        }
+        let reader = EintrOnceReader {
+            interrupted: false,
+            payload: std::io::Cursor::new(b"after-eintr-stderr\n".to_vec()),
+        };
+        let captured = read_bounded_stderr(reader, 1024, None)
+            .expect("unstreamed stderr reader must retry on EINTR instead of aborting");
+        assert_eq!(String::from_utf8(captured).unwrap(), "after-eintr-stderr\n");
+
+        // Verify priority JSON errors on stderr (real Restic emits {"message_type":"error"} to stderr)
+        // survive a massive trailing error storm without being evicted by the rolling tail.
+        let mut stderr_storm = String::new();
+        let critical_err = r#"{"message_type":"error","during":"archival","item":"/Users/admin/Documents","error":"operation not permitted"}"#;
+        stderr_storm.push_str(critical_err);
+        stderr_storm.push('\n');
+        for i in 0..500 {
+            stderr_storm.push_str(&format!(
+                "{{\"message_type\":\"error\",\"during\":\"archival\",\"item\":\"/var/cache/noise/f-{i:04}\",\"error\":\"permission denied\"}}\n"
+            ));
+        }
+        let pinned = read_bounded_stderr_with_priority(
+            std::io::Cursor::new(stderr_storm.as_bytes()),
+            1024,
+            Some("restic"),
+            &["/Users/admin/Documents".to_string()],
+            &["/var/backups/meta".to_string()],
+        )
+        .unwrap();
+        let pinned_str = String::from_utf8_lossy(&pinned);
+        assert!(
+            pinned_str.contains(critical_err),
+            "priority error on stderr must be pinned behind trailing error storms: {pinned_str}"
+        );
     }
 }

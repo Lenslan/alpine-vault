@@ -114,8 +114,9 @@ alpine-vault backup --skip-prune
 alpine-vault sync
 alpine-vault sync --prune-remote
 
-# 对大小相同的远端既有文件补做 SHA-256 校验，发现损坏时自动重新上传修复
+# 对大小相同的远端既有文件补做 SHA-256 校验，发现损坏时自动重新上传修复（大仓库支持 --subset 1/20 分桶轮换）
 alpine-vault sync --verify-existing
+alpine-vault sync --verify-existing --subset 1/20
 
 # 清理因上次异常中断遗留的 Restic 仓库陈旧锁（对应 restic unlock；必要时可加 --force 跳过本地 FileLock 检查）
 alpine-vault unlock
@@ -197,9 +198,9 @@ sudo newsyslog -nv -f /etc/newsyslog.d/alpine-vault.conf
 
 > **macOS 权限、签名与休眠说明**：
 > - **TCC 完全磁盘访问权限（Full Disk Access）与本地重编译重新授权**：`plist` 直接以 `/usr/local/bin/alpine-vault` 作为入口（而非外层包裹 `caffeinate`），避免 TCC 权限归属错判。如备份 `~/Documents`、`~/Desktop`、`~/Downloads`，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中为 `/usr/local/bin/alpine-vault` 授权。**注意**：每次在本地通过 `cargo build --release` 重新编译替换未进行正式开发者签名的二进制时，其 ad-hoc 代码签名 CDHash 会发生变化，macOS TCC 会使旧授权静默失效，需在「完全磁盘访问权限」中移除并重新添加（或关闭再开启）`/usr/local/bin/alpine-vault`。
-> - **无头（Headless）Mac mini 服务器请使用 `LaunchDaemon`（与 `brew services` 作用域说明）**：`~/Library/LaunchAgents/` 下的 `LaunchAgent` 仅在对应图形用户会话处于登录状态时才会触发；如果 Mac mini 作为无显示器服务器运行且重启后无人自动登录 GUI，请将 plist 安装到系统级 `/Library/LaunchDaemons/com.alpine-vault.backup.plist` 并添加 `<key>UserName</key><string>YOUR_USERNAME</string>`，通过 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist` 加载。**注意**：`brew services` 默认将用户级服务运行在图形用户会话域（`gui/$(id -u)`）中，系统级 `LaunchDaemon` 在无 GUI 登录时可能无法通过 `quiesce.stop_brew_services` 启停用户域 `brew services`；如需静默用户级 Homebrew 服务请保持使用 `LaunchAgent`，无头服务器推荐将数据库等后台服务部署为系统级 LaunchDaemon 或 Docker 容器。模板已启用 `LowPriorityIO` 与 `ProcessType=Background` 降低对前台响应的影响。
+> - **无头（Headless）Mac mini 服务器请使用 `LaunchDaemon`（与 `HOME` / `brew services` 作用域说明）**：`~/Library/LaunchAgents/` 下的 `LaunchAgent` 仅在对应图形用户会话处于登录状态时才会触发；如果 Mac mini 作为无显示器服务器运行且重启后无人自动登录 GUI，请将 plist 安装到系统级 `/Library/LaunchDaemons/com.alpine-vault.backup.plist`，添加 `<key>UserName</key><string>YOUR_USERNAME</string>`，并务必在 `EnvironmentVariables` 中显式设置 `<key>HOME</key><string>/Users/YOUR_USERNAME</string>`（避免 `HOME` 为空或落入 `/var/root` 导致 Docker context 与 Restic 默认缓存失联），然后通过 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist` 加载。**注意**：`brew services` 默认将用户级服务运行在图形用户会话域（`gui/$(id -u)`）中，系统级 `LaunchDaemon` 在无 GUI 登录时可能无法通过 `quiesce.stop_brew_services` 启停用户域 `brew services`；如需静默用户级 Homebrew 服务请保持使用 `LaunchAgent`，无头服务器推荐将数据库等后台服务部署为系统级 LaunchDaemon 或 Docker 容器。模板已启用 `LowPriorityIO` 与 `ProcessType=Background` 降低对前台响应的影响。
 > - **日志权限**：macOS `newsyslog` 轮转模板默认以 `0600` 创建与轮转 `~/Library/Logs/alpine-vault.log`（首次手动创建或已有旧日志时建议执行 `chmod 600 ~/Library/Logs/alpine-vault.log`）；Alpine `deploy/alpine-vault.cron` 默认内联 `umask 077;` 以确保 `/var/log/alpine-vault.log` 权限为 `0600`。
-> - **防休眠与断网兜底**：`alpine-vault` 会在备份期间于内部派生 `/usr/bin/caffeinate -i -w <pid>` 绑定自身 PID 防止空闲休眠（注意：笔记本使用电池合盖仍会休眠）。若唤醒瞬间 CloudDrive2 尚未重连，`local-mirror` 模式仍会先完成本地快照，稍后执行 `alpine-vault sync` 补传并自动刷新 `last-run.json`。
+> - **防休眠与断网兜底**：`alpine-vault` 会在备份期间于内部派生 `/usr/bin/caffeinate -is -w <pid>` 绑定自身 PID 防止空闲与接通电源时的系统休眠（注意：笔记本使用电池合盖仍会休眠）。若唤醒瞬间 CloudDrive2 尚未重连，`local-mirror` 模式仍会先完成本地快照，稍后执行 `alpine-vault sync` 补传并自动刷新 `last-run.json`。
 
 日志默认输出至 `~/Library/Logs/alpine-vault.log`。
 

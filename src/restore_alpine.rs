@@ -10,7 +10,10 @@ use crate::inventory::{Manifest, SystemInfo};
 use crate::platform::{
     normalize_posix_path, path_is_same_or_under, unescape_proc_mount_field, TargetOs,
 };
-use crate::repo::{is_fatal_restic_repo_error, ResticRepo};
+use crate::repo::{
+    escape_restic_pattern, is_fatal_restic_repo_error, snapshot_info_meta_dir_tag, ResticRepo,
+    ResticRuntimeTuning,
+};
 use crate::runner::{CommandRunner, CommandSpec};
 
 const DEFAULT_META_DIR: &str = "/var/backups/alpine-vault/meta";
@@ -65,6 +68,7 @@ fn is_real_disk_fs(fstype: &str) -> bool {
 fn is_block_device_spec(spec: &str) -> bool {
     spec.starts_with("UUID=")
         || spec.starts_with("PARTUUID=")
+        || spec.starts_with("PARTLABEL=")
         || spec.starts_with("LABEL=")
         || spec.starts_with("/dev/")
 }
@@ -348,11 +352,18 @@ pub fn ensure_mkinitfs_features(conf: &str, required_features: &[&str]) -> (Stri
         if added.is_empty() {
             output.push_str(raw_line);
         } else {
+            // L4: Wrap multi-word values in double quotes when the original line was unquoted
+            // (`features=base` -> `features="base ext4"`) so Alpine's ash-sourced mkinitfs.conf stays valid.
+            let out_quote = if quote.is_empty() && features.len() > 1 {
+                "\""
+            } else {
+                quote
+            };
             output.push_str(leading);
             output.push_str("features=");
-            output.push_str(quote);
+            output.push_str(out_quote);
             output.push_str(&features.join(" "));
-            output.push_str(quote);
+            output.push_str(out_quote);
             output.push_str(trailing);
             output.push_str(ending);
         }
@@ -364,8 +375,13 @@ pub fn ensure_mkinitfs_features(conf: &str, required_features: &[&str]) -> (Stri
 fn is_root_device_token(val: &str) -> bool {
     val.starts_with("UUID=")
         || val.starts_with("PARTUUID=")
+        || val.starts_with("PARTLABEL=")
         || val.starts_with("LABEL=")
         || val.starts_with("/dev/")
+        || matches!(
+            val.to_ascii_lowercase().as_str(),
+            "tmpfs" | "rootfs" | "overlay" | "overlayfs"
+        )
 }
 
 fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
@@ -393,7 +409,13 @@ fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
             if let Some(close_rel) = line[inner_start..].find(quote) {
                 let inner_end = inner_start + close_rel;
                 let inner = &line[inner_start..inner_end];
-                if !inner.contains(char::is_whitespace) && is_root_device_token(inner) {
+                // H14a: Also rewrite empty `root=""` in `/etc/update-extlinux.conf` when standalone.
+                let is_standalone_empty = inner.is_empty()
+                    && line[..abs_idx].trim().is_empty()
+                    && line[inner_end + 1..].trim().is_empty();
+                if (!inner.contains(char::is_whitespace) && is_root_device_token(inner))
+                    || is_standalone_empty
+                {
                     rewritten.push_str(&line[cursor..inner_start]);
                     rewritten.push_str("UUID=");
                     rewritten.push_str(new_root_uuid);
@@ -411,8 +433,11 @@ fn replace_root_uuid_tokens_in_line(line: &str, new_root_uuid: &str) -> String {
             .map(|off| val_start + off)
             .unwrap_or(line.len());
         let val = &line[val_start..val_end];
+        let is_standalone_empty = val.is_empty()
+            && line[..abs_idx].trim().is_empty()
+            && line[val_end..].trim().is_empty();
 
-        if is_root_device_token(val) {
+        if is_root_device_token(val) || is_standalone_empty {
             rewritten.push_str(&line[cursor..abs_idx]);
             rewritten.push_str("root=UUID=");
             rewritten.push_str(new_root_uuid);
@@ -548,10 +573,167 @@ fn append_fs_to_modules_tokens_in_line(line: &str, new_root_fstype: &str) -> Str
     rewritten
 }
 
+fn is_btrfs_only_mount_opt(opt: &str) -> bool {
+    let lower = opt.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "compress"
+            | "compress-force"
+            | "space_cache"
+            | "nospace_cache"
+            | "clear_cache"
+            | "autodefrag"
+            | "noautodefrag"
+            | "ssd"
+            | "nossd"
+            | "ssd_spread"
+            | "datacow"
+            | "nodatacow"
+            | "datasum"
+            | "nodatasum"
+            | "degraded"
+            | "treelog"
+            | "notreelog"
+            | "enospc_debug"
+            | "noenospc_debug"
+            | "usebackuproot"
+    ) || lower.starts_with("subvol=")
+        || lower.starts_with("subvolid=")
+        || lower.starts_with("subvolrootid=")
+        || lower.starts_with("compress=")
+        || lower.starts_with("compress-force=")
+        || lower.starts_with("space_cache=")
+        || lower.starts_with("device=")
+        || lower.starts_with("thread_pool=")
+        || lower.starts_with("max_inline=")
+        || lower.starts_with("metadata_ratio=")
+        || lower.starts_with("rescue=")
+        || lower.starts_with("fatal_errors=")
+}
+
+fn strip_btrfs_rootflags_in_line(line: &str) -> String {
+    let mut rewritten = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let bytes = line.as_bytes();
+    let needle = "rootflags=";
+
+    while let Some(rel_idx) = line[cursor..].find(needle) {
+        let abs_idx = cursor + rel_idx;
+        let valid_boundary = abs_idx == 0
+            || bytes[abs_idx - 1].is_ascii_whitespace()
+            || matches!(bytes[abs_idx - 1], b'"' | b'\'' | b'=');
+        let val_start = abs_idx + needle.len();
+
+        if !valid_boundary {
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let rest = &line[val_start..];
+        // M14c: Handle directly quoted `rootflags="subvol=@,compress=zstd"` or `'...'` tokens.
+        if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let inner_start = val_start + 1;
+            if let Some(close_rel) = line[inner_start..].find(quote) {
+                let inner_end = inner_start + close_rel;
+                let inner = &line[inner_start..inner_end];
+                if !inner.contains(char::is_whitespace) {
+                    let mut removed_any = false;
+                    let remaining: Vec<&str> = inner
+                        .split(',')
+                        .filter(|opt| {
+                            if is_btrfs_only_mount_opt(opt) {
+                                removed_any = true;
+                                false
+                            } else {
+                                !opt.trim().is_empty()
+                            }
+                        })
+                        .collect();
+                    if removed_any {
+                        if remaining.is_empty() {
+                            let after_close = inner_end + 1;
+                            rewritten.push_str(&line[cursor..abs_idx]);
+                            if bytes
+                                .get(after_close)
+                                .is_some_and(|b| b.is_ascii_whitespace())
+                            {
+                                cursor = after_close + 1;
+                            } else {
+                                if rewritten.ends_with(' ') || rewritten.ends_with('\t') {
+                                    rewritten.pop();
+                                }
+                                cursor = after_close;
+                            }
+                        } else {
+                            rewritten.push_str(&line[cursor..inner_start]);
+                            rewritten.push_str(&remaining.join(","));
+                            cursor = inner_end;
+                        }
+                        continue;
+                    }
+                }
+            }
+            rewritten.push_str(&line[cursor..val_start]);
+            cursor = val_start;
+            continue;
+        }
+
+        let val_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .map(|off| val_start + off)
+            .unwrap_or(line.len());
+        let val = &line[val_start..val_end];
+
+        let mut removed_any = false;
+        let remaining: Vec<&str> = val
+            .split(',')
+            .filter(|opt| {
+                if is_btrfs_only_mount_opt(opt) {
+                    removed_any = true;
+                    false
+                } else {
+                    !opt.trim().is_empty()
+                }
+            })
+            .collect();
+
+        if !removed_any {
+            rewritten.push_str(&line[cursor..val_end]);
+            cursor = val_end;
+            continue;
+        }
+
+        if remaining.is_empty() {
+            rewritten.push_str(&line[cursor..abs_idx]);
+            // Avoid leaving double spaces or trailing space inside quotes when dropping the whole token.
+            if bytes
+                .get(val_end)
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                cursor = val_end + 1;
+            } else {
+                if rewritten.ends_with(' ') || rewritten.ends_with('\t') {
+                    rewritten.pop();
+                }
+                cursor = val_end;
+            }
+        } else {
+            rewritten.push_str(&line[cursor..val_start]);
+            rewritten.push_str(&remaining.join(","));
+            cursor = val_end;
+        }
+    }
+
+    rewritten.push_str(&line[cursor..]);
+    rewritten
+}
+
 /// Replaces any `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
 /// argument in `APPEND` lines of `extlinux.conf` with `root=UUID=<new_root_uuid>`, and when
-/// `new_root_fstype` is `Some(fs)` also updates `rootfstype=<old>` to `rootfstype=<fs>` and
-/// appends `,<fs>` to `modules=<list>` tokens if not already present.
+/// `new_root_fstype` is `Some(fs)` also updates `rootfstype=<old>` to `rootfstype=<fs>`,
+/// appends `,<fs>` to `modules=<list>` tokens if not already present, and strips Btrfs-only
+/// `rootflags=subvol=...`/`subvolid=...` when `fs` is not `btrfs`.
 pub fn rewrite_extlinux_root_and_fstype(
     conf: &str,
     new_root_uuid: &str,
@@ -574,8 +756,10 @@ pub fn rewrite_extlinux_root_and_fstype(
         }
 
         let needs_root = line.contains("root=");
-        let needs_fs =
-            fs_opt.is_some() && (line.contains("rootfstype=") || line.contains("modules="));
+        let needs_fs = fs_opt.is_some()
+            && (line.contains("rootfstype=")
+                || line.contains("modules=")
+                || line.contains("rootflags="));
         if !needs_root && !needs_fs {
             output.push_str(raw_line);
             continue;
@@ -592,6 +776,9 @@ pub fn rewrite_extlinux_root_and_fstype(
             }
             if updated.contains("modules=") {
                 updated = append_fs_to_modules_tokens_in_line(&updated, fs);
+            }
+            if !fs.eq_ignore_ascii_case("btrfs") && updated.contains("rootflags=") {
+                updated = strip_btrfs_rootflags_in_line(&updated);
             }
         }
         output.push_str(&updated);
@@ -627,8 +814,10 @@ pub fn rewrite_update_extlinux_conf_root_and_fstype(
             continue;
         }
         let needs_root = line.contains("root=");
-        let needs_fs =
-            fs_opt.is_some() && (line.contains("rootfstype=") || line.contains("modules="));
+        let needs_fs = fs_opt.is_some()
+            && (line.contains("rootfstype=")
+                || line.contains("modules=")
+                || line.contains("rootflags="));
         if !needs_root && !needs_fs {
             output.push_str(raw_line);
             continue;
@@ -645,6 +834,9 @@ pub fn rewrite_update_extlinux_conf_root_and_fstype(
             }
             if updated.contains("modules=") {
                 updated = append_fs_to_modules_tokens_in_line(&updated, fs);
+            }
+            if !fs.eq_ignore_ascii_case("btrfs") && updated.contains("rootflags=") {
+                updated = strip_btrfs_rootflags_in_line(&updated);
             }
         }
         output.push_str(&updated);
@@ -688,8 +880,10 @@ pub fn rewrite_default_grub_root_and_fstype(
             k == "GRUB_CMDLINE_LINUX" || k.starts_with("GRUB_CMDLINE_LINUX_")
         });
         let needs_root = uuid_opt.is_some() && line.contains("root=");
-        let needs_fs =
-            fs_opt.is_some() && (line.contains("rootfstype=") || line.contains("modules="));
+        let needs_fs = fs_opt.is_some()
+            && (line.contains("rootfstype=")
+                || line.contains("modules=")
+                || line.contains("rootflags="));
         if !is_grub_cmdline || (!needs_root && !needs_fs) {
             output.push_str(raw_line);
             continue;
@@ -708,6 +902,9 @@ pub fn rewrite_default_grub_root_and_fstype(
             if updated.contains("modules=") {
                 updated = append_fs_to_modules_tokens_in_line(&updated, fs);
             }
+            if !fs.eq_ignore_ascii_case("btrfs") && updated.contains("rootflags=") {
+                updated = strip_btrfs_rootflags_in_line(&updated);
+            }
         }
         output.push_str(&updated);
         output.push_str(ending);
@@ -723,12 +920,12 @@ pub fn rewrite_default_grub_fstype(conf: &str, new_root_fstype: &str) -> String 
     rewrite_default_grub_root_and_fstype(conf, None, Some(new_root_fstype))
 }
 
-fn replace_key_uuid_tokens_in_line(
+fn replace_key_device_spec_tokens_in_line(
     line: &str,
     key_prefix: &str,
     new_uuid: Option<&str>,
 ) -> (String, bool, bool) {
-    let mut rewritten = String::with_capacity(line.len() + new_uuid.map_or(0, str::len) + 8);
+    let mut rewritten = String::with_capacity(line.len() + new_uuid.map_or(0, str::len) + 16);
     let mut cursor = 0usize;
     let bytes = line.as_bytes();
     let mut found = false;
@@ -754,10 +951,11 @@ fn replace_key_uuid_tokens_in_line(
             .unwrap_or(line.len());
         let val = &line[val_start..val_end];
 
-        if !val.is_empty() {
+        if !val.is_empty() && is_block_device_spec(val) {
             found = true;
             if let Some(replacement) = new_uuid {
                 rewritten.push_str(&line[cursor..val_start]);
+                rewritten.push_str("UUID=");
                 rewritten.push_str(replacement);
                 cursor = val_end;
                 replaced = true;
@@ -772,9 +970,10 @@ fn replace_key_uuid_tokens_in_line(
     (rewritten, found, replaced)
 }
 
-/// Rewrites `cryptroot=UUID=<old>` and `resume=UUID=<old>` tokens on non-comment lines of
-/// bootloader configs (`/etc/default/grub`, `/etc/update-extlinux.conf`, `/boot/extlinux.conf`).
-/// When a replacement UUID is omitted while the token is present, emits an actionable warning note.
+/// Rewrites `cryptroot=<device-spec>` and `resume=<device-spec>` tokens (`UUID=`, `PARTUUID=`,
+/// `PARTLABEL=`, `LABEL=`, `/dev/...`) on non-comment lines of bootloader configs
+/// (`/etc/default/grub`, `/etc/update-extlinux.conf`, `/boot/extlinux.conf`).
+/// When a replacement UUID is omitted while the token is present, emits an actionable warning note (M5).
 pub fn rewrite_boot_cmdline_extra_uuids(
     conf: &str,
     cryptroot_uuid: Option<&str>,
@@ -798,12 +997,12 @@ pub fn rewrite_boot_cmdline_extra_uuids(
         }
 
         let (after_crypt, fc, rc) =
-            replace_key_uuid_tokens_in_line(line, "cryptroot=UUID=", crypt_opt);
+            replace_key_device_spec_tokens_in_line(line, "cryptroot=", crypt_opt);
         found_crypt |= fc;
         replaced_crypt |= rc;
 
         let (after_resume, fr, rr) =
-            replace_key_uuid_tokens_in_line(&after_crypt, "resume=UUID=", resume_opt);
+            replace_key_device_spec_tokens_in_line(&after_crypt, "resume=", resume_opt);
         found_resume |= fr;
         replaced_resume |= rr;
 
@@ -815,12 +1014,12 @@ pub fn rewrite_boot_cmdline_extra_uuids(
     if replaced_crypt {
         if let Some(new_uuid) = crypt_opt {
             notes.push(format!(
-                "updated boot config cryptroot=UUID=... -> cryptroot=UUID={new_uuid}"
+                "updated boot config cryptroot=... -> cryptroot=UUID={new_uuid}"
             ));
         }
     } else if found_crypt {
         notes.push(
-            "boot config contains cryptroot=UUID=...; pass --cryptroot-uuid <LUKS_UUID> or verify manually before reboot"
+            "boot config contains cryptroot=<device>; pass --cryptroot-uuid <LUKS_UUID> or verify manually before reboot"
                 .to_string(),
         );
     }
@@ -841,13 +1040,23 @@ pub fn rewrite_boot_cmdline_extra_uuids(
     (output, notes)
 }
 
-/// Pure-Rust GPT partition table header detection checking LBA 1 bytes `512..520` (512n/512e)
-/// AND `4096..4104` (4Kn native sector GPT when readable) for the standard `"EFI PART"` signature.
-/// Returns `None` if the device/file cannot be opened or is shorter than 520 bytes.
+/// Pure-Rust GPT partition table header detection checking LBA 0 for a valid UEFI Protective
+/// or Hybrid MBR (`0x55 0xAA` signature at bytes `510..512` and partition type `0xEE` at
+/// `450`/`466`/`482`/`498`) BEFORE accepting `"EFI PART"` at LBA 1 (`512..520` or 4Kn `4096..4104`),
+/// preventing stale GPT headers left on re-partitioned DOS/MBR disks from mis-installing `gptmbr.bin` (H14c).
 pub fn detect_gpt_magic(disk_path: &Path) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(disk_path).ok()?;
-    file.seek(SeekFrom::Start(512)).ok()?;
+    let mut lba0 = [0u8; 512];
+    file.read_exact(&mut lba0).ok()?;
+    let has_mbr_sig = lba0[510] == 0x55 && lba0[511] == 0xAA;
+    let has_protective_ee = [450usize, 466, 482, 498]
+        .iter()
+        .any(|&off| lba0[off] == 0xEE);
+    if !has_mbr_sig || !has_protective_ee {
+        return Some(false);
+    }
+
     let mut buf = [0u8; 8];
     file.read_exact(&mut buf).ok()?;
     if &buf == b"EFI PART" {
@@ -862,35 +1071,95 @@ pub fn detect_gpt_magic(disk_path: &Path) -> Option<bool> {
     Some(false)
 }
 
+fn extract_uuid_from_blkid_line(line: &str) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = line[search_from..].find("UUID=") {
+        let abs = search_from + rel;
+        let valid_boundary = abs == 0
+            || bytes[abs - 1].is_ascii_whitespace()
+            || bytes[abs - 1] == b':';
+        let after_eq = abs + "UUID=".len();
+        if valid_boundary {
+            let rest = &line[after_eq..];
+            let val = if let Some(quoted) = rest.strip_prefix('"') {
+                quoted.split_once('"').map(|(v, _)| v)
+            } else if let Some(quoted) = rest.strip_prefix('\'') {
+                quoted.split_once('\'').map(|(v, _)| v)
+            } else {
+                rest.split_whitespace().next()
+            };
+            if let Some(uuid) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(uuid.to_string());
+            }
+        }
+        search_from = after_eq;
+    }
+    None
+}
+
 /// Parses `UUID="..."` or `UUID='...'` from BusyBox `blkid <dev>` output
 /// (e.g. `/dev/sda2: UUID="abcd-1234" TYPE="ext4"`), ignoring `PARTUUID=`.
 pub fn parse_busybox_blkid_uuid(output: &str) -> Option<String> {
     for line in output.lines() {
-        let bytes = line.as_bytes();
-        let mut search_from = 0usize;
-        while let Some(rel) = line[search_from..].find("UUID=") {
-            let abs = search_from + rel;
-            let valid_boundary = abs == 0
-                || bytes[abs - 1].is_ascii_whitespace()
-                || bytes[abs - 1] == b':';
-            let after_eq = abs + "UUID=".len();
-            if valid_boundary {
-                let rest = &line[after_eq..];
-                let val = if let Some(quoted) = rest.strip_prefix('"') {
-                    quoted.split_once('"').map(|(v, _)| v)
-                } else if let Some(quoted) = rest.strip_prefix('\'') {
-                    quoted.split_once('\'').map(|(v, _)| v)
-                } else {
-                    rest.split_whitespace().next()
-                };
-                if let Some(uuid) = val.map(str::trim).filter(|s| !s.is_empty()) {
-                    return Some(uuid.to_string());
-                }
-            }
-            search_from = after_eq;
+        if let Some(uuid) = extract_uuid_from_blkid_line(line) {
+            return Some(uuid);
         }
     }
     None
+}
+
+/// Parses `UUID="..."` from BusyBox `blkid` output strictly matching `target_dev` when lines
+/// carry `<device>:` prefixes (some BusyBox `blkid` builds ignore device/flag arguments and dump
+/// every block device on the host; never steal a UUID from an unrelated disk such as a Live USB).
+pub fn parse_busybox_blkid_uuid_for_device(output: &str, target_dev: &str) -> Option<String> {
+    let norm_target = normalize_posix_path(target_dev);
+    let canon_target = Path::new(target_dev)
+        .exists()
+        .then(|| fs::canonicalize(target_dev).ok())
+        .flatten()
+        .map(|p| path_for_mount_match(&p));
+
+    let mut saw_prefixed_line = false;
+    let mut bare_fallback: Option<String> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once(':') {
+            let dev_col = prefix.trim();
+            if dev_col.starts_with('/') && !dev_col.contains(char::is_whitespace) {
+                saw_prefixed_line = true;
+                let norm_col = normalize_posix_path(dev_col);
+                let matches_target = norm_col == norm_target
+                    || canon_target.as_deref() == Some(norm_col.as_str())
+                    || (Path::new(dev_col).exists()
+                        && fs::canonicalize(dev_col)
+                            .ok()
+                            .map(|p| path_for_mount_match(&p))
+                            .is_some_and(|c| {
+                                c == norm_target || canon_target.as_deref() == Some(c.as_str())
+                            }));
+                if matches_target {
+                    if let Some(uuid) = extract_uuid_from_blkid_line(rest) {
+                        return Some(uuid);
+                    }
+                }
+                continue;
+            }
+        }
+        if bare_fallback.is_none() {
+            bare_fallback = extract_uuid_from_blkid_line(trimmed);
+        }
+    }
+
+    if saw_prefixed_line {
+        None
+    } else {
+        bare_fallback
+    }
 }
 
 /// Strips a trailing Btrfs subvolume bracket suffix emitted by `findmnt -no SOURCE`
@@ -923,7 +1192,13 @@ pub fn parse_proc_swaps_devices(proc_swaps: &str) -> Vec<String> {
             continue;
         };
         let filename = unescape_proc_mount_field(raw_filename);
-        if filename.starts_with("/dev/") && !devices.contains(&filename) {
+        // M14b: Skip ephemeral Live ISO swap devices (`/dev/zram*`, `/dev/loop*`) so random
+        // in-memory zram UUIDs are never written into the restored persistent `/etc/fstab`.
+        if filename.starts_with("/dev/")
+            && !filename.starts_with("/dev/zram")
+            && !filename.starts_with("/dev/loop")
+            && !devices.contains(&filename)
+        {
             devices.push(filename);
         }
     }
@@ -981,8 +1256,8 @@ fn strip_partition_suffix(dev: &str) -> Option<String> {
         return None;
     }
 
-    // /dev/mmcblk[0-9]+p[0-9]+, /dev/loop[0-9]+p[0-9]+
-    for prefix in ["mmcblk", "loop"] {
+    // /dev/mmcblk[0-9]+p[0-9]+, /dev/loop[0-9]+p[0-9]+, /dev/md[0-9]+p[0-9]+, /dev/nbd[0-9]+p[0-9]+, /dev/rbd[0-9]+p[0-9]+
+    for prefix in ["mmcblk", "loop", "md", "nbd", "rbd"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             let d1_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
             if d1_len > 0 {
@@ -1036,6 +1311,12 @@ pub(crate) fn resolve_sys_block_slaves_at(sys_block_root: &Path, dev_name: &str)
         }
         let dev_path = format!("/dev/{cur}");
         if let Some(parent) = strip_partition_suffix(&dev_path) {
+            if let Some(parent_name) = parent.strip_prefix("/dev/") {
+                if parent_name.starts_with("md") || parent_name.starts_with("dm-") {
+                    stack.push(parent_name.to_string());
+                    continue;
+                }
+            }
             disks.insert(parent);
             continue;
         }
@@ -1058,8 +1339,41 @@ pub(crate) fn resolve_sys_block_slaves_at(sys_block_root: &Path, dev_name: &str)
     disks.into_iter().collect()
 }
 
+/// Decodes a Linux `st_rdev` value into `(major, minor)` device numbers using the standard Linux
+/// kernel / glibc `gnu_dev_major` / `gnu_dev_minor` bit layout without `unsafe` or `libc` (H4 / L5).
+#[allow(dead_code)]
+fn decode_linux_rdev(rdev: u64) -> (u64, u64) {
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00);
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_sysfs_block_name(dev_path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = fs::metadata(dev_path) {
+        let (major, minor) = decode_linux_rdev(meta.rdev());
+        if major > 0 {
+            let link = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+            if let Ok(canon) = fs::canonicalize(&link) {
+                if let Some(name) = canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    fs::canonicalize(dev_path)
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(ToString::to_string))
+}
+
 /// Resolves all physical whole-disk parent `/dev/...` paths backing `dev` (handling both
-/// direct partitions like `/dev/sda2` and stacked LVM/LUKS/MD devices via `/sys/block/*/slaves`).
+/// direct partitions like `/dev/sda2` and stacked LVM/LUKS/MD devices via `/sys/dev/block` +
+/// `/sys/block/*/slaves`, including Alpine `mdev` `/dev/mapper/*` device nodes) (H4).
 fn resolve_physical_parent_disks(dev: &str) -> Vec<String> {
     let clean = strip_findmnt_subvol_suffix(dev);
     if !clean.starts_with("/dev/") {
@@ -1073,7 +1387,31 @@ fn resolve_physical_parent_disks(dev: &str) -> Vec<String> {
     } else {
         clean.to_string()
     };
+    #[cfg(target_os = "linux")]
+    if let Some(sys_name) = resolve_sysfs_block_name(&resolved) {
+        if sys_name.starts_with("dm-") || sys_name.starts_with("md") {
+            let sys_block = Path::new("/sys/block");
+            if sys_block.join(&sys_name).join("slaves").is_dir() {
+                let from_slaves = resolve_sys_block_slaves_at(sys_block, &sys_name);
+                if !from_slaves.is_empty() {
+                    return from_slaves;
+                }
+            }
+        }
+    }
     if let Some(parent) = strip_partition_suffix(&resolved) {
+        #[cfg(target_os = "linux")]
+        if let Some(parent_name) = parent.strip_prefix("/dev/") {
+            if parent_name.starts_with("md") || parent_name.starts_with("dm-") {
+                let sys_block = Path::new("/sys/block");
+                if sys_block.join(parent_name).join("slaves").is_dir() {
+                    let from_slaves = resolve_sys_block_slaves_at(sys_block, parent_name);
+                    if !from_slaves.is_empty() {
+                        return from_slaves;
+                    }
+                }
+            }
+        }
         return vec![parent];
     }
     #[cfg(target_os = "linux")]
@@ -1103,6 +1441,17 @@ fn parent_disk_from_partition(dev: &str) -> Option<String> {
         clean.to_string()
     };
     strip_partition_suffix(&resolved)
+}
+
+#[cfg(any(test, all(target_os = "linux", not(test))))]
+fn ensure_boot_disk_exists(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!(
+            "invalid --boot-disk '{}': block device does not exist (refusing to write bootloader MBR to a non-existent path)",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Validates that `--boot-disk` specifies a whole-disk block device path under `/dev/`
@@ -1347,18 +1696,119 @@ impl Drop for ChrootMountGuard<'_> {
     }
 }
 
-fn join_snapshot_rel_path(base: &Path, snapshot_posix_path: &str) -> PathBuf {
-    let norm = normalize_posix_path(snapshot_posix_path);
+/// Safely joins an absolute snapshot POSIX path strictly inside `base`, rejecting relative paths
+/// or any `.` / `..` components so snapshot metadata can never escape `base` onto the live host (C2).
+fn join_snapshot_rel_path(base: &Path, snapshot_posix_path: &str) -> Result<PathBuf> {
+    let raw = snapshot_posix_path.trim();
+    if !raw.starts_with('/') {
+        bail!(
+            "snapshot path '{snapshot_posix_path}' must be an absolute POSIX path starting with '/'"
+        );
+    }
+    let norm = normalize_posix_path(raw);
+    if !norm.starts_with('/') {
+        bail!("normalized snapshot path '{norm}' is not absolute");
+    }
     let trimmed = norm.trim_start_matches('/');
     let mut out = base.to_path_buf();
     for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            bail!("unsafe traversal segment '{seg}' in snapshot path '{snapshot_posix_path}'");
+        }
         out.push(seg);
     }
-    out
+    Ok(out)
 }
 
-/// Finds a non-root directory containing BOTH `<dir>/system.json` and `<dir>/manifest.json`.
-fn find_meta_dir_with_markers(paths: &[String]) -> Option<String> {
+/// Resolves an absolute snapshot POSIX path strictly confined inside `root`, remapping any
+/// absolute symlink inside `root` (e.g. `/mnt/target/var/lib/docker -> /data/docker`) back onto
+/// `<root>/data/docker` and rejecting relative symlinks escaping `root` or symlink cycles (C3).
+fn resolve_path_confined_under_root(root: &Path, snapshot_posix_path: &str) -> Result<PathBuf> {
+    let raw = snapshot_posix_path.trim();
+    if !raw.starts_with('/') {
+        bail!(
+            "snapshot path '{snapshot_posix_path}' must be an absolute POSIX path starting with '/'"
+        );
+    }
+    let norm = normalize_posix_path(raw);
+    let mut pending: std::collections::VecDeque<String> = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    let mut resolved_parts: Vec<String> = Vec::new();
+    let mut symlink_hops = 0usize;
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    while let Some(seg) = pending.pop_front() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if resolved_parts.pop().is_none() {
+                bail!(
+                    "symlink or path '{snapshot_posix_path}' escapes restore root '{}'",
+                    root.display()
+                );
+            }
+            continue;
+        }
+        let mut candidate = root.to_path_buf();
+        for p in &resolved_parts {
+            candidate.push(p);
+        }
+        candidate.push(&seg);
+
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "too many symlink levels resolving '{snapshot_posix_path}' under '{}'",
+                        root.display()
+                    );
+                }
+                let link_target = fs::read_link(&candidate).with_context(|| {
+                    format!("failed to read symlink '{}'", candidate.display())
+                })?;
+                let target_str = link_target.to_string_lossy().replace('\\', "/");
+                let mut new_segs: Vec<String> = Vec::new();
+                if target_str.starts_with('/') {
+                    // Confine absolute symlink targets strictly inside `root` (chroot semantics).
+                    resolved_parts.clear();
+                    let norm_target = normalize_posix_path(&target_str);
+                    for s in norm_target
+                        .trim_start_matches('/')
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                    {
+                        new_segs.push(s.to_string());
+                    }
+                } else {
+                    for s in target_str.split('/').filter(|s| !s.is_empty()) {
+                        new_segs.push(s.to_string());
+                    }
+                }
+                for s in new_segs.into_iter().rev() {
+                    pending.push_front(s);
+                }
+                continue;
+            }
+        }
+        resolved_parts.push(seg);
+    }
+
+    let mut final_path = root.to_path_buf();
+    for p in resolved_parts {
+        final_path.push(p);
+    }
+    Ok(final_path)
+}
+
+/// Returns all non-root directories containing BOTH `<dir>/system.json` and `<dir>/manifest.json`,
+/// prioritizing `DEFAULT_META_DIR` first (L3).
+fn find_all_meta_dirs_with_markers(paths: &[String]) -> Vec<String> {
     let mut system_dirs = BTreeSet::new();
     let mut manifest_dirs = BTreeSet::new();
 
@@ -1375,25 +1825,33 @@ fn find_meta_dir_with_markers(paths: &[String]) -> Option<String> {
         }
     }
 
+    let mut out = Vec::new();
     if system_dirs.contains(DEFAULT_META_DIR) && manifest_dirs.contains(DEFAULT_META_DIR) {
-        return Some(DEFAULT_META_DIR.to_string());
+        out.push(DEFAULT_META_DIR.to_string());
     }
+    for dir in system_dirs.intersection(&manifest_dirs) {
+        if dir != DEFAULT_META_DIR {
+            out.push(dir.clone());
+        }
+    }
+    out
+}
 
-    system_dirs
-        .intersection(&manifest_dirs)
-        .next()
-        .cloned()
+#[cfg(test)]
+fn find_meta_dir_with_markers(paths: &[String]) -> Option<String> {
+    find_all_meta_dirs_with_markers(paths).into_iter().next()
 }
 
 /// Returns ONLY the tiny KB-sized metadata files needed for Alpine restore validation and dry-run
-/// preview so multi-GB `volume_archives/` or `db_dumps/` are NEVER extracted into Live ISO RAM `/tmp`.
+/// preview (glob-escaped via `escape_restic_pattern` so paths containing `[`/`*`/`?` match
+/// literally — H7) so multi-GB `volume_archives/` or `db_dumps/` are NEVER extracted into `/tmp`.
 fn alpine_small_metadata_includes(meta_dir: &str) -> Vec<String> {
     let norm = normalize_posix_path(meta_dir);
     let prefix = if norm == "/" { "" } else { norm.as_str() };
     vec![
-        format!("{prefix}/system.json"),
-        format!("{prefix}/manifest.json"),
-        format!("{prefix}/disks.json"),
+        escape_restic_pattern(&format!("{prefix}/system.json")),
+        escape_restic_pattern(&format!("{prefix}/manifest.json")),
+        escape_restic_pattern(&format!("{prefix}/disks.json")),
     ]
 }
 
@@ -1403,8 +1861,12 @@ fn try_restore_and_load_system_info(
     candidate_meta_dir: &str,
     staging: &Path,
 ) -> Result<Option<(SystemInfo, PathBuf, String)>> {
-    let norm_meta = normalize_posix_path(candidate_meta_dir);
-    if norm_meta.is_empty() {
+    let trimmed = candidate_meta_dir.trim();
+    if !trimmed.starts_with('/') {
+        return Ok(None);
+    }
+    let norm_meta = normalize_posix_path(trimmed);
+    if norm_meta.is_empty() || norm_meta == "/" {
         return Ok(None);
     }
     let includes = alpine_small_metadata_includes(&norm_meta);
@@ -1420,26 +1882,45 @@ fn try_restore_and_load_system_info(
         return Ok(None);
     }
 
-    let candidate_dir = join_snapshot_rel_path(staging, &norm_meta);
+    let parse_system_json = |file: &Path| -> Option<SystemInfo> {
+        let raw = fs::read_to_string(file).ok()?;
+        match serde_json::from_str::<SystemInfo>(&raw) {
+            Ok(info) => Some(info),
+            Err(err) => {
+                warn!(
+                    path = %file.display(),
+                    error = %err,
+                    "candidate system.json did not match alpine-vault SystemInfo schema; skipping candidate"
+                );
+                None
+            }
+        }
+    };
+
+    let candidate_dir = join_snapshot_rel_path(staging, &norm_meta)?;
     let candidate_file = candidate_dir.join("system.json");
-    if candidate_file.is_file() {
-        let raw = fs::read_to_string(&candidate_file)
-            .with_context(|| format!("failed to read '{}'", candidate_file.display()))?;
-        let info: SystemInfo = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse '{}'", candidate_file.display()))?;
-        return Ok(Some((info, candidate_dir, norm_meta)));
+    let candidate_manifest = candidate_dir.join("manifest.json");
+    if candidate_file.is_file() && candidate_manifest.is_file() {
+        if let Some(info) = parse_system_json(&candidate_file) {
+            return Ok(Some((info, candidate_dir, norm_meta)));
+        }
     }
     let direct_file = staging.join("system.json");
     if direct_file.is_file() {
-        let raw = fs::read_to_string(&direct_file)
-            .with_context(|| format!("failed to read '{}'", direct_file.display()))?;
-        let info: SystemInfo = serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse '{}'", direct_file.display()))?;
-        return Ok(Some((info, staging.to_path_buf(), norm_meta)));
+        if let Some(info) = parse_system_json(&direct_file) {
+            return Ok(Some((info, staging.to_path_buf(), norm_meta)));
+        }
+    }
+    if candidate_file.is_file() {
+        // Fallback when legacy snapshot only has system.json without manifest.json.
+        if let Some(info) = parse_system_json(&candidate_file) {
+            return Ok(Some((info, candidate_dir, norm_meta)));
+        }
     }
     Ok(None)
 }
 
+#[cfg(test)]
 fn resolve_and_load_system_info(
     repo: &ResticRepo<'_>,
     snapshot: &str,
@@ -1447,43 +1928,77 @@ fn resolve_and_load_system_info(
     meta_dir: &str,
     staging: &Path,
 ) -> Result<(SystemInfo, PathBuf, String)> {
+    resolve_and_load_system_info_with_tag(repo, snapshot, host, meta_dir, staging, None, false)
+}
+
+fn resolve_and_load_system_info_with_tag(
+    repo: &ResticRepo<'_>,
+    snapshot: &str,
+    host: Option<&str>,
+    meta_dir: &str,
+    staging: &Path,
+    cached_meta_dir_tag: Option<&str>,
+    tag_already_resolved: bool,
+) -> Result<(SystemInfo, PathBuf, String)> {
     let mut tried = BTreeSet::new();
-
-    // 1. Explicit meta_dir
     let trimmed_meta = meta_dir.trim();
-    if !trimmed_meta.is_empty() {
-        let norm = normalize_posix_path(trimmed_meta);
+    let explicit_norm = (!trimmed_meta.is_empty() && trimmed_meta.starts_with('/'))
+        .then(|| normalize_posix_path(trimmed_meta));
+    let is_custom_explicit = explicit_norm
+        .as_deref()
+        .is_some_and(|p| p != DEFAULT_META_DIR);
+
+    // 1. Custom explicit --meta-dir (overrides tag & default)
+    if is_custom_explicit {
+        if let Some(ref norm) = explicit_norm {
+            if tried.insert(norm.clone()) {
+                if let Some(found) = try_restore_and_load_system_info(repo, snapshot, norm, staging)?
+                {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+
+    // 2. O(1) snapshot tag `meta_dir:<path>` — reuses tag from initial snapshot resolution when
+    //    available (L4) and is checked BEFORE default `/var/backups/alpine-vault/meta`.
+    let tagged_meta = if tag_already_resolved {
+        cached_meta_dir_tag.map(ToString::to_string)
+    } else {
+        repo.snapshot_meta_dir_tag_checked(snapshot, host)?
+    };
+    if let Some(tagged_meta) = tagged_meta {
+        if tagged_meta.trim().starts_with('/') {
+            let norm = normalize_posix_path(&tagged_meta);
+            if tried.insert(norm.clone()) {
+                if let Some(found) =
+                    try_restore_and_load_system_info(repo, snapshot, &norm, staging)?
+                {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+
+    // 3. Default meta_dir (when not already tried above)
+    if let Some(ref norm) = explicit_norm {
         if tried.insert(norm.clone()) {
-            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
+            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, norm, staging)? {
                 return Ok(found);
             }
         }
     }
 
-    // 2. O(1) snapshot tag `meta_dir:<path>`
-    if let Some(tagged_meta) = repo.snapshot_meta_dir_tag(snapshot, host) {
-        let norm = normalize_posix_path(&tagged_meta);
-        if tried.insert(norm.clone()) {
-            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
-                return Ok(found);
-            }
-        }
-    }
-
-    // 3. Fast `restic find` for manifest.json + system.json
+    // 4. Single multi-pattern `restic find` for manifest.json + system.json (L3), iterating ALL
+    //    candidate intersection directories if an unrelated project dir happens to contain both files.
     let mut found_paths = Vec::new();
-    match repo.find_paths(snapshot, "manifest.json") {
-        Ok(manifest_matches) => found_paths.extend(manifest_matches),
+    match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
+        Ok(matches) => found_paths.extend(matches),
         Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
         Err(_) => {}
     }
-    match repo.find_paths(snapshot, "system.json") {
-        Ok(system_matches) => found_paths.extend(system_matches),
-        Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
-        Err(_) => {}
-    }
-    if let Some(discovered_via_find) = find_meta_dir_with_markers(&found_paths) {
-        let norm = normalize_posix_path(&discovered_via_find);
+    for candidate in find_all_meta_dirs_with_markers(&found_paths) {
+        let norm = normalize_posix_path(&candidate);
         if tried.insert(norm.clone()) {
             if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
                 return Ok(found);
@@ -1491,36 +2006,23 @@ fn resolve_and_load_system_info(
         }
     }
 
-    // 4. Final fallback: O(1) streaming `restic ls` filtered to metadata marker suffixes
+    // 5. Final fallback: O(1) streaming `restic ls` filtered to metadata marker suffixes
     let paths = repo
         .ls_meta_marker_paths(snapshot)
         .context("failed to list snapshot paths while searching for alpine-vault metadata")?;
-    let Some(discovered_meta_dir) = find_meta_dir_with_markers(&paths) else {
-        bail!(
-            "could not find a metadata directory containing both `system.json` and `manifest.json` \
-             in snapshot '{snapshot}' (checked meta_dir '{meta_dir}', snapshot tags, `restic find`, and `restic ls`)"
-        );
-    };
+    for candidate in find_all_meta_dirs_with_markers(&paths) {
+        let norm = normalize_posix_path(&candidate);
+        if tried.insert(norm.clone()) {
+            if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
+                return Ok(found);
+            }
+        }
+    }
 
-    let discovered_includes = alpine_small_metadata_includes(&discovered_meta_dir);
-    repo.restore(snapshot, staging, &discovered_includes)
-        .with_context(|| {
-            format!(
-                "failed to restore small metadata files from discovered directory '{discovered_meta_dir}' in snapshot '{snapshot}'"
-            )
-        })?;
-
-    let extracted_dir = join_snapshot_rel_path(staging, &discovered_meta_dir);
-    let extracted_file = extracted_dir.join("system.json");
-    let raw = fs::read_to_string(&extracted_file).with_context(|| {
-        format!(
-            "failed to read extracted system metadata '{}'",
-            extracted_file.display()
-        )
-    })?;
-    let info: SystemInfo = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse '{}'", extracted_file.display()))?;
-    Ok((info, extracted_dir, discovered_meta_dir))
+    bail!(
+        "could not find a metadata directory containing both `system.json` and `manifest.json` \
+         in snapshot '{snapshot}' (checked meta_dir '{meta_dir}', snapshot tags, `restic find`, and `restic ls`)"
+    )
 }
 
 fn resolve_device_uuid_via_blkid(runner: &dyn CommandRunner, dev: &str) -> Option<String> {
@@ -1543,7 +2045,7 @@ fn resolve_device_uuid_via_blkid(runner: &dyn CommandRunner, dev: &str) -> Optio
             } else if !trimmed.contains('=') && !trimmed.contains(char::is_whitespace) {
                 Some(trimmed.to_string())
             } else {
-                parse_busybox_blkid_uuid(trimmed)
+                parse_busybox_blkid_uuid_for_device(trimmed, clean_dev)
             }
         });
 
@@ -1552,7 +2054,7 @@ fn resolve_device_uuid_via_blkid(runner: &dyn CommandRunner, dev: &str) -> Optio
             .run(&CommandSpec::new("blkid").arg(clean_dev).timeout_secs(30))
             .ok()
             .filter(|blk| blk.success())
-            .and_then(|blk| parse_busybox_blkid_uuid(&blk.stdout))
+            .and_then(|blk| parse_busybox_blkid_uuid_for_device(&blk.stdout, clean_dev))
     })
 }
 
@@ -1742,20 +2244,59 @@ fn is_target_active_mountpoint(
         .unwrap_or(false)
 }
 
+fn compare_kernel_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut parts_a = a.split(['.', '-', '_']);
+    let mut parts_b = b.split(['.', '-', '_']);
+    loop {
+        match (parts_a.next(), parts_b.next()) {
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    _ => pa.cmp(pb),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (None, None) => return a.cmp(b),
+        }
+    }
+}
+
 fn enumerate_installed_kernel_versions(target: &Path) -> Vec<String> {
     let modules_dir = target.join("lib").join("modules");
-    let mut versions = BTreeSet::new();
+    let mut valid_versions = Vec::new();
+    let mut fallback_versions = Vec::new();
     if let Ok(entries) = fs::read_dir(&modules_dir) {
         for entry in entries.flatten() {
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.is_empty() && !name.starts_with('.') {
-                    versions.insert(name);
+                    let entry_path = entry.path();
+                    // H5: Prefer directories containing actual kernel modules (`kernel/` or
+                    // `modules.dep`) so stale empty directories from old kernels never break
+                    // `mkinitfs`; fall back to all non-hidden subdirs if none have markers.
+                    if entry_path.join("kernel").is_dir() || entry_path.join("modules.dep").is_file()
+                    {
+                        valid_versions.push(name);
+                    } else {
+                        fallback_versions.push(name);
+                    }
                 }
             }
         }
     }
-    versions.into_iter().collect()
+    let mut versions = if !valid_versions.is_empty() {
+        valid_versions
+    } else {
+        fallback_versions
+    };
+    // H5: Sort numerically so the newest kernel runs `mkinitfs` last (writing the newest initramfs).
+    versions.sort_by(|a, b| compare_kernel_versions(a, b));
+    versions.dedup();
+    versions
 }
 
 fn run_checked_chroot(runner: &dyn CommandRunner, target: &Path, args: &[&str]) -> Result<()> {
@@ -1823,10 +2364,12 @@ fn detect_bootloader_choice(
         .map(|b| b.kind.to_ascii_lowercase())
         .unwrap_or_default();
 
-    if opts.efi_dir.is_some() && kind_hint == "extlinux" {
+    // M6: Reject BIOS-only extlinux whenever UEFI firmware is active (whether detected via
+    // `--efi-dir`, mounted `/boot/efi`, snapshot metadata, or `/sys/firmware/efi`).
+    if is_uefi && kind_hint == "extlinux" {
         bail!(
-            "--efi-dir was specified, but snapshot metadata indicates BIOS-only 'extlinux' bootloader; \
-             extlinux cannot be installed onto a UEFI EFI System Partition (omit --efi-dir and pass --boot-disk, \
+            "UEFI firmware or EFI System Partition was detected, but snapshot metadata indicates BIOS-only 'extlinux' bootloader; \
+             extlinux cannot be installed onto a UEFI EFI System Partition (boot in BIOS mode, omit --efi-dir and unmount /boot/efi, \
              or use --skip-bootloader to migrate to UEFI GRUB manually)"
         );
     }
@@ -1967,6 +2510,54 @@ fn filter_available_mkinitfs_features(
     (available, warnings)
 }
 
+/// Inspects Linux `/sys/block/<dev>/dm/uuid` and recursively traverses `<dev>/slaves/*`
+/// to reliably detect `lvm` (`LVM-*`), `cryptsetup` (`CRYPT-*`), and `raid` (`md*` including
+/// partitioned `md*p*` slaves) even when `/` is mounted via `/dev/<vg>/<lv>`, `/dev/dm-*`,
+/// or `/dev/md*` layered with LUKS/LVM (H14b).
+#[cfg(any(test, target_os = "linux"))]
+fn infer_dm_features_from_sys_block(sys_block_root: &Path, root_dev_name: &str) -> Vec<&'static str> {
+    let mut features: Vec<&'static str> = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_dev_name.to_string()];
+
+    while let Some(raw_cur) = stack.pop() {
+        let cur = if let Some(parent) = strip_partition_suffix(&format!("/dev/{raw_cur}")) {
+            parent
+                .strip_prefix("/dev/")
+                .unwrap_or(&raw_cur)
+                .to_string()
+        } else {
+            raw_cur
+        };
+        if cur.is_empty() || !visited.insert(cur.clone()) {
+            continue;
+        }
+        if cur.starts_with("md") {
+            push_unique_feature(&mut features, "raid");
+        }
+        let dev_dir = sys_block_root.join(&cur);
+        if let Ok(dm_uuid) = fs::read_to_string(dev_dir.join("dm").join("uuid")) {
+            let upper = dm_uuid.trim().to_ascii_uppercase();
+            if upper.starts_with("LVM-") {
+                push_unique_feature(&mut features, "lvm");
+            } else if upper.starts_with("CRYPT-") {
+                push_unique_feature(&mut features, "cryptsetup");
+            }
+        }
+        if let Ok(rd) = fs::read_dir(dev_dir.join("slaves")) {
+            for entry in rd.flatten() {
+                let slave = entry.file_name().to_string_lossy().into_owned();
+                if slave.starts_with("dm-") || slave.starts_with("md") {
+                    stack.push(slave);
+                }
+            }
+        }
+    }
+
+    features
+}
+
+#[cfg(test)]
 fn infer_mkinitfs_features(
     mount_sources: &HashMap<String, String>,
     mount_fstypes: &HashMap<String, String>,
@@ -1975,10 +2566,30 @@ fn infer_mkinitfs_features(
     boot_configs: &[&str],
     has_etc_lvm: bool,
 ) -> Vec<&'static str> {
+    infer_mkinitfs_features_with_dm(
+        mount_sources,
+        mount_fstypes,
+        sys_block_names,
+        crypttab_content,
+        boot_configs,
+        has_etc_lvm,
+        &[],
+    )
+}
+
+fn infer_mkinitfs_features_with_dm(
+    mount_sources: &HashMap<String, String>,
+    mount_fstypes: &HashMap<String, String>,
+    sys_block_names: &[String],
+    crypttab_content: Option<&str>,
+    boot_configs: &[&str],
+    has_etc_lvm: bool,
+    dm_sysfs_features: &[&'static str],
+) -> Vec<&'static str> {
     let mut required_features: Vec<&'static str> = Vec::new();
 
     // Physical storage bus features: scan ALL mount sources AND /sys/block entries independently
-    // so logical layers (/dev/mapper/*, /dev/md*) never mask underlying nvme/virtio/mmc/scsi/ata buses.
+    // so logical layers (/dev/mapper/*, /dev/md*, /dev/<vg>/<lv>, /dev/dm-*) never mask underlying buses.
     for dev in mount_sources.values() {
         for &bus in detect_bus_features_for_block_name(dev) {
             push_unique_feature(&mut required_features, bus);
@@ -1988,6 +2599,11 @@ fn infer_mkinitfs_features(
         for &bus in detect_bus_features_for_block_name(blk_name) {
             push_unique_feature(&mut required_features, bus);
         }
+    }
+
+    // Authoritative device-mapper sysfs features (`LVM-*` / `CRYPT-*` across stacked dm slaves).
+    for &feat in dm_sysfs_features {
+        push_unique_feature(&mut required_features, feat);
     }
 
     // Logical storage stack features (independent of physical bus detection).
@@ -2073,7 +2689,9 @@ fn update_default_grub_for_target(
     resume_uuid: Option<&str>,
     fstab_notes: &mut Vec<String>,
 ) -> Result<()> {
-    let default_grub_path = target.join("etc").join("default").join("grub");
+    // H3: Confine `/etc/default/grub` resolution inside `target` so absolute symlinks in a
+    // snapshot never read or modify the Live ISO host's `/etc/default/grub`.
+    let default_grub_path = resolve_path_confined_under_root(target, "/etc/default/grub")?;
     if !default_grub_path.is_file() {
         return Ok(());
     }
@@ -2152,13 +2770,19 @@ fn resolve_path_mount_source(runner: &dyn CommandRunner, path: &str) -> Option<S
     ) {
         if out.success() {
             let src = strip_findmnt_subvol_suffix(out.stdout.trim());
+            // M3: If `findmnt` succeeded and reported a non-block source (e.g. tmpfs/fuse/nfs),
+            // return `None` immediately instead of falling through to `/proc/mounts` and matching
+            // an unrelated ancestor `/dev/*` mount!
             if src.starts_with("/dev/") {
                 return Some(src.to_string());
             }
+            return None;
         }
     }
     if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
         let norm_path = normalize_posix_path(&resolved);
+        // M3: Find the longest matching mountpoint across ALL mounts (including tmpfs/fuse/nfs)
+        // first, then return `Some(dev)` only if THAT deepest mount is a `/dev/*` block device.
         let mut best: Option<(usize, String)> = None;
         for line in proc_mounts.lines() {
             let mut parts = line.split_whitespace();
@@ -2169,19 +2793,18 @@ fn resolve_path_mount_source(runner: &dyn CommandRunner, path: &str) -> Option<S
                 continue;
             };
             let dev = unescape_proc_mount_field(raw_dev);
-            if !dev.starts_with("/dev/") {
-                continue;
-            }
             let mp = normalize_posix_path(&unescape_proc_mount_field(raw_mp));
             if path_is_same_or_under(&norm_path, &mp) {
                 let len = mp.len();
-                if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
                     best = Some((len, dev));
                 }
             }
         }
         if let Some((_, dev)) = best {
-            return Some(dev);
+            if dev.starts_with("/dev/") {
+                return Some(dev);
+            }
         }
     }
     None
@@ -2281,7 +2904,7 @@ fn restore_docker_volume_archives(
     cleanup_archives: bool,
     fstab_notes: &mut Vec<String>,
 ) -> Result<()> {
-    let target_meta_dir = join_snapshot_rel_path(canonical_target, meta_dir_posix);
+    let target_meta_dir = resolve_path_confined_under_root(canonical_target, meta_dir_posix)?;
     let manifest_path = target_meta_dir.join("manifest.json");
     if !manifest_path.is_file() {
         return Ok(());
@@ -2303,7 +2926,18 @@ fn restore_docker_volume_archives(
         return Ok(());
     }
 
-    let archives_dir = target_meta_dir.join("docker").join("volume_archives");
+    // C1: Resolve the full `{meta_dir}/docker/volume_archives` path confined under `canonical_target`
+    // so symlinks at `docker` or `volume_archives` cannot escape into the Live ISO host filesystem.
+    let norm_meta = normalize_posix_path(meta_dir_posix);
+    let meta_prefix = if norm_meta == "/" {
+        ""
+    } else {
+        norm_meta.as_str()
+    };
+    let archives_dir = resolve_path_confined_under_root(
+        canonical_target,
+        &format!("{meta_prefix}/docker/volume_archives"),
+    )?;
     if !archives_dir.is_dir() {
         return Ok(());
     }
@@ -2313,6 +2947,12 @@ fn restore_docker_volume_archives(
         if trimmed.is_empty() {
             "/var/lib/docker".to_string()
         } else {
+            if !trimmed.starts_with('/') {
+                bail!(
+                    "manifest docker_root_dir '{}' must be an absolute path starting with '/'",
+                    trimmed
+                );
+            }
             let n = normalize_posix_path(trimmed);
             if n.is_empty() {
                 "/var/lib/docker".to_string()
@@ -2339,19 +2979,42 @@ fn restore_docker_volume_archives(
             continue;
         }
 
-        let vol_root = join_snapshot_rel_path(canonical_target, &docker_root)
-            .join("volumes")
-            .join(vol);
-        let data_dir = vol_root.join("_data");
+        // C1: Resolve the FULL `{docker_root}/volumes/{vol}` path confined inside
+        // `canonical_target` so a symlink at `volumes` or `volumes/<vol>` (or `_data`) cannot
+        // escape `canonical_target` into the Live ISO host filesystem.
+        let vol_root = resolve_path_confined_under_root(
+            canonical_target,
+            &format!("{docker_root_prefix}/volumes/{vol}"),
+        )?;
+        let data_dir = resolve_path_confined_under_root(
+            canonical_target,
+            &format!("{docker_root_prefix}/volumes/{vol}/_data"),
+        )?;
         if !is_dir_missing_or_empty(&data_dir) {
             continue;
         }
 
-        // Extract into a sibling staging directory and atomically rename into `_data` only
-        // after `tar` succeeds, so a mid-extraction failure or interrupt never leaves a
-        // half-extracted `_data` that would be silently skipped on retry.
-        let staging_dir = vol_root.join("_data.alpine-vault-extract");
-        if staging_dir.exists() {
+        // L1: Place staging dir inside `data_dir.parent()` (not `vol_root`) so that if `_data`
+        // is a confined symlink pointing onto a separately mounted partition under `canonical_target`,
+        // `staging_dir` and `data_dir` live on the same filesystem and `fs::rename` never hits EXDEV.
+        let staging_parent = data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&vol_root);
+        let staging_name = data_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|n| format!(".{n}.alpine-vault-extract"))
+            .unwrap_or_else(|| "_data.alpine-vault-extract".to_string());
+        let staging_dir = staging_parent.join(staging_name);
+        if let Ok(sym) = fs::symlink_metadata(&staging_dir) {
+            if sym.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symbolic link staging directory '{}' while restoring Docker volume '{vol}'",
+                    staging_dir.display()
+                );
+            }
             fs::remove_dir_all(&staging_dir).with_context(|| {
                 format!(
                     "failed to clean stale staging directory '{}' for Docker volume '{vol}'",
@@ -2440,13 +3103,24 @@ fn restore_docker_volume_archives(
             }
         }
 
-        if data_dir.exists() {
-            fs::remove_dir(&data_dir).with_context(|| {
-                format!(
-                    "failed to replace empty Docker volume data directory '{}' for volume '{vol}'",
-                    data_dir.display()
-                )
-            })?;
+        // C3: Inspect `data_dir` via `symlink_metadata` so a dangling symlink at `_data` is removed
+        // cleanly instead of failing `fs::rename` with ENOTDIR.
+        if let Ok(existing_meta) = fs::symlink_metadata(&data_dir) {
+            if existing_meta.file_type().is_symlink() {
+                fs::remove_file(&data_dir).with_context(|| {
+                    format!(
+                        "failed to remove stale symlink '{}' for Docker volume '{vol}'",
+                        data_dir.display()
+                    )
+                })?;
+            } else if existing_meta.is_dir() {
+                fs::remove_dir(&data_dir).with_context(|| {
+                    format!(
+                        "failed to replace empty Docker volume data directory '{}' for volume '{vol}'",
+                        data_dir.display()
+                    )
+                })?;
+            }
         }
         fs::rename(&staging_dir, &data_dir).with_context(|| {
             format!(
@@ -2502,11 +3176,50 @@ impl Drop for TempDirCleanupGuard {
     }
 }
 
+/// Validates that `--target` is NOT the live root filesystem (`/`) or a live system/virtual
+/// directory (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/boot`, `/usr`, `/bin`, `/sbin`, `/lib`, `/var`).
+pub fn validate_restore_target_path(target: &Path) -> Result<()> {
+    let norm = path_for_mount_match(target);
+    if norm.is_empty() || norm == "/" {
+        bail!(
+            "refusing to restore onto live root filesystem '/'; mount the target disk at a dedicated mountpoint such as '/mnt/target'"
+        );
+    }
+    for virtual_root in ["/proc", "/sys", "/dev", "/run"] {
+        if path_is_same_or_under(&norm, virtual_root) {
+            bail!(
+                "refusing to restore onto virtual system path '{}' (under '{virtual_root}'); mount the target disk at a dedicated mountpoint such as '/mnt/target'",
+                target.display()
+            );
+        }
+    }
+    if matches!(
+        norm.as_str(),
+        "/boot" | "/etc" | "/usr" | "/bin" | "/sbin" | "/lib" | "/lib64" | "/var"
+    ) {
+        bail!(
+            "refusing to restore onto live system directory '{}'; mount the target disk at a dedicated mountpoint such as '/mnt/target'",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
 /// Performs a 1:1 full-disk Alpine Linux restore into a mounted target root filesystem,
 /// rewriting `/etc/fstab` UUIDs and repairing `mkinitfs` + GRUB/extlinux inside chroot.
 pub fn run_restore_alpine(
     runner: &dyn CommandRunner,
     opts: &AlpineRestoreOptions,
+) -> Result<AlpineRestoreSummary> {
+    run_restore_alpine_with_tuning(runner, opts, &ResticRuntimeTuning::default())
+}
+
+/// Same as [`run_restore_alpine`], forwarding Go runtime tuning (`GOGC`, `GOMEMLIMIT`,
+/// `GOMAXPROCS`) to `restic` so low-RAM Alpine Live ISO rescues avoid OOM.
+pub fn run_restore_alpine_with_tuning(
+    runner: &dyn CommandRunner,
+    opts: &AlpineRestoreOptions,
+    tuning: &ResticRuntimeTuning,
 ) -> Result<AlpineRestoreSummary> {
     let _ = crate::lock::ShutdownFlag::install_signal_handler();
 
@@ -2516,6 +3229,7 @@ pub fn run_restore_alpine(
              SUID bits, and install bootloaders"
         );
     }
+    validate_restore_target_path(&opts.target)?;
     if !opts.target.exists() || !opts.target.is_dir() {
         bail!(
             "restore target '{}' does not exist or is not a directory",
@@ -2525,6 +3239,10 @@ pub fn run_restore_alpine(
     let canonical_boot_disk: Option<String> = if let Some(ref boot_disk) = opts.boot_disk {
         validate_boot_disk_path(boot_disk)?;
         let boot_disk_trimmed = boot_disk.trim();
+        #[cfg(all(target_os = "linux", not(test)))]
+        if !opts.dry_run {
+            ensure_boot_disk_exists(Path::new(boot_disk_trimmed))?;
+        }
         let canon_boot_str = if !opts.dry_run && Path::new(boot_disk_trimmed).exists() {
             let canon_path = fs::canonicalize(boot_disk_trimmed).with_context(|| {
                 format!(
@@ -2592,12 +3310,7 @@ pub fn run_restore_alpine(
     } else {
         None
     };
-    if !Path::new(&opts.password_file).exists() {
-        bail!(
-            "Restic password file '{}' does not exist",
-            opts.password_file
-        );
-    }
+    crate::config::validate_restore_password_file(&opts.password_file)?;
     if !runner.which("restic") {
         bail!("restic binary not found in PATH");
     }
@@ -2608,6 +3321,7 @@ pub fn run_restore_alpine(
             opts.target.display()
         )
     })?;
+    validate_restore_target_path(&canonical_target)?;
 
     // Verify mountpoint and root filesystem UUID BEFORE Stage 0 metadata loading so we can
     // place Restic's cache on the mounted target disk (or use `--no-cache` for `--dry-run`)
@@ -2681,7 +3395,8 @@ pub fn run_restore_alpine(
             None,
             ResticRepo::new(runner, &opts.repo, &opts.password_file, None)
                 .with_no_cache(true)
-                .with_no_lock(true),
+                .with_no_lock(true)
+                .with_tuning(tuning),
         )
     } else {
         let disk_cache_dir = canonical_target.join(".alpine-vault-restic-cache");
@@ -2698,21 +3413,34 @@ pub fn run_restore_alpine(
             &opts.password_file,
             Some(disk_cache_dir.to_string_lossy().into_owned()),
         )
-        .with_no_lock(true);
+        .with_no_lock(true)
+        .with_tuning(tuning);
         (Some(guard), repo)
     };
 
-    let effective_snapshot = repo.resolve_snapshot_id(&opts.snapshot, opts.host.as_deref())?;
+    // L4: When resolving `"latest"`, capture the matched SnapshotInfo in one `restic snapshots`
+    // call so `meta_dir:` tag discovery reuses it without a second `restic snapshots --json` call.
+    let (effective_snapshot, cached_meta_dir_tag, tag_already_resolved) =
+        if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
+            let (id, info) = repo.resolve_snapshot_info(&opts.snapshot, opts.host.as_deref())?;
+            let tag = info.as_ref().and_then(snapshot_info_meta_dir_tag);
+            (id, tag, true)
+        } else {
+            (opts.snapshot.trim().to_string(), None, false)
+        };
 
     let meta_staging =
         tempfile::tempdir().context("failed to create temporary metadata staging directory")?;
-    let (system_info, extracted_meta_dir, resolved_meta_dir) = resolve_and_load_system_info(
-        &repo,
-        &effective_snapshot,
-        opts.host.as_deref(),
-        &opts.meta_dir,
-        meta_staging.path(),
-    )?;
+    let (system_info, extracted_meta_dir, resolved_meta_dir) =
+        resolve_and_load_system_info_with_tag(
+            &repo,
+            &effective_snapshot,
+            opts.host.as_deref(),
+            &opts.meta_dir,
+            meta_staging.path(),
+            cached_meta_dir_tag.as_deref(),
+            tag_already_resolved,
+        )?;
 
     if system_info.source_os != TargetOs::Alpine {
         bail!(
@@ -2860,32 +3588,45 @@ pub fn run_restore_alpine(
         .context("failed to restore root filesystem from Restic snapshot")?;
     drop(_cache_guard);
 
-    // Recreate excluded virtual/runtime mountpoint directories.
+    // Recreate excluded virtual/runtime mountpoint directories with explicit standard permissions
+    // so a restrictive rescue-shell umask (e.g. `umask 077`) never leaves `/mnt` or `/proc` 0700.
+    // H3: Refuse symlinks at top-level virtual mountpoints so a tampered snapshot (`/tmp -> /etc`)
+    // cannot trick root `restore-alpine` into chmodding Live ISO host directories outside `--target`.
     for rel in ["proc", "sys", "dev", "run", "tmp", "mnt", "media"] {
         let dir = canonical_target.join(rel);
+        if let Ok(sym) = fs::symlink_metadata(&dir) {
+            if sym.file_type().is_symlink() {
+                bail!(
+                    "refusing to prepare virtual mountpoint '{}' because restored path is a symbolic link",
+                    dir.display()
+                );
+            }
+        }
         fs::create_dir_all(&dir).with_context(|| {
             format!(
                 "failed to create virtual mountpoint directory '{}'",
                 dir.display()
             )
         })?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp_dir = canonical_target.join("tmp");
-        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o1777)).with_context(|| {
-            format!(
-                "failed to set 01777 permissions on '{}'",
-                tmp_dir.display()
-            )
-        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if rel == "tmp" { 0o1777 } else { 0o755 };
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).with_context(|| {
+                format!(
+                    "failed to set {mode:04o} permissions on '{}'",
+                    dir.display()
+                )
+            })?;
+        }
     }
 
-    // Back up and rewrite /etc/fstab with target partition UUIDs and fstypes.
-    let fstab_path = canonical_target.join("etc").join("fstab");
+    // H3: Confine `/etc/fstab` and `/etc/fstab.alpine-vault.bak` resolution inside `canonical_target`
+    // so legitimate absolute symlinks resolve inside target and malicious symlinks cannot escape.
+    let fstab_path = resolve_path_confined_under_root(&canonical_target, "/etc/fstab")?;
     let mut fstab_notes = if fstab_path.is_file() {
-        let backup_path = canonical_target.join("etc").join("fstab.alpine-vault.bak");
+        let backup_path =
+            resolve_path_confined_under_root(&canonical_target, "/etc/fstab.alpine-vault.bak")?;
         fs::copy(&fstab_path, &backup_path).with_context(|| {
             format!(
                 "failed to back up '{}' to '{}'",
@@ -2923,10 +3664,19 @@ pub fn run_restore_alpine(
         &mut fstab_notes,
     )?;
     if opts.cleanup_archives {
-        let archives_dir = join_snapshot_rel_path(&canonical_target, &resolved_meta_dir)
-            .join("docker")
-            .join("volume_archives");
-        if archives_dir.is_dir() {
+        // C1: Confine the full `{meta_dir}/docker/volume_archives` path under `canonical_target`
+        // so symlinks at `docker` or `volume_archives` can never delete directories outside target.
+        let meta_prefix = if resolved_meta_dir == "/" {
+            ""
+        } else {
+            resolved_meta_dir.trim_end_matches('/')
+        };
+        let archives_dir = resolve_path_confined_under_root(
+            &canonical_target,
+            &format!("{meta_prefix}/docker/volume_archives"),
+        )?;
+        if fs::symlink_metadata(&archives_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
             fs::remove_dir_all(&archives_dir).with_context(|| {
                 format!(
                     "failed to remove restored Docker volume archives directory '{}'",
@@ -2987,10 +3737,10 @@ pub fn run_restore_alpine(
 
         // Ensure `/etc/mkinitfs/mkinitfs.conf` includes required storage & filesystem features
         // for the restored target hardware (e.g. NVMe/virtio/mmc/scsi/ata + lvm/raid/cryptsetup + root fs).
-        let mkinitfs_conf_path = canonical_target
-            .join("etc")
-            .join("mkinitfs")
-            .join("mkinitfs.conf");
+        // H3: Confine `/etc/mkinitfs/mkinitfs.conf`, `/etc/crypttab`, and boot configs inside
+        // `canonical_target` so absolute symlinks never touch the Live ISO host filesystem.
+        let mkinitfs_conf_path =
+            resolve_path_confined_under_root(&canonical_target, "/etc/mkinitfs/mkinitfs.conf")?;
         if mkinitfs_conf_path.is_file() {
             let sys_block_names: Vec<String> = {
                 #[cfg(target_os = "linux")]
@@ -3010,25 +3760,52 @@ pub fn run_restore_alpine(
                 }
             };
             let crypttab_content =
-                fs::read_to_string(canonical_target.join("etc").join("crypttab")).ok();
+                resolve_path_confined_under_root(&canonical_target, "/etc/crypttab")
+                    .ok()
+                    .and_then(|p| fs::read_to_string(p).ok());
             let boot_config_strings: Vec<String> = [
-                canonical_target.join("etc").join("default").join("grub"),
-                canonical_target.join("etc").join("update-extlinux.conf"),
-                canonical_target.join("boot").join("extlinux.conf"),
+                "/etc/default/grub",
+                "/etc/update-extlinux.conf",
+                "/boot/extlinux.conf",
             ]
             .into_iter()
+            .filter_map(|rel| resolve_path_confined_under_root(&canonical_target, rel).ok())
             .filter_map(|p| fs::read_to_string(p).ok())
             .collect();
             let boot_config_refs: Vec<&str> =
                 boot_config_strings.iter().map(String::as_str).collect();
-            let has_etc_lvm = canonical_target.join("etc").join("lvm").is_dir();
-            let required_features = infer_mkinitfs_features(
+            let has_etc_lvm = resolve_path_confined_under_root(&canonical_target, "/etc/lvm")
+                .is_ok_and(|p| p.is_dir());
+            let dm_sysfs_features: Vec<&'static str> = {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut feats = Vec::new();
+                    if let Some(root_dev_raw) = mount_sources.get("/") {
+                        let clean_root = strip_findmnt_subvol_suffix(root_dev_raw);
+                        // H4: Resolve via `/sys/dev/block/<major>:<minor>` first so Alpine `mdev`
+                        // `/dev/mapper/*` device nodes (non-symlinks) map to `dm-N`/`mdN`.
+                        if let Some(base) = resolve_sysfs_block_name(clean_root) {
+                            if base.starts_with("dm-") || base.starts_with("md") {
+                                feats =
+                                    infer_dm_features_from_sys_block(Path::new("/sys/block"), &base);
+                            }
+                        }
+                    }
+                    feats
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Vec::new()
+                }
+            };
+            let required_features = infer_mkinitfs_features_with_dm(
                 &mount_sources,
                 &mount_fstypes,
                 &sys_block_names,
                 crypttab_content.as_deref(),
                 &boot_config_refs,
                 has_etc_lvm,
+                &dm_sysfs_features,
             );
             if !required_features.is_empty() {
                 let original_conf = fs::read_to_string(&mkinitfs_conf_path).with_context(|| {
@@ -3198,10 +3975,15 @@ pub fn run_restore_alpine(
                     &mount_fstypes,
                     &mut fstab_notes,
                 );
-                let update_extlinux_conf = canonical_target
-                    .join("etc")
-                    .join("update-extlinux.conf");
-                let extlinux_conf = canonical_target.join("boot").join("extlinux.conf");
+                // H3: Confine `/etc/update-extlinux.conf` and `/boot/extlinux.conf` inside
+                // `canonical_target` so absolute symlinks (e.g. `/boot/extlinux.conf ->
+                // /boot/syslinux/extlinux.conf`) rewrite the target system instead of the Live ISO.
+                let update_extlinux_conf = resolve_path_confined_under_root(
+                    &canonical_target,
+                    "/etc/update-extlinux.conf",
+                )?;
+                let extlinux_conf =
+                    resolve_path_confined_under_root(&canonical_target, "/boot/extlinux.conf")?;
                 let root_fstype = mount_fstypes.get("/").map(String::as_str);
 
                 if let Some(root_uuid) = mount_uuids.get("/") {
@@ -3271,10 +4053,6 @@ pub fn run_restore_alpine(
 
                 run_checked_chroot(runner, &canonical_target, &["extlinux", "--install", "/boot"])?;
 
-                let syslinux_dir = canonical_target
-                    .join("usr")
-                    .join("share")
-                    .join("syslinux");
                 let boot_disk_opt = canonical_boot_disk
                     .as_deref()
                     .or_else(|| opts.boot_disk.as_deref().map(str::trim))
@@ -3299,13 +4077,19 @@ pub fn run_restore_alpine(
                         // LBA1/4Kn `"EFI PART"` magic inspection for anything other than exact tokens.
                         _ => detect_gpt_magic(Path::new(boot_disk)).unwrap_or(false),
                     };
-                    let mbr_bin = if is_gpt {
-                        syslinux_dir.join("gptmbr.bin")
+                    // Round-7 L5: Confine syslinux `gptmbr.bin`/`mbr.bin` resolution inside
+                    // `canonical_target` so absolute symlinks resolve inside target instead of
+                    // reading from (or missing on) the Live ISO host.
+                    let mbr_rel = if is_gpt {
+                        "/usr/share/syslinux/gptmbr.bin"
                     } else {
-                        syslinux_dir.join("mbr.bin")
+                        "/usr/share/syslinux/mbr.bin"
                     };
+                    let mbr_bin = resolve_path_confined_under_root(&canonical_target, mbr_rel)?;
 
-                    if mbr_bin.is_file() {
+                    if fs::symlink_metadata(&mbr_bin)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    {
                         let if_arg = format!("if={}", mbr_bin.display());
                         let of_arg = format!("of={boot_disk}");
                         let dd_spec = CommandSpec::new("dd")
@@ -3687,7 +4471,7 @@ root=\"/dev/sda3\"
                 if let Some(pos) = spec.args.iter().position(|a| a == "--target") {
                     if let Some(target_dir) = spec.args.get(pos + 1) {
                         let meta_path =
-                            join_snapshot_rel_path(Path::new(target_dir), &self.meta_dir_posix);
+                            join_snapshot_rel_path(Path::new(target_dir), &self.meta_dir_posix)?;
                         fs::create_dir_all(&meta_path)?;
                         fs::write(
                             meta_path.join("system.json"),
@@ -4370,9 +5154,22 @@ features=\"ata base ide scsi usb virtio ext4\"
 
         let gpt_img = dir.path().join("gpt.img");
         let mut gpt_bytes = vec![0u8; 1024];
+        gpt_bytes[450] = 0xEE;
+        gpt_bytes[510] = 0x55;
+        gpt_bytes[511] = 0xAA;
         gpt_bytes[512..520].copy_from_slice(b"EFI PART");
         fs::write(&gpt_img, &gpt_bytes).unwrap();
         assert_eq!(detect_gpt_magic(&gpt_img), Some(true));
+
+        // H14c: DOS/MBR disk with 0x83 partition + stale "EFI PART" at LBA 1 MUST return Some(false)
+        let stale_gpt_img = dir.path().join("stale_gpt.img");
+        let mut stale_bytes = vec![0u8; 1024];
+        stale_bytes[450] = 0x83;
+        stale_bytes[510] = 0x55;
+        stale_bytes[511] = 0xAA;
+        stale_bytes[512..520].copy_from_slice(b"EFI PART");
+        fs::write(&stale_gpt_img, &stale_bytes).unwrap();
+        assert_eq!(detect_gpt_magic(&stale_gpt_img), Some(false));
 
         let mbr_img = dir.path().join("mbr.img");
         fs::write(&mbr_img, vec![0u8; 1024]).unwrap();
@@ -4606,9 +5403,12 @@ default_kernel_opts=\"quiet root=UUID=old-uuid rootfstype=ext4\"
     fn test_detect_gpt_magic_supports_4kn_offset_4096() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 4Kn native sector GPT: zeros at offset 512, "EFI PART" at offset 4096
+        // 4Kn native sector GPT: protective MBR at LBA 0, zeros at offset 512, "EFI PART" at offset 4096
         let gpt_4kn = dir.path().join("gpt_4kn.img");
         let mut bytes = vec![0u8; 8192];
+        bytes[450] = 0xEE;
+        bytes[510] = 0x55;
+        bytes[511] = 0xAA;
         bytes[4096..4104].copy_from_slice(b"EFI PART");
         fs::write(&gpt_4kn, &bytes).unwrap();
         assert_eq!(detect_gpt_magic(&gpt_4kn), Some(true));
@@ -4800,13 +5600,13 @@ GRUB_CMDLINE_LINUX_DEFAULT=\"modules=sd-mod,ext4 cryptroot=UUID=old-luks-1111 cr
         assert!(
             warn_notes
                 .iter()
-                .any(|n| n.contains("cryptroot=UUID=...") && n.contains("--cryptroot-uuid")),
+                .any(|n| n.contains("cryptroot=") && n.contains("--cryptroot-uuid")),
             "expected cryptroot warning in {warn_notes:?}"
         );
         assert!(
             warn_notes
                 .iter()
-                .any(|n| n.contains("resume=UUID=...") && n.contains("--resume-uuid")),
+                .any(|n| n.contains("resume=") && n.contains("--resume-uuid")),
             "expected resume warning in {warn_notes:?}"
         );
     }
@@ -5696,5 +6496,374 @@ UUID=old-swap-c  none  swap  sw           0 0
             esp_err.contains("UEFI EFI System Partition") && esp_err.contains("not mounted"),
             "unexpected ESP preflight error: {esp_err}"
         );
+    }
+
+    #[test]
+    fn test_validate_restore_target_path_rejects_root_and_live_system_dirs_and_password_file() {
+        for forbidden in ["/", "/proc", "/proc/1", "/sys", "/dev", "/dev/shm", "/run", "/etc", "/boot", "/usr"] {
+            let err = validate_restore_target_path(Path::new(forbidden))
+                .expect_err(&format!("target '{forbidden}' must be refused"))
+                .to_string();
+            assert!(
+                err.contains("refusing to restore onto"),
+                "unexpected error for '{forbidden}': {err}"
+            );
+        }
+        for allowed in ["/mnt/target", "/mnt/alpine-root", "/media/restore", "/tmp/alpine-restore"] {
+            validate_restore_target_path(Path::new(allowed))
+                .unwrap_or_else(|e| panic!("expected '{allowed}' to be allowed, got: {e}"));
+        }
+
+        // Empty or directory --password-file must be rejected before running restic
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        let empty_pw = dir.path().join("empty.key");
+        fs::write(&empty_pw, "   \n").unwrap();
+        let pw_dir = dir.path().join("pw_dir");
+        fs::create_dir_all(&pw_dir).unwrap();
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        for bad_pw in [&empty_pw, &pw_dir] {
+            let opts = AlpineRestoreOptions {
+                repo: "/mnt/usb/repo".into(),
+                password_file: bad_pw.to_string_lossy().into_owned(),
+                target: target.clone(),
+                snapshot: "latest".into(),
+                host: None,
+                meta_dir: DEFAULT_META_DIR.into(),
+                boot_disk: None,
+                efi_dir: None,
+                skip_bootloader: true,
+                comment_unmatched_fstab: false,
+                cleanup_archives: false,
+                cryptroot_uuid: None,
+                resume_uuid: None,
+                volume_timeout_secs: 0,
+                dry_run: true,
+                yes: false,
+            };
+            assert!(
+                run_restore_alpine(&mock, &opts).is_err(),
+                "invalid password_file '{}' must be rejected",
+                bad_pw.display()
+            );
+        }
+    }
+
+    #[test]
+    fn test_p0_busybox_blkid_device_matching_and_btrfs_rootflags_stripping() {
+        // 1. Multi-device BusyBox `blkid` output must strictly match target_dev and NEVER steal
+        //    the first device's UUID (e.g. Live ISO USB `/dev/sdb1`)
+        let multi_blkid = "\
+/dev/sdb1: LABEL=\"ALPINE_LIVE\" UUID=\"usb-live-0000\" TYPE=\"vfat\"
+/dev/sda1: UUID=\"efi-1111\" TYPE=\"vfat\"
+/dev/sda2: UUID=\"target-root-2222\" TYPE=\"ext4\"
+";
+        assert_eq!(
+            parse_busybox_blkid_uuid_for_device(multi_blkid, "/dev/sda2").as_deref(),
+            Some("target-root-2222")
+        );
+        assert_eq!(
+            parse_busybox_blkid_uuid_for_device(multi_blkid, "/dev/sda1").as_deref(),
+            Some("efi-1111")
+        );
+        assert_eq!(
+            parse_busybox_blkid_uuid_for_device(multi_blkid, "/dev/sda3"),
+            None,
+            "missing target device must return None instead of stealing another device's UUID"
+        );
+        // Bare `UUID="..."` without device prefix still parses cleanly
+        assert_eq!(
+            parse_busybox_blkid_uuid_for_device(r#"UUID="bare-uuid-3333" TYPE="ext4""#, "/dev/sda2")
+                .as_deref(),
+            Some("bare-uuid-3333")
+        );
+
+        // 2. Cross-filesystem restore (btrfs -> ext4) strips Btrfs-only `rootflags=subvol=...` / `subvolid=...`
+        let extlinux_btrfs = "\
+LABEL lts
+  APPEND root=UUID=old-uuid rootflags=subvol=@ modules=sd-mod,btrfs quiet rootfstype=btrfs
+";
+        let extlinux_ext4 =
+            rewrite_extlinux_root_and_fstype(extlinux_btrfs, "new-uuid", Some("ext4"));
+        assert!(
+            !extlinux_ext4.contains("subvol") && !extlinux_ext4.contains("rootflags="),
+            "btrfs -> ext4 must strip standalone rootflags=subvol=@: {extlinux_ext4}"
+        );
+        assert!(extlinux_ext4.contains("root=UUID=new-uuid modules=sd-mod,btrfs,ext4 quiet rootfstype=ext4"));
+
+        // Mixed rootflags preserves generic flags (`noatime`) while removing Btrfs-only options
+        // (`subvol=/@`, `subvolid=256`, `compress=zstd:3`, `space_cache=v2`, `autodefrag`, `ssd`)
+        let grub_btrfs = "\
+GRUB_CMDLINE_LINUX=\"quiet root=UUID=old-uuid rootflags=subvol=/@,subvolid=256,compress=zstd:3,space_cache=v2,autodefrag,ssd,noatime rootfstype=btrfs\"
+GRUB_CMDLINE_LINUX_DEFAULT=\"rootflags=subvol=@,compress=zstd\"
+";
+        let grub_ext4 =
+            rewrite_default_grub_root_and_fstype(grub_btrfs, Some("new-uuid"), Some("ext4"));
+        assert!(
+            grub_ext4.contains("GRUB_CMDLINE_LINUX=\"quiet root=UUID=new-uuid rootflags=noatime rootfstype=ext4\""),
+            "mixed rootflags should strip all Btrfs-only options and preserve noatime: {grub_ext4}"
+        );
+        assert!(
+            grub_ext4.contains("GRUB_CMDLINE_LINUX_DEFAULT=\"\""),
+            "Btrfs-only rootflags inside quotes should collapse cleanly: {grub_ext4}"
+        );
+
+        // Same-filesystem btrfs -> btrfs MUST preserve Btrfs options
+        let grub_still_btrfs =
+            rewrite_default_grub_root_and_fstype(grub_btrfs, Some("new-uuid"), Some("btrfs"));
+        assert!(
+            grub_still_btrfs.contains("rootflags=subvol=/@,subvolid=256,compress=zstd:3,space_cache=v2,autodefrag,ssd,noatime"),
+            "btrfs -> btrfs must preserve Btrfs rootflags: {grub_still_btrfs}"
+        );
+    }
+
+    #[test]
+    fn test_partitioned_md_raid_parent_disk_and_boot_disk_rejection() {
+        // Partitioned MD RAID `/dev/md0p1` must be rejected as --boot-disk
+        assert!(validate_boot_disk_path("/dev/md0p1").is_err());
+
+        // resolve_sys_block_slaves_at resolves `md0p1` -> `md0` -> slaves `sda1`, `sdb1` -> `["/dev/sda", "/dev/sdb"]`
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_block = tmp.path();
+        fs::create_dir_all(sys_block.join("md0/slaves")).unwrap();
+        fs::write(sys_block.join("md0/slaves/sda1"), b"").unwrap();
+        fs::write(sys_block.join("md0/slaves/sdb1"), b"").unwrap();
+        let resolved = resolve_sys_block_slaves_at(sys_block, "md0p1");
+        assert_eq!(
+            resolved,
+            vec!["/dev/sda".to_string(), "/dev/sdb".to_string()],
+            "md0p1 must resolve through md0/slaves to underlying physical whole disks"
+        );
+    }
+
+    #[test]
+    fn test_infer_mkinitfs_features_detects_lvm_and_luks_from_dm_sysfs_for_non_mapper_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_block = tmp.path();
+
+        // Simulate stacked LVM LV (`dm-1`, UUID `LVM-...`) sitting on top of LUKS (`dm-0`, UUID `CRYPT-LUKS2-...`) on `nvme0n1p2`
+        fs::create_dir_all(sys_block.join("dm-1/dm")).unwrap();
+        fs::create_dir_all(sys_block.join("dm-1/slaves")).unwrap();
+        fs::write(sys_block.join("dm-1/dm/uuid"), "LVM-abcdef123456-vg0root\n").unwrap();
+        fs::write(sys_block.join("dm-1/slaves/dm-0"), b"").unwrap();
+
+        fs::create_dir_all(sys_block.join("dm-0/dm")).unwrap();
+        fs::create_dir_all(sys_block.join("dm-0/slaves")).unwrap();
+        fs::write(sys_block.join("dm-0/dm/uuid"), "CRYPT-LUKS2-11223344-cryptroot\n").unwrap();
+        fs::write(sys_block.join("dm-0/slaves/nvme0n1p2"), b"").unwrap();
+
+        let dm_feats = infer_dm_features_from_sys_block(sys_block, "dm-1");
+        assert!(
+            dm_feats.contains(&"lvm"),
+            "expected 'lvm' from dm-1/dm/uuid, got {dm_feats:?}"
+        );
+        assert!(
+            dm_feats.contains(&"cryptsetup"),
+            "expected 'cryptsetup' from slave dm-0/dm/uuid, got {dm_feats:?}"
+        );
+
+        // When target `/` is mounted via `/dev/vg0/root` (NOT `/dev/mapper/...`), passing `dm_feats`
+        // to `infer_mkinitfs_features_with_dm` must infer both `lvm` and `cryptsetup`.
+        let mut sources = HashMap::new();
+        sources.insert("/".to_string(), "/dev/vg0/root".to_string());
+        let feats = infer_mkinitfs_features_with_dm(
+            &sources,
+            &HashMap::new(),
+            &["nvme0n1".to_string()],
+            None,
+            &[],
+            false,
+            &dm_feats,
+        );
+        assert!(feats.contains(&"lvm"), "expected lvm in {feats:?}");
+        assert!(feats.contains(&"cryptsetup"), "expected cryptsetup in {feats:?}");
+        assert!(feats.contains(&"nvme"), "expected nvme in {feats:?}");
+
+        // Non-existent --boot-disk check helper rejects missing device paths (prevents dd creating regular files under /dev)
+        let missing_err = ensure_boot_disk_exists(Path::new("/dev/definitely_missing_disk_xyz"))
+            .expect_err("missing --boot-disk must be rejected")
+            .to_string();
+        assert!(
+            missing_err.contains("does not exist"),
+            "unexpected missing boot-disk error: {missing_err}"
+        );
+        // Partitioned nbd/rbd devices must also be rejected as --boot-disk
+        assert!(validate_boot_disk_path("/dev/nbd0p1").is_err());
+        assert!(validate_boot_disk_path("/dev/rbd0p1").is_err());
+
+        // C2: join_snapshot_rel_path rejects relative traversal paths
+        assert!(join_snapshot_rel_path(tmp.path(), "../../../etc").is_err());
+        assert!(join_snapshot_rel_path(tmp.path(), "relative/path").is_err());
+
+        // H14a: extlinux `root=tmpfs` and empty `root=` are rewritten to `root=UUID=<new>`
+        assert_eq!(
+            rewrite_extlinux_root_uuid("APPEND root=tmpfs modules=ext4\n", "new-uuid"),
+            "APPEND root=UUID=new-uuid modules=ext4\n"
+        );
+        assert_eq!(
+            rewrite_update_extlinux_conf_root_uuid("root=\ndefault_kernel_opts=\"quiet\"\n", "new-uuid"),
+            "root=UUID=new-uuid\ndefault_kernel_opts=\"quiet\"\n"
+        );
+
+        // H14b: LVM over partitioned MD RAID (`dm-2` -> `md0p1` -> `md0`) detects BOTH `lvm` and `raid`
+        fs::create_dir_all(sys_block.join("dm-2/dm")).unwrap();
+        fs::create_dir_all(sys_block.join("dm-2/slaves")).unwrap();
+        fs::write(sys_block.join("dm-2/dm/uuid"), "LVM-raid-vg0\n").unwrap();
+        fs::write(sys_block.join("dm-2/slaves/md0p1"), b"").unwrap();
+        fs::create_dir_all(sys_block.join("md0/slaves")).unwrap();
+        let dm_raid_feats = infer_dm_features_from_sys_block(sys_block, "dm-2");
+        assert!(dm_raid_feats.contains(&"lvm") && dm_raid_feats.contains(&"raid"));
+
+        // M14b: `/dev/zram0` and `/dev/loop0` are skipped in parse_proc_swaps_devices
+        let swaps = parse_proc_swaps_devices(
+            "Filename Type Size Used Priority\n/dev/zram0 partition 512 0 100\n/dev/loop0 partition 512 0 50\n/dev/sda3 partition 4096 0 -2\n",
+        );
+        assert_eq!(swaps, vec!["/dev/sda3".to_string()]);
+
+        // M14c: Directly quoted `rootflags="subvol=@,compress=zstd"` is stripped on btrfs -> ext4
+        assert_eq!(
+            rewrite_update_extlinux_conf_root_and_fstype(
+                "default_kernel_opts=\"quiet rootflags='subvol=@,compress=zstd' rootfstype=btrfs\"\n",
+                "new-uuid",
+                Some("ext4"),
+            ),
+            "default_kernel_opts=\"quiet rootfstype=ext4\"\n"
+        );
+
+        // L4: Unquoted `features=base` wraps in double quotes when adding features
+        let (quoted_conf, added) = ensure_mkinitfs_features("features=base\n", &["ext4"]);
+        assert_eq!(added, vec!["ext4".to_string()]);
+        assert_eq!(quoted_conf, "features=\"base ext4\"\n");
+    }
+
+    #[test]
+    fn test_round5_alpine_restore_rdev_kernel_sort_partlabel_uefi_extlinux_and_findmnt() {
+        // H4 / Round-7 L5: decode_linux_rdev matches Linux kernel/glibc 64-bit makedev encoding,
+        // including high major >= 4096 without leaking upper major bits into minor.
+        assert_eq!(decode_linux_rdev(253u64 << 8), (253, 0));
+        assert_eq!(decode_linux_rdev((259u64 << 8) | 2u64), (259, 2));
+        let high_major: u64 = 0x12345;
+        let high_minor: u64 = 0x6789;
+        let encoded_rdev = ((high_major & 0xfff) << 8)
+            | ((high_major & 0xffff_f000) << 32)
+            | (high_minor & 0xff)
+            | ((high_minor & 0xffff_ff00) << 12);
+        assert_eq!(decode_linux_rdev(encoded_rdev), (high_major, high_minor));
+
+        // H5: enumerate_installed_kernel_versions ignores empty stale dirs and sorts numerically
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("lib/modules");
+        fs::create_dir_all(mods.join("6.1.0-0-lts")).unwrap(); // stale empty dir
+        fs::create_dir_all(mods.join("6.6.10-0-lts/kernel")).unwrap();
+        fs::create_dir_all(mods.join("6.12.2-0-lts")).unwrap();
+        fs::write(mods.join("6.12.2-0-lts/modules.dep"), b"").unwrap();
+        assert_eq!(
+            enumerate_installed_kernel_versions(dir.path()),
+            vec!["6.6.10-0-lts".to_string(), "6.12.2-0-lts".to_string()]
+        );
+
+        // M5: PARTLABEL= accepted in device specs, and cryptroot=/dev/... & resume=LABEL=... rewritten
+        assert!(is_block_device_spec("PARTLABEL=alpine-root"));
+        assert!(is_root_device_token("PARTLABEL=alpine-root"));
+        let (rewritten, notes) = rewrite_boot_cmdline_extra_uuids(
+            "GRUB_CMDLINE_LINUX=\"cryptroot=/dev/nvme0n1p2 resume=PARTLABEL=swap-part quiet\"\n",
+            Some("new-luks-uuid"),
+            Some("new-swap-uuid"),
+        );
+        assert!(rewritten.contains("cryptroot=UUID=new-luks-uuid"));
+        assert!(rewritten.contains("resume=UUID=new-swap-uuid"));
+        assert_eq!(notes.len(), 2);
+
+        // M6: UEFI detected via mounted `/boot/efi` + extlinux kind_hint is rejected
+        let sys = SystemInfo {
+            source_os: TargetOs::Alpine,
+            hostname: "alpine-box".into(),
+            arch: "x86_64".into(),
+            kernel: "6.6.10-0-lts".into(),
+            os_release: "Alpine Linux 3.21".into(),
+            bootloader: Some(BootloaderInfo {
+                kind: "extlinux".into(),
+                firmware: "bios".into(),
+            }),
+        };
+        let opts = AlpineRestoreOptions {
+            repo: "/repo".into(),
+            password_file: "/key".into(),
+            target: dir.path().to_path_buf(),
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: DEFAULT_META_DIR.into(),
+            boot_disk: Some("/dev/sda".into()),
+            efi_dir: None,
+            cryptroot_uuid: None,
+            resume_uuid: None,
+            comment_unmatched_fstab: false,
+            skip_bootloader: false,
+            dry_run: false,
+            yes: false,
+            cleanup_archives: false,
+            volume_timeout_secs: 0,
+        };
+        let mut mount_uuids = HashMap::new();
+        mount_uuids.insert("/".into(), "root-u".into());
+        mount_uuids.insert("/boot/efi".into(), "esp-u".into());
+        let err = detect_bootloader_choice(&sys, &opts, dir.path(), &mount_uuids)
+            .expect_err("UEFI /boot/efi + BIOS-only extlinux must be rejected");
+        assert!(err.to_string().contains("extlinux"));
+
+        // M3: findmnt returning non-block source (e.g. tmpfs) returns None immediately
+        let mock = MockRunner::new();
+        let target_str = path_for_mount_match(&fs::canonicalize(dir.path()).unwrap());
+        mock.push_response(
+            format!("findmnt -no SOURCE --target {target_str}"),
+            CommandOutput::ok("tmpfs\n"),
+        );
+        assert_eq!(
+            resolve_path_mount_source(&mock, &dir.path().to_string_lossy()),
+            None
+        );
+
+        // H7: alpine_small_metadata_includes escapes glob metacharacters
+        let escaped = alpine_small_metadata_includes("/var/backups/[vault]/meta");
+        assert_eq!(escaped[0], r"/var/backups/\[vault]/meta/system.json");
+
+        // H3: update_default_grub_for_target confines absolute symlinks inside `target`
+        #[cfg(unix)]
+        {
+            let target = tempfile::tempdir().unwrap();
+            let target_canon = fs::canonicalize(target.path()).unwrap();
+            fs::create_dir_all(target_canon.join("etc/default")).unwrap();
+            fs::create_dir_all(target_canon.join("etc/grub.d")).unwrap();
+            let real_grub = target_canon.join("etc/grub.d/default_grub_real");
+            fs::write(
+                &real_grub,
+                "GRUB_CMDLINE_LINUX_DEFAULT=\"root=UUID=old-root-uuid rootfstype=ext4 quiet\"\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "/etc/grub.d/default_grub_real",
+                target_canon.join("etc/default/grub"),
+            )
+            .unwrap();
+            let mut uuids = HashMap::new();
+            uuids.insert("/".into(), "new-root-uuid".into());
+            let mut fstypes = HashMap::new();
+            fstypes.insert("/".into(), "ext4".into());
+            let mut notes = Vec::new();
+            update_default_grub_for_target(
+                &target_canon,
+                &uuids,
+                &fstypes,
+                None,
+                None,
+                &mut notes,
+            )
+            .unwrap();
+            let updated = fs::read_to_string(&real_grub).unwrap();
+            assert!(updated.contains("root=UUID=new-root-uuid"));
+        }
     }
 }

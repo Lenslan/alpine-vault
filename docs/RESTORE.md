@@ -105,6 +105,8 @@ mount -o ro /dev/sdb1 /mnt/usb
 ```
 
 - **自动注释未匹配的旧盘/Swap 条目**：如果新机器不再挂载原系统的某些额外数据盘或 swap 分区，可附加 `--comment-unmatched-fstab`，让 `restore-alpine` 自动注释掉 `/etc/fstab` 中未在目标机器上匹配到的块设备磁盘与 swap 条目，防止重启时卡在挂载检查。
+- **低内存 Live ISO 与大卷空间优化**：在 1–2 GiB 内存的救援环境恢复百万文件快照时，可附加 `--gogc 20 --gomemlimit 512MiB`（以及可选 `--gomaxprocs 2`）降低 Restic 堆内存峰值；恢复含大型 Docker 卷归档的快照时，建议附加 `--cleanup-archives` 在每卷解压成功后立即删除对应 `.tar` 释放磁盘空间（必要时可用 `--volume-timeout-secs` 控制单卷超时）；LUKS / 休眠恢复环境可通过 `--cryptroot-uuid <UUID>` 与 `--resume-uuid <UUID>` 自动更新引导内核参数。
+- **`exclude_docker_overlay2 = true` 恢复说明**：若原机备份时启用了 `exclude_docker_overlay2 = true` 跳过 Docker 镜像层，全盘恢复重启后若容器报缺层错误，请使用恢复后的 `<meta_dir>/docker/docker-compose.generated.yml` 重新拉取镜像并重建容器（命名卷数据完整保留）。
 - **多主机共享仓库**：若多个主机共用同一个 Restic 仓库（例如 `direct-cloud` 模式），请附加 `--host <HOST>`（例如 `--host alpine-prod-01`），使 `--snapshot latest` 精确解析为该主机的最新快照而非仓库内其他主机的快照。
   > **注意**：在 `local-mirror` 模式下，**切勿**让多台主机共享同一个 `cloud.target_repo` 目录（每台 `local-mirror` 主机必须配置各自独立的云端仓库子目录），否则镜像同步的远端清理会互相删除其他主机的快照数据。
 
@@ -253,26 +255,28 @@ brew bundle --file="$HOME/macos-restore/meta/Brewfile"
 
 ### 4.1 查看快照列表
 
+> **只读介质与低内存 Live ISO 提示**：从只读移动硬盘（`mount -o ro`）或 CloudDrive2 FUSE 挂载执行纯 `restic` 应急恢复时，建议始终附加 `--no-lock` 避免向只读/不稳定介质写锁；在 Alpine Live ISO 环境下，请附加 `--cache-dir <目标磁盘上的临时目录>`（或 `--no-cache`）避免 Restic 将索引缓存写入内存 `tmpfs` 导致 OOM。
+
 ```sh
 export RESTIC_REPOSITORY="/mnt/clouddrive/BaiduNetdisk/backups/alpine-vault/repo"
 # macOS 路径示例：export RESTIC_REPOSITORY="/Volumes/CloudDrive/BaiduNetdisk/backups/alpine-vault/repo"
 export RESTIC_PASSWORD_FILE="/path/to/restic.key"
 
-restic snapshots
+restic --no-lock --no-cache snapshots
 ```
 
 ### 4.2 浏览快照文件并定向提取
 
 ```sh
 # 列出最新快照中的所有路径（可搭配 grep 查找特定文件）
-restic ls latest | grep -E "manifest\.json|db_dumps|Brewfile"
+restic --no-lock --no-cache ls latest | grep -E "manifest\.json|db_dumps|Brewfile"
 
 # 仅还原元数据目录（含清单、生成的 docker-compose.generated.yml、数据库 SQL dump、Brewfile）
-restic restore latest --target ./emergency-meta \
+restic --no-lock --no-cache restore latest --target ./emergency-meta \
   --include /var/backups/alpine-vault/meta
 
 # 定向还原指定业务目录或配置文件
-restic restore latest --target ./emergency-data \
+restic --no-lock --cache-dir ./restic-cache restore latest --target ./emergency-data \
   --include /etc \
   --include /srv/app
 ```
@@ -280,8 +284,9 @@ restic restore latest --target ./emergency-data \
 ### 4.3 完整还原整个快照
 
 ```sh
-mkdir -p ./emergency-full
-restic restore latest --target ./emergency-full
+mkdir -p ./emergency-full ./restic-cache
+restic --no-lock --cache-dir ./restic-cache restore latest --target ./emergency-full
+rm -rf ./restic-cache
 ```
 
 > 应急还原后，可在 `./emergency-meta/var/backups/alpine-vault/meta/` 中查阅 `manifest.json`、`system.json`、`host-services.json`、`apk-world.txt`、`Brewfile`、`db_dumps/` 与 `docker/docker-compose.generated.yml` 以辅助人工重建环境。

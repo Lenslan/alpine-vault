@@ -148,6 +148,8 @@ struct InspectMount {
     name: String,
     #[serde(rename = "RW", default = "default_true", deserialize_with = "deserialize_null_true")]
     rw: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    propagation: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -368,14 +370,24 @@ fn format_port_bindings(
         for b in bindings {
             let host_ip = b.host_ip.trim();
             let host_port = b.host_port.trim();
-            let entry = if host_port.is_empty() {
-                container_spec.to_string()
-            } else if host_ip.is_empty() || host_ip == "0.0.0.0" || host_ip == "::" {
-                format!("{host_port}:{container_spec}")
-            } else if host_ip.contains(':') && !host_ip.starts_with('[') {
-                format!("[{host_ip}]:{host_port}:{container_spec}")
+            let is_wildcard_ip = host_ip.is_empty() || host_ip == "0.0.0.0" || host_ip == "::";
+            let fmt_host_ip = if host_ip.contains(':') && !host_ip.starts_with('[') {
+                format!("[{host_ip}]")
             } else {
-                format!("{host_ip}:{host_port}:{container_spec}")
+                host_ip.to_string()
+            };
+            // M4: Preserve non-wildcard HostIp even when HostPort is empty (`127.0.0.1::80`)
+            // so localhost-bound ephemeral ports do not become publicly exposed on 0.0.0.0.
+            let entry = if host_port.is_empty() {
+                if is_wildcard_ip {
+                    container_spec.to_string()
+                } else {
+                    format!("{fmt_host_ip}::{container_spec}")
+                }
+            } else if is_wildcard_ip {
+                format!("{host_port}:{container_spec}")
+            } else {
+                format!("{fmt_host_ip}:{host_port}:{container_spec}")
             };
             ports.insert(entry);
         }
@@ -624,9 +636,24 @@ pub fn generate_compose_from_inspect_with_networks(
                         if m.source.is_empty() || m.destination.is_empty() {
                             continue;
                         }
-                        let ro_suffix = if m.rw { "" } else { ":ro" };
+                        let mut opts: Vec<&str> = Vec::new();
+                        if !m.rw {
+                            opts.push("ro");
+                        }
+                        let prop = m.propagation.trim();
+                        if matches!(
+                            prop,
+                            "shared" | "rshared" | "slave" | "rslave" | "private"
+                        ) {
+                            opts.push(prop);
+                        }
+                        let opt_suffix = if opts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(":{}", opts.join(","))
+                        };
                         service_volumes.push(escape_compose_dollar(&format!(
-                            "{}:{}{ro_suffix}",
+                            "{}:{}{opt_suffix}",
                             m.source, m.destination
                         )));
                         if !is_docker_socket_path(&m.source) {
@@ -918,9 +945,80 @@ pub(crate) fn validate_docker_bind_host_dir(path: &str, label: &str) -> Result<(
 
 static VOLUME_CONTAINER_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn validate_docker_helper_image(image: &str) -> Result<()> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        bail!(
+            "invalid Docker helper image '{image}': must be non-empty, contain no whitespace, and must not start with '-'"
+        );
+    }
+    Ok(())
+}
+
+/// Strict line-by-line allowlist for benign live-volume `tar` exit-code-1 warnings:
+/// requires at least one recognized single-line live-change warning AND requires EVERY non-empty
+/// stderr line to match a known benign live-change or summary line, so fatal BusyBox `tar` exit-1
+/// errors (`short write`, `write error`, `Operation not permitted`, `Stale file handle`, etc.)
+/// can never be masked by an earlier vanished temp file (H13).
+fn is_tar_live_change_warning(stderr: &str) -> bool {
+    let mut saw_live_change = false;
+    for raw_line in stderr.lines() {
+        let lower = raw_line.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        let is_live_line = lower.contains("file changed as we read it")
+            || lower.contains("file removed before we read it")
+            || lower.contains("file shrank by")
+            || lower.contains("file shrunk by")
+            || lower.contains("socket ignored")
+            || (lower.contains("can't open") && lower.contains("no such file or directory"))
+            || (lower.contains("cannot stat") && lower.contains("no such file or directory"))
+            || (lower.starts_with("tar:") && lower.contains("no such file or directory"));
+        let is_benign_summary =
+            lower.contains("exiting with failure status due to previous errors");
+        if is_live_line {
+            saw_live_change = true;
+        } else if !is_benign_summary {
+            return false;
+        }
+    }
+    saw_live_change
+}
+
+/// Validates that every non-excluded Docker volume name is safe and maps to a unique archive
+/// filename case-insensitively (preventing silent overwrites across pre-quiesce and quiesced
+/// export passes on macOS case-insensitive APFS or when punctuation sanitizes identically) (H2).
+pub fn validate_volume_archive_names(volumes: &[String], exclude: &[String]) -> Result<()> {
+    let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
+    let mut seen_archives = HashSet::new();
+    for vol in volumes {
+        let vol_trimmed = vol.trim();
+        if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
+            continue;
+        }
+        validate_docker_volume_name(vol_trimmed)?;
+        let safe_name = sanitize_archive_stem(vol_trimmed);
+        let tar_filename = format!("{safe_name}.tar");
+        if !seen_archives.insert(tar_filename.to_ascii_lowercase()) {
+            bail!(
+                "duplicate sanitized Docker volume archive name '{tar_filename}' (from volume '{vol_trimmed}'); exclude one volume or rename it"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Exports each Docker named volume (excluding any listed in `exclude`) as an uncompressed
 /// `.tar` archive into `out_dir` using an ephemeral helper container image (`helper_image`,
 /// falling back to `"alpine:latest"` when blank).
+///
+/// Streams `tar -cf - -C /src .` over container stdout directly into a host-owned `0600` file
+/// via [`CommandRunner::run_to_file`] (atomic `.tmp` -> rename), avoiding both Linux non-root
+/// `root:root 0600` bind-mount permission deadlocks and macOS Docker Desktop File Sharing issues.
 pub fn export_named_volumes(
     runner: &dyn CommandRunner,
     volumes: &[String],
@@ -929,11 +1027,36 @@ pub fn export_named_volumes(
     helper_image: &str,
     timeout_secs: Option<u64>,
 ) -> Result<Vec<PathBuf>> {
+    let (paths, _warnings) = export_named_volumes_with_live_tolerance(
+        runner,
+        volumes,
+        exclude,
+        out_dir,
+        helper_image,
+        timeout_secs,
+        false,
+    )?;
+    Ok(paths)
+}
+
+/// Same as [`export_named_volumes`], optionally tolerating non-fatal `tar` exit code 1 live-file
+/// change warnings (`file changed as we read it` / `file removed before we read it`) for
+/// non-quiesced volumes while returning warning messages for callers to record in `LastRunReport`.
+pub fn export_named_volumes_with_live_tolerance(
+    runner: &dyn CommandRunner,
+    volumes: &[String],
+    exclude: &[String],
+    out_dir: &Path,
+    helper_image: &str,
+    timeout_secs: Option<u64>,
+    allow_live_changes: bool,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let image = {
         let trimmed = helper_image.trim();
         if trimmed.is_empty() {
             "alpine:latest"
         } else {
+            validate_docker_helper_image(trimmed)?;
             trimmed
         }
     };
@@ -944,20 +1067,12 @@ pub fn export_named_volumes(
             out_dir.display()
         )
     })?;
-    let canonical_out_dir = fs::canonicalize(out_dir).with_context(|| {
-        format!(
-            "failed to canonicalize volume export directory '{}'",
-            out_dir.display()
-        )
-    })?;
 
     let excluded: HashSet<&str> = exclude.iter().map(|s| s.trim()).collect();
-    let out_dir_str = canonical_out_dir.to_string_lossy().to_string();
-    validate_docker_bind_host_dir(&out_dir_str, "volume export directory")?;
     let mut seen_archives = HashSet::new();
-    let mut exported = Vec::new();
+    let mut validated: Vec<(&str, String)> = Vec::new();
 
-    let pid = std::process::id();
+    // Pass 1: validate every volume name and check duplicate archive stems before spawning any container.
     for vol in volumes {
         let vol_trimmed = vol.trim();
         if vol_trimmed.is_empty() || excluded.contains(vol_trimmed) {
@@ -967,31 +1082,45 @@ pub fn export_named_volumes(
 
         let safe_name = sanitize_archive_stem(vol_trimmed);
         let tar_filename = format!("{safe_name}.tar");
-        if !seen_archives.insert(tar_filename.clone()) {
+        // Deduplicate case-insensitively so macOS default case-insensitive APFS never silently
+        // overwrites `App_Data.tar` with `app_data.tar` (M9).
+        if !seen_archives.insert(tar_filename.to_ascii_lowercase()) {
             bail!(
-                "duplicate volume export archive filename '{tar_filename}' for volume '{vol_trimmed}'"
+                "duplicate volume export archive filename '{tar_filename}' (case-insensitive collision on APFS/Windows) for volume '{vol_trimmed}'"
             );
         }
+        validated.push((vol_trimmed, tar_filename));
+    }
 
+    let mut exported = Vec::with_capacity(validated.len());
+    let mut warnings = Vec::new();
+    let pid = std::process::id();
+    for (vol_trimmed, tar_filename) in validated {
         let seq = VOLUME_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
         let container_name = format!("alpine-vault-vol-{pid}-{seq}");
-        let mut spec = CommandSpec::new("docker").args([
-            "run",
-            "--rm",
-            "--name",
-            &container_name,
-            "-v",
-            &format!("{vol_trimmed}:/src:ro"),
-            "-v",
-            &format!("{out_dir_str}:/dst"),
-            image,
-            "tar",
-            "-cf",
-            &format!("/dst/{tar_filename}"),
-            "-C",
-            "/src",
-            ".",
-        ]);
+        let tmp_tar_path = out_dir.join(format!(".{tar_filename}.tmp"));
+        let final_tar_path = out_dir.join(&tar_filename);
+        let mut spec = CommandSpec::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "--name",
+                &container_name,
+                "--entrypoint",
+                "",
+                "-v",
+                &format!("{vol_trimmed}:/src:ro"),
+                image,
+                "tar",
+                "-cf",
+                "-",
+                "-C",
+                "/src",
+                ".",
+            ])
+            .keep_output_file_on_exit_one(allow_live_changes);
         if let Some(secs) = timeout_secs.filter(|&s| s > 0) {
             spec = spec.timeout_secs(secs);
         }
@@ -1004,16 +1133,21 @@ pub fn export_named_volumes(
             let _ = runner.run(&rm_spec);
         };
 
-        let out = match runner.run(&spec) {
+        let out = match runner.run_to_file(&spec, &tmp_tar_path) {
             Ok(out) => out,
             Err(err) => {
+                let _ = fs::remove_file(&tmp_tar_path);
                 cleanup_orphan(&container_name);
                 return Err(err).with_context(|| {
                     format!("failed to run docker volume export for '{vol_trimmed}'")
                 });
             }
         };
-        if !out.success() {
+        let tolerated_live_change = allow_live_changes
+            && out.status_code == 1
+            && is_tar_live_change_warning(&out.stderr);
+        if !out.success() && !tolerated_live_change {
+            let _ = fs::remove_file(&tmp_tar_path);
             cleanup_orphan(&container_name);
             bail!(
                 "docker volume export failed for '{}' (exit {}): {}",
@@ -1022,11 +1156,56 @@ pub fn export_named_volumes(
                 out.stderr.trim()
             );
         }
+        if tolerated_live_change {
+            let msg = format!(
+                "Docker named volume '{vol_trimmed}' changed during live tar export (tar exit 1: {}); \
+                 add its container to quiesce.stop_docker_containers for strict point-in-time consistency",
+                out.stderr.trim()
+            );
+            tracing::warn!(volume = %vol_trimmed, "{msg}");
+            warnings.push(msg);
+        }
 
-        exported.push(out_dir.join(tar_filename));
+        let archive_len = match fs::metadata(&tmp_tar_path) {
+            Ok(meta) => meta.len(),
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_tar_path);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to inspect temporary volume export archive '{}' for volume '{vol_trimmed}'",
+                        tmp_tar_path.display()
+                    )
+                });
+            }
+        };
+        if archive_len == 0 {
+            let _ = fs::remove_file(&tmp_tar_path);
+            bail!(
+                "docker volume export for '{vol_trimmed}' produced an empty (0-byte) tar archive \
+                 (verify helper image '{image}' includes `tar` and did not suppress stdout)"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_tar_path, fs::Permissions::from_mode(0o600));
+        }
+
+        if let Err(err) = fs::rename(&tmp_tar_path, &final_tar_path) {
+            let _ = fs::remove_file(&tmp_tar_path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to finalize volume export archive '{}'",
+                    final_tar_path.display()
+                )
+            });
+        }
+
+        exported.push(final_tar_path);
     }
 
-    Ok(exported)
+    Ok((exported, warnings))
 }
 
 #[cfg(test)]
@@ -1387,6 +1566,8 @@ mod tests {
         let dir = tempdir().expect("create tempdir");
         let out_dir = dir.path().join("volumes");
         let mock = MockRunner::new();
+        mock.push_response("docker", CommandOutput::ok("fake-tar-bytes-1"));
+        mock.push_response("docker", CommandOutput::ok("fake-tar-bytes-2"));
 
         let volumes = vec![
             "pg_data".to_string(),
@@ -1410,25 +1591,45 @@ mod tests {
             exported,
             vec![out_dir.join("pg_data.tar"), out_dir.join("redis_data.tar")]
         );
-
-        let canonical_out = fs::canonicalize(&out_dir).unwrap();
-        let expected_dst_mount = format!("{}:/dst", canonical_out.to_string_lossy());
+        assert!(out_dir.join("pg_data.tar").is_file());
+        assert!(out_dir.join("redis_data.tar").is_file());
+        assert!(!out_dir.join(".pg_data.tar.tmp").exists());
 
         let calls = mock.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].program, "docker");
         assert_eq!(calls[0].timeout_secs, Some(300));
         assert!(calls[0].args.contains(&"pg_data:/src:ro".to_string()));
-        assert!(calls[0].args.contains(&expected_dst_mount));
+        assert!(
+            calls[0].args.windows(2).any(|w| w == ["--entrypoint", ""]),
+            "helper container must clear image ENTRYPOINT with `--entrypoint \"\"`: {:?}",
+            calls[0].args
+        );
+        assert!(
+            !calls[0].args.iter().any(|a| a.ends_with(":/dst")),
+            "streaming volume export must not bind-mount host output directory into container: {:?}",
+            calls[0].args
+        );
         assert!(calls[0]
             .args
             .contains(&"registry.local/alpine:3.20".to_string()));
-        assert!(calls[0].args.contains(&"/dst/pg_data.tar".to_string()));
+        assert!(
+            calls[0].args.ends_with(&[
+                "tar".to_string(),
+                "-cf".to_string(),
+                "-".to_string(),
+                "-C".to_string(),
+                "/src".to_string(),
+                ".".to_string(),
+            ]),
+            "helper container must stream tar archive over stdout: {:?}",
+            calls[0].args
+        );
         assert!(calls[1].args.contains(&"redis_data:/src:ro".to_string()));
-        assert!(calls[1].args.contains(&"/dst/redis_data.tar".to_string()));
 
         // Blank helper image falls back to "alpine:latest"
         let fallback_mock = MockRunner::new();
+        fallback_mock.push_response("docker", CommandOutput::ok("fake-tar-bytes-3"));
         export_named_volumes(
             &fallback_mock,
             &["pg_data".to_string()],
@@ -1438,6 +1639,24 @@ mod tests {
             None,
         )
         .expect("blank helper image should fall back to alpine:latest");
+
+        // Empty (0-byte) stdout archive is rejected and cleaned up without leaving `.tar` or `.tmp`
+        let empty_out_dir = dir.path().join("empty_tar_check");
+        let empty_mock = MockRunner::new();
+        empty_mock.push_response("docker", CommandOutput::ok(""));
+        let empty_err = export_named_volumes(
+            &empty_mock,
+            &["pg_data".to_string()],
+            &[],
+            &empty_out_dir,
+            "alpine:latest",
+            None,
+        )
+        .expect_err("0-byte tar export must be rejected")
+        .to_string();
+        assert!(empty_err.contains("empty (0-byte) tar archive"), "unexpected: {empty_err}");
+        assert!(!empty_out_dir.join("pg_data.tar").exists());
+        assert!(!empty_out_dir.join(".pg_data.tar.tmp").exists());
         assert!(fallback_mock.calls()[0]
             .args
             .contains(&"alpine:latest".to_string()));
@@ -2069,5 +2288,215 @@ mod tests {
             validate_docker_bind_host_dir("/var/backups/meta/volumes", "volume export directory")
                 .is_ok()
         );
+
+        // Leading '-' or whitespace in helper image must be rejected
+        for bad_img in ["--privileged", "-v", "alpine latest"] {
+            assert!(
+                validate_docker_helper_image(bad_img).is_err(),
+                "helper image '{bad_img}' must be rejected"
+            );
+            let tmp = tempdir().unwrap();
+            let mock = MockRunner::new();
+            let exp_err = export_named_volumes(
+                &mock,
+                &["pg_data".to_string()],
+                &[],
+                tmp.path(),
+                bad_img,
+                None,
+            )
+            .expect_err("export_named_volumes must reject unsafe helper image");
+            assert!(exp_err.to_string().contains("invalid Docker helper image"));
+            assert!(mock.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_generate_compose_preserves_bind_propagation_and_export_passes_root_user() {
+        let inspect_json = r#"[
+          {
+            "Name": "/clouddrive2",
+            "Config": { "Image": "cloudnas/clouddrive2:latest" },
+            "HostConfig": { "NetworkMode": "host" },
+            "Mounts": [
+              {
+                "Type": "bind",
+                "Source": "/mnt/clouddrive",
+                "Destination": "/CloudNAS",
+                "RW": true,
+                "Propagation": "shared"
+              },
+              {
+                "Type": "bind",
+                "Source": "/srv/media",
+                "Destination": "/media",
+                "RW": false,
+                "Propagation": "rslave"
+              },
+              {
+                "Type": "bind",
+                "Source": "/srv/cfg",
+                "Destination": "/cfg",
+                "RW": true,
+                "Propagation": "rprivate"
+              }
+            ],
+            "NetworkSettings": { "Networks": {} }
+          }
+        ]"#;
+
+        let generated = generate_compose_from_inspect(inspect_json).expect("generate compose");
+        let parsed: ComposeFile = serde_yaml::from_str(&generated.compose_yaml).unwrap();
+        let cd2 = parsed.services.get("clouddrive2").unwrap();
+        assert_eq!(
+            cd2.volumes,
+            vec![
+                "/mnt/clouddrive:/CloudNAS:shared",
+                "/srv/media:/media:ro,rslave",
+                "/srv/cfg:/cfg",
+            ]
+        );
+
+        // export_named_volumes must pass `--user 0:0` so non-root default helper images can read 0600 files
+        let dir = tempdir().unwrap();
+        let mock = MockRunner::new();
+        mock.push_response("docker", CommandOutput::ok("tar-payload"));
+        export_named_volumes(
+            &mock,
+            &["pg_data".to_string()],
+            &[],
+            dir.path(),
+            "custom/helper:latest",
+            Some(600),
+        )
+        .expect("export should succeed");
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        let user_pos = calls[0]
+            .args
+            .iter()
+            .position(|a| a == "--user")
+            .expect("export docker run must pass --user 0:0");
+        assert_eq!(calls[0].args.get(user_pos + 1).map(String::as_str), Some("0:0"));
+
+        // Live-changing tar warning (exit 1 + "file changed as we read it" with non-empty archive)
+        // is tolerated ONLY when allow_live_changes = true; fails strictly when false.
+        struct LiveChangeRunner;
+        impl CommandRunner for LiveChangeRunner {
+            fn run(&self, _spec: &CommandSpec) -> Result<CommandOutput> {
+                Ok(CommandOutput::err(1, "tar: ./session.tmp: file changed as we read it\n"))
+            }
+            fn run_to_file(&self, _spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
+                fs::write(stdout_path, b"non-empty-tar-payload")?;
+                Ok(CommandOutput::err(1, "tar: ./session.tmp: file changed as we read it\n"))
+            }
+        }
+        let live_dir = tempdir().unwrap();
+        let (paths, live_warnings) = export_named_volumes_with_live_tolerance(
+            &LiveChangeRunner,
+            &["cache_vol".to_string()],
+            &[],
+            live_dir.path(),
+            "alpine:latest",
+            None,
+            true,
+        )
+        .expect("live-change tar exit 1 should be tolerated with warning when allow_live_changes=true");
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].is_file());
+        assert_eq!(live_warnings.len(), 1);
+        assert!(live_warnings[0].contains("cache_vol"));
+
+        let strict_dir = tempdir().unwrap();
+        assert!(
+            export_named_volumes_with_live_tolerance(
+                &LiveChangeRunner,
+                &["db_vol".to_string()],
+                &[],
+                strict_dir.path(),
+                "alpine:latest",
+                None,
+                false,
+            )
+            .is_err(),
+            "quiesced volume export must strictly fail on tar exit 1"
+        );
+
+        // BusyBox `tar` vanished-file diagnostic (`tar: can't open './...': No such file or directory`)
+        // is also tolerated for live volumes, while `tar: short read` and `Permission denied` remain fatal.
+        assert!(is_tar_live_change_warning(
+            "tar: can't open './tmp/cache.123': No such file or directory\n"
+        ));
+        assert!(!is_tar_live_change_warning("tar: short read\n"));
+        assert!(!is_tar_live_change_warning(
+            "tar: can't open './secret': Permission denied\n"
+        ));
+        assert!(!is_tar_live_change_warning(
+            "tar: can't open './x': No such file or directory\ntar: short read\n"
+        ));
+        assert!(!is_tar_live_change_warning(
+            "tar: can't open './x': No such file or directory\ntar: write error: Broken pipe\n"
+        ));
+
+        // M9: Case-insensitive archive filename collision (`App_Data` vs `app_data`) must fail
+        let ci_dir = tempdir().unwrap();
+        let ci_mock = MockRunner::new();
+        let ci_err = export_named_volumes(
+            &ci_mock,
+            &["App_Data".to_string(), "app_data".to_string()],
+            &[],
+            ci_dir.path(),
+            "alpine:latest",
+            None,
+        )
+        .expect_err("case-insensitive duplicate archive filename must be rejected");
+        assert!(ci_err.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn test_round5_host_ip_ephemeral_port_and_live_tar_warnings() {
+        // M4: Non-wildcard HostIp with empty HostPort preserves `127.0.0.1::80` and `[::1]::80`
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            "80/tcp".to_string(),
+            Some(vec![
+                InspectPortBinding {
+                    host_ip: "127.0.0.1".into(),
+                    host_port: String::new(),
+                },
+                InspectPortBinding {
+                    host_ip: "::1".into(),
+                    host_port: String::new(),
+                },
+                InspectPortBinding {
+                    host_ip: "0.0.0.0".into(),
+                    host_port: String::new(),
+                },
+            ]),
+        );
+        let formatted = format_port_bindings(&bindings);
+        assert!(formatted.contains(&"127.0.0.1::80".to_string()), "{formatted:?}");
+        assert!(formatted.contains(&"[::1]::80".to_string()), "{formatted:?}");
+        assert!(formatted.contains(&"80".to_string()), "{formatted:?}");
+
+        // M7-tar: Accepts GNU `file shrank by`, `socket ignored`, and BusyBox `tar: ...: No such file or directory`
+        assert!(is_tar_live_change_warning(
+            "tar: ./app.log: file shrank by 128 bytes; padding with zeros\n\
+             tar: ./run.sock: socket ignored\n\
+             tar: ./tmp/gone: No such file or directory\n"
+        ));
+        // Still rejects fatal write errors mixed with benign warnings
+        assert!(!is_tar_live_change_warning(
+            "tar: ./app.log: file shrank by 128 bytes\n\
+             tar: short write\n"
+        ));
+
+        // H2: Combined volume archive name validation catches cross-batch case-insensitive collisions
+        let err = validate_volume_archive_names(
+            &["Pre_Vol".to_string(), "pre_vol".to_string()],
+            &[],
+        )
+        .expect_err("cross-batch case-insensitive collision must fail");
+        assert!(err.to_string().contains("duplicate"));
     }
 }

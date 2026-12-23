@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::{BackupMode, Config};
+use crate::config::{BackupMode, Config, ExportVolumesMode};
 use crate::inventory::docker_compose::{
     generate_compose_from_inspect_with_networks, is_anonymous_docker_volume,
 };
@@ -100,9 +100,7 @@ fn run_stdout_opt(runner: &dyn CommandRunner, spec: &CommandSpec) -> Option<Stri
 fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let serialized = serde_json::to_string_pretty(value)
         .with_context(|| format!("failed to serialize JSON for '{}'", path.display()))?;
-    fs::write(path, serialized)
-        .with_context(|| format!("failed to write '{}'", path.display()))?;
-    Ok(())
+    write_secret_file(path, &serialized)
 }
 
 #[cfg(unix)]
@@ -121,23 +119,46 @@ fn set_unix_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_unix_mode(_path: &Path, _mode: u32) {}
 
-/// Verifies that `meta_dir` is either empty or already owned by alpine-vault (contains
-/// `.alpine-vault-meta`, `manifest.json`, or `system.json`) before wiping its contents.
+/// Returns `true` if `dir` contains a valid alpine-vault `manifest.json` + `system.json` pair
+/// (preventing unrelated directories such as PWA/Node apps with a `manifest.json` from being wiped).
+pub(crate) fn is_verified_alpine_vault_meta_dir(dir: &Path) -> bool {
+    if dir.join(META_DIR_MARKER).is_file() {
+        return true;
+    }
+    let manifest_path = dir.join("manifest.json");
+    let system_path = dir.join("system.json");
+    if !manifest_path.is_file() || !system_path.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    serde_json::from_str::<Manifest>(&raw).is_ok_and(|m| m.schema_version >= 1)
+}
+
+/// Verifies that `meta_dir` is either empty (ignoring ext2/3/4 `lost+found`) or already owned
+/// by alpine-vault (contains `.alpine-vault-meta`, or a valid `manifest.json` + `system.json`
+/// pair) before wiping its contents.
 fn ensure_safe_to_clean_meta_dir(dir: &Path) -> Result<()> {
-    let mut rd = fs::read_dir(dir)
-        .with_context(|| format!("failed to inspect metadata directory '{}'", dir.display()))?;
-    let first = rd.next().transpose()?;
-    if first.is_none() {
+    let mut has_user_entry = false;
+    for entry_res in fs::read_dir(dir)
+        .with_context(|| format!("failed to inspect metadata directory '{}'", dir.display()))?
+    {
+        let entry = entry_res?;
+        if entry.file_name().to_str() == Some("lost+found") {
+            continue;
+        }
+        has_user_entry = true;
+        break;
+    }
+    if !has_user_entry {
         return Ok(());
     }
-    if dir.join(META_DIR_MARKER).is_file()
-        || dir.join("manifest.json").is_file()
-        || dir.join("system.json").is_file()
-    {
+    if is_verified_alpine_vault_meta_dir(dir) {
         return Ok(());
     }
     anyhow::bail!(
-        "refusing to clean non-empty metadata directory '{}' because it does not contain '{}' or 'manifest.json'/'system.json'; \
+        "refusing to clean non-empty metadata directory '{}' because it does not contain '{}' or a valid alpine-vault 'manifest.json' + 'system.json' pair; \
          point repository.meta_dir to a dedicated empty directory to prevent accidental data loss",
         dir.display(),
         META_DIR_MARKER
@@ -149,7 +170,10 @@ fn clean_dir_contents(dir: &Path) -> Result<()> {
         .with_context(|| format!("failed to read directory '{}'", dir.display()))?
     {
         let entry = entry?;
-        if entry.file_name().to_str() == Some(META_DIR_MARKER) {
+        if matches!(
+            entry.file_name().to_str(),
+            Some(META_DIR_MARKER) | Some("lost+found")
+        ) {
             continue;
         }
         let path = entry.path();
@@ -195,19 +219,27 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     }
 }
 
-fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -> Vec<Value> {
+fn is_docker_missing_container_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such object")
+        || lower.contains("no such container")
+        || lower.contains("not found")
+}
+
+fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -> Result<Vec<Value>> {
     if ids.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let inspect_spec = CommandSpec::new("docker")
         .arg("inspect")
         .args(ids.iter().cloned())
         .timeout_secs(PROBE_TIMEOUT_SECS);
     match runner.run(&inspect_spec) {
-        Ok(out) if out.success() => serde_json::from_str::<Vec<Value>>(out.stdout.trim()).unwrap_or_default(),
+        Ok(out) if out.success() => serde_json::from_str::<Vec<Value>>(out.stdout.trim())
+            .context("failed to parse `docker inspect` JSON array output"),
         Ok(out) => {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
-                if !arr.is_empty() {
+                if !arr.is_empty() && is_docker_missing_container_error(&out.stderr) {
                     tracing::warn!(
                         exit_code = out.status_code,
                         surviving = arr.len(),
@@ -215,7 +247,7 @@ fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -
                         stderr = %out.stderr.trim(),
                         "docker inspect exited non-zero (container likely vanished mid-batch); using surviving containers from stdout"
                     );
-                    return arr;
+                    return Ok(arr);
                 }
             }
             tracing::warn!(
@@ -230,49 +262,48 @@ fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -
                     .timeout_secs(PROBE_TIMEOUT_SECS);
                 match runner.run(&single_spec) {
                     Ok(single_out) if single_out.success() => {
-                        match serde_json::from_str::<Vec<Value>>(single_out.stdout.trim()) {
-                            Ok(entries) => surviving.extend(entries),
-                            Err(err) => {
-                                tracing::warn!(
-                                    container_id = %id,
-                                    error = %err,
-                                    "failed to parse individual docker inspect JSON; skipping container"
-                                );
-                            }
-                        }
+                        let entries = serde_json::from_str::<Vec<Value>>(single_out.stdout.trim())
+                            .with_context(|| {
+                                format!("failed to parse `docker inspect {id}` JSON output")
+                            })?;
+                        surviving.extend(entries);
                     }
-                    Ok(single_out) => {
+                    Ok(single_out) if is_docker_missing_container_error(&single_out.stderr) => {
                         tracing::warn!(
                             container_id = %id,
                             exit_code = single_out.status_code,
                             stderr = %single_out.stderr.trim(),
-                            "container vanished or failed individual docker inspect; skipping"
+                            "container vanished between `docker ps` and `docker inspect`; skipping"
+                        );
+                    }
+                    Ok(single_out) => {
+                        anyhow::bail!(
+                            "`docker inspect {id}` failed with non-vanished error (exit {}): {}; \
+                             refusing to proceed with an incomplete Docker inventory",
+                            single_out.status_code,
+                            single_out.stderr.trim()
                         );
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            container_id = %id,
-                            error = %err,
-                            "individual docker inspect failed to execute; skipping"
-                        );
+                        return Err(err).with_context(|| {
+                            format!("individual `docker inspect {id}` failed to execute")
+                        });
                     }
                 }
             }
-            surviving
+            Ok(surviving)
         }
-        Err(err) => {
-            tracing::debug!(error = %err, "docker inspect command failed to run");
-            Vec::new()
-        }
+        Err(err) => Err(err).context("batch `docker inspect` failed to execute"),
     }
 }
 
 /// Runs `docker inspect` across all container IDs (chunked in batches of `DOCKER_INSPECT_BATCH_SIZE`
 /// to avoid `ARG_MAX` and single-call timeouts on hosts with hundreds of historical containers),
-/// resilient to a container vanishing between `docker ps -aq` and `docker inspect`.
-fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Option<String> {
+/// resilient to a container vanishing between `docker ps -aq` and `docker inspect` while still
+/// surfacing daemon/permission/JSON errors loudly.
+fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Result<Option<String>> {
     if ids.is_empty() {
-        return None;
+        return Ok(None);
     }
     if ids.len() <= DOCKER_INSPECT_BATCH_SIZE {
         // Fast single-batch path preserves exact raw stdout when the batch succeeds.
@@ -281,10 +312,10 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
             .args(ids.iter().cloned())
             .timeout_secs(PROBE_TIMEOUT_SECS);
         match runner.run(&inspect_spec) {
-            Ok(out) if out.success() => return Some(out.stdout),
+            Ok(out) if out.success() => return Ok(Some(out.stdout)),
             Ok(out) => {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
-                    if !arr.is_empty() {
+                    if !arr.is_empty() && is_docker_missing_container_error(&out.stderr) {
                         tracing::warn!(
                             exit_code = out.status_code,
                             surviving = arr.len(),
@@ -292,7 +323,7 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
                             stderr = %out.stderr.trim(),
                             "docker inspect exited non-zero (container likely vanished mid-batch); using surviving containers from stdout"
                         );
-                        return Some(out.stdout);
+                        return Ok(Some(out.stdout));
                     }
                 }
                 tracing::warn!(
@@ -307,67 +338,67 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Opti
                         .timeout_secs(PROBE_TIMEOUT_SECS);
                     match runner.run(&single_spec) {
                         Ok(single_out) if single_out.success() => {
-                            if let Ok(entries) =
+                            let entries =
                                 serde_json::from_str::<Vec<Value>>(single_out.stdout.trim())
-                            {
-                                surviving.extend(entries);
-                            }
+                                    .with_context(|| {
+                                        format!("failed to parse `docker inspect {id}` JSON output")
+                                    })?;
+                            surviving.extend(entries);
                         }
-                        Ok(single_out) => {
+                        Ok(single_out) if is_docker_missing_container_error(&single_out.stderr) => {
                             tracing::warn!(
                                 container_id = %id,
                                 exit_code = single_out.status_code,
                                 stderr = %single_out.stderr.trim(),
-                                "container vanished or failed individual docker inspect; skipping"
+                                "container vanished between `docker ps` and `docker inspect`; skipping"
+                            );
+                        }
+                        Ok(single_out) => {
+                            anyhow::bail!(
+                                "`docker inspect {id}` failed with non-vanished error (exit {}): {}; \
+                                 refusing to proceed with an incomplete Docker inventory",
+                                single_out.status_code,
+                                single_out.stderr.trim()
                             );
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                container_id = %id,
-                                error = %err,
-                                "individual docker inspect failed to execute; skipping"
-                            );
+                            return Err(err).with_context(|| {
+                                format!("individual `docker inspect {id}` failed to execute")
+                            });
                         }
                     }
                 }
-                return (!surviving.is_empty())
+                return Ok((!surviving.is_empty())
                     .then(|| serde_json::to_string_pretty(&surviving).ok())
-                    .flatten();
+                    .flatten());
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "docker inspect command failed to run");
-                return None;
-            }
+            Err(err) => return Err(err).context("`docker inspect` failed to execute"),
         }
     }
 
     let mut all_entries = Vec::new();
     for chunk in ids.chunks(DOCKER_INSPECT_BATCH_SIZE) {
-        all_entries.extend(inspect_docker_containers_batch(runner, chunk));
+        all_entries.extend(inspect_docker_containers_batch(runner, chunk)?);
     }
     if all_entries.is_empty() {
-        None
+        Ok(None)
     } else {
-        serde_json::to_string_pretty(&all_entries).ok()
+        Ok(serde_json::to_string_pretty(&all_entries).ok())
     }
 }
 
-/// Runs `docker network inspect` across custom network names, resilient to a transient network
-/// vanishing between `docker network ls` and `docker network inspect`:
-/// 1. If batch `docker network inspect` exits non-zero but still wrote a non-empty valid JSON
-///    array of surviving networks to stdout, uses that stdout directly.
-/// 2. Otherwise falls back to inspecting each network name individually, logging a warning
-///    for vanished networks and returning the serialized surviving array.
-fn inspect_docker_networks(runner: &dyn CommandRunner, names: &[String]) -> Option<String> {
+fn inspect_docker_networks_batch(runner: &dyn CommandRunner, names: &[String]) -> Vec<Value> {
     if names.is_empty() {
-        return None;
+        return Vec::new();
     }
     let inspect_spec = CommandSpec::new("docker")
         .args(["network", "inspect"])
         .args(names.iter().cloned())
         .timeout_secs(PROBE_TIMEOUT_SECS);
     match runner.run(&inspect_spec) {
-        Ok(out) if out.success() => Some(out.stdout),
+        Ok(out) if out.success() => {
+            serde_json::from_str::<Vec<Value>>(out.stdout.trim()).unwrap_or_default()
+        }
         Ok(out) => {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
                 if !arr.is_empty() {
@@ -378,7 +409,7 @@ fn inspect_docker_networks(runner: &dyn CommandRunner, names: &[String]) -> Opti
                         stderr = %out.stderr.trim(),
                         "docker network inspect exited non-zero (network likely vanished mid-batch); using surviving networks from stdout"
                     );
-                    return Some(out.stdout);
+                    return arr;
                 }
             }
             tracing::warn!(
@@ -421,16 +452,101 @@ fn inspect_docker_networks(runner: &dyn CommandRunner, names: &[String]) -> Opti
                     }
                 }
             }
-            if surviving.is_empty() {
-                None
-            } else {
-                serde_json::to_string_pretty(&surviving).ok()
-            }
+            surviving
         }
         Err(err) => {
-            tracing::debug!(error = %err, "docker network inspect command failed to run");
-            None
+            tracing::warn!(error = %err, "docker network inspect command failed to run");
+            Vec::new()
         }
+    }
+}
+
+/// Runs `docker network inspect` across custom network names (chunked in batches of
+/// `DOCKER_INSPECT_BATCH_SIZE`), resilient to a transient network vanishing between
+/// `docker network ls` and `docker network inspect`.
+fn inspect_docker_networks(runner: &dyn CommandRunner, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    if names.len() <= DOCKER_INSPECT_BATCH_SIZE {
+        let inspect_spec = CommandSpec::new("docker")
+            .args(["network", "inspect"])
+            .args(names.iter().cloned())
+            .timeout_secs(PROBE_TIMEOUT_SECS);
+        match runner.run(&inspect_spec) {
+            Ok(out) if out.success() => return Some(out.stdout),
+            Ok(out) => {
+                if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
+                    if !arr.is_empty() {
+                        tracing::warn!(
+                            exit_code = out.status_code,
+                            surviving = arr.len(),
+                            requested = names.len(),
+                            stderr = %out.stderr.trim(),
+                            "docker network inspect exited non-zero (network likely vanished mid-batch); using surviving networks from stdout"
+                        );
+                        return Some(out.stdout);
+                    }
+                }
+                tracing::warn!(
+                    exit_code = out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "batch docker network inspect failed without usable stdout; falling back to per-network inspect"
+                );
+                let mut surviving: Vec<Value> = Vec::new();
+                for name in names {
+                    let single_spec = CommandSpec::new("docker")
+                        .args(["network", "inspect", name])
+                        .timeout_secs(PROBE_TIMEOUT_SECS);
+                    match runner.run(&single_spec) {
+                        Ok(single_out) if single_out.success() => {
+                            match serde_json::from_str::<Vec<Value>>(single_out.stdout.trim()) {
+                                Ok(entries) => surviving.extend(entries),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        network = %name,
+                                        error = %err,
+                                        "failed to parse individual docker network inspect JSON; skipping network"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(single_out) => {
+                            tracing::warn!(
+                                network = %name,
+                                exit_code = single_out.status_code,
+                                stderr = %single_out.stderr.trim(),
+                                "network vanished or failed individual docker network inspect; skipping"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                network = %name,
+                                error = %err,
+                                "individual docker network inspect failed to execute; skipping"
+                            );
+                        }
+                    }
+                }
+                return (!surviving.is_empty())
+                    .then(|| serde_json::to_string_pretty(&surviving).ok())
+                    .flatten();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "docker network inspect command failed to run");
+                return None;
+            }
+        }
+    }
+
+    let mut all_entries = Vec::new();
+    for chunk in names.chunks(DOCKER_INSPECT_BATCH_SIZE) {
+        all_entries.extend(inspect_docker_networks_batch(runner, chunk));
+    }
+    if all_entries.is_empty() {
+        None
+    } else {
+        serde_json::to_string_pretty(&all_entries).ok()
     }
 }
 
@@ -620,6 +736,44 @@ fn collect_macos_launchd_services() -> Vec<LaunchdServiceEntry> {
     collect_launchd_services_from(&search_dirs)
 }
 
+struct InventorySecretsGuard<'a> {
+    meta_dir: &'a Path,
+    docker_dir: &'a Path,
+    armed: bool,
+}
+
+impl<'a> InventorySecretsGuard<'a> {
+    fn new(meta_dir: &'a Path, docker_dir: &'a Path, enabled: bool) -> Self {
+        Self {
+            meta_dir,
+            docker_dir,
+            armed: enabled,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InventorySecretsGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for name in ["containers-inspect.json", "docker-compose.generated.yml"] {
+            let p = self.docker_dir.join(name);
+            if p.exists() {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        let db_dumps_dir = self.meta_dir.join("db_dumps");
+        if db_dumps_dir.exists() {
+            let _ = fs::remove_dir_all(&db_dumps_dir);
+        }
+    }
+}
+
 /// Collects host OS, package/service, and Docker inventory into `meta_dir` and returns the
 /// top-level `Manifest` (also persisted as `meta_dir/manifest.json`).
 pub fn collect_inventory(
@@ -662,6 +816,11 @@ pub fn collect_inventory(
         )
     })?;
     set_unix_mode(&docker_dir, 0o700);
+    let mut secrets_guard = InventorySecretsGuard::new(
+        meta_dir,
+        &docker_dir,
+        cfg.backup.cleanup_sensitive_meta_after_backup,
+    );
 
     let db_dumps_dir = meta_dir.join("db_dumps");
     fs::create_dir_all(&db_dumps_dir).with_context(|| {
@@ -886,6 +1045,17 @@ pub fn collect_inventory(
     )
     .is_some();
 
+    let docker_explicitly_required = cfg.backup.export_docker_volumes == ExportVolumesMode::Always
+        || cfg.backup.auto_include_docker_binds
+        || !cfg.quiesce.stop_docker_containers.is_empty();
+    if !docker_available && docker_explicitly_required {
+        anyhow::bail!(
+            "Docker daemon is unreachable (`docker info` failed), but Docker is explicitly required by configuration \
+             (export_docker_volumes = 'always', auto_include_docker_binds = true, or quiesce.stop_docker_containers is non-empty); \
+             refusing to continue with a backup missing Docker containers and volumes"
+        );
+    }
+
     let mut container_count = 0usize;
     let mut named_volumes_set: BTreeSet<String> = BTreeSet::new();
     let mut bind_mount_sources: Vec<String> = Vec::new();
@@ -933,69 +1103,89 @@ pub fn collect_inventory(
             write_json_pretty(&docker_dir.join("networks.json"), &net_entries)?;
         }
 
-        if let Some(ps_out) = run_stdout_opt(
-            runner,
-            &CommandSpec::new("docker")
-                .args(["ps", "-aq"])
-                .timeout_secs(PROBE_TIMEOUT_SECS),
-        ) {
-            let ids: Vec<String> = ps_out.split_whitespace().map(ToString::to_string).collect();
-            if let Some(inspect_json) = inspect_docker_containers(runner, &ids) {
-                write_secret_file(&docker_dir.join("containers-inspect.json"), &inspect_json)
-                    .context("failed to write containers-inspect.json")?;
+        let ps_out = runner
+            .run(
+                &CommandSpec::new("docker")
+                    .args(["ps", "-aq"])
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .context("failed to execute `docker ps -aq` during inventory collection")?;
+        if !ps_out.success() {
+            anyhow::bail!(
+                "`docker ps -aq` failed during inventory collection (exit {}): {}; \
+                 refusing to continue with an incomplete Docker container/volume manifest",
+                ps_out.status_code,
+                ps_out.stderr.trim()
+            );
+        }
+        let ids: Vec<String> = ps_out
+            .stdout
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        if let Some(inspect_json) = inspect_docker_containers(runner, &ids)? {
+            write_secret_file(&docker_dir.join("containers-inspect.json"), &inspect_json)
+                .context("failed to write containers-inspect.json")?;
 
-                let generated = generate_compose_from_inspect_with_networks(
-                    &inspect_json,
-                    networks_inspect_json.as_deref(),
-                )
-                .context("failed to generate compose inventory from docker inspect")?;
+            let generated = generate_compose_from_inspect_with_networks(
+                &inspect_json,
+                networks_inspect_json.as_deref(),
+            )
+            .context("failed to generate compose inventory from docker inspect")?;
 
-                write_secret_file(
-                    &docker_dir.join("docker-compose.generated.yml"),
-                    &generated.compose_yaml,
-                )
-                .context("failed to write docker-compose.generated.yml")?;
+            write_secret_file(
+                &docker_dir.join("docker-compose.generated.yml"),
+                &generated.compose_yaml,
+            )
+            .context("failed to write docker-compose.generated.yml")?;
 
-                write_json_pretty(
-                    &docker_dir.join("compose-files-index.json"),
-                    &generated.compose_file_paths,
-                )?;
+            write_json_pretty(
+                &docker_dir.join("compose-files-index.json"),
+                &generated.compose_file_paths,
+            )?;
 
-                container_count = generated.container_count;
-                named_volumes_set.extend(generated.named_volumes);
-                bind_mount_sources = generated.bind_mount_sources;
-                compose_file_paths = generated.compose_file_paths;
-                running_volume_containers = generated.running_volume_containers;
-            }
+            container_count = generated.container_count;
+            named_volumes_set.extend(generated.named_volumes);
+            bind_mount_sources = generated.bind_mount_sources;
+            compose_file_paths = generated.compose_file_paths;
+            running_volume_containers = generated.running_volume_containers;
         }
 
-        if let Some(vol_out) = run_stdout_opt(
-            runner,
-            &CommandSpec::new("docker")
-                .args(["volume", "ls", "--format", "{{json .}}"])
-                .timeout_secs(PROBE_TIMEOUT_SECS),
-        ) {
-            let vol_entries = parse_json_lines(&vol_out);
-            for entry in &vol_entries {
-                if let Some(name) = entry.get("Name").and_then(Value::as_str) {
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty() {
-                        if !cfg.backup.include_anonymous_docker_volumes
-                            && is_anonymous_docker_volume(trimmed)
-                            && !named_volumes_set.contains(trimmed)
-                        {
-                            tracing::debug!(
-                                volume = trimmed,
-                                "skipping unmounted anonymous 64-hex Docker volume"
-                            );
-                            continue;
-                        }
-                        named_volumes_set.insert(trimmed.to_string());
+        let vol_out = runner
+            .run(
+                &CommandSpec::new("docker")
+                    .args(["volume", "ls", "--format", "{{json .}}"])
+                    .timeout_secs(PROBE_TIMEOUT_SECS),
+            )
+            .context("failed to execute `docker volume ls` during inventory collection")?;
+        if !vol_out.success() {
+            anyhow::bail!(
+                "`docker volume ls` failed during inventory collection (exit {}): {}; \
+                 refusing to continue with an incomplete Docker named volume list",
+                vol_out.status_code,
+                vol_out.stderr.trim()
+            );
+        }
+        let vol_entries = parse_json_lines(&vol_out.stdout);
+        for entry in &vol_entries {
+            if let Some(name) = entry.get("Name").and_then(Value::as_str) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    if !cfg.backup.include_anonymous_docker_volumes
+                        && is_anonymous_docker_volume(trimmed)
+                        && !named_volumes_set.contains(trimmed)
+                    {
+                        tracing::debug!(
+                            volume = trimmed,
+                            "skipping unmounted anonymous 64-hex Docker volume"
+                        );
+                        continue;
                     }
+                    named_volumes_set.insert(trimmed.to_string());
                 }
             }
-            write_json_pretty(&docker_dir.join("volumes.json"), &vol_entries)?;
         }
+        write_json_pretty(&docker_dir.join("volumes.json"), &vol_entries)?;
 
         // Remove volumes listed in `cfg.backup.exclude_docker_volumes` from `named_volumes`
         // and record them in `excluded_docker_volumes` instead.
@@ -1043,6 +1233,7 @@ pub fn collect_inventory(
         running_volume_containers,
     };
     write_json_pretty(&meta_dir.join("manifest.json"), &manifest)?;
+    secrets_guard.disarm();
 
     Ok(manifest)
 }
@@ -1742,11 +1933,176 @@ enabled = false
         let ids: Vec<String> = (0..105).map(|i| format!("cid{i:03}")).collect();
         batch_mock.push_response("docker", CommandOutput::ok(sample_inspect_json()));
         batch_mock.push_response("docker", CommandOutput::ok("[]"));
-        let res = inspect_docker_containers(&batch_mock, &ids);
+        let res = inspect_docker_containers(&batch_mock, &ids).unwrap();
         assert!(res.is_some());
         let calls = batch_mock.calls();
         assert_eq!(calls.len(), 2, "105 containers should be split into 2 batches (100 + 5)");
         assert_eq!(calls[0].args.len(), 101); // "inspect" + 100 IDs
         assert_eq!(calls[1].args.len(), 6);   // "inspect" + 5 IDs
+    }
+
+    #[test]
+    fn test_ensure_safe_to_clean_meta_dir_rejects_unrelated_pwa_manifest_json() {
+        let dir = tempdir().unwrap();
+        let pwa_dir = dir.path().join("webapp");
+        fs::create_dir_all(&pwa_dir).unwrap();
+        // A PWA/Node project has `manifest.json` (without `.alpine-vault-meta` or valid alpine-vault `Manifest` + `system.json`)
+        fs::write(
+            pwa_dir.join("manifest.json"),
+            r#"{"name":"My Web App","short_name":"App","start_url":"/"}"#,
+        )
+        .unwrap();
+        let app_code = pwa_dir.join("index.html");
+        fs::write(&app_code, b"<html>precious</html>").unwrap();
+
+        let mock = MockRunner::new();
+        let cfg = sample_alpine_config();
+        let err = collect_inventory(&mock, &cfg, TargetOs::Alpine, &pwa_dir)
+            .expect_err("directory with only unrelated manifest.json must NOT be wiped")
+            .to_string();
+        assert!(
+            err.contains("refusing to clean non-empty metadata directory"),
+            "unexpected error: {err}"
+        );
+        assert!(app_code.is_file(), "unrelated app files must remain intact");
+
+        // Even if both `manifest.json` and `system.json` exist, invalid Manifest JSON must still be refused
+        fs::write(pwa_dir.join("system.json"), r#"{"unrelated":true}"#).unwrap();
+        assert!(collect_inventory(&mock, &cfg, TargetOs::Alpine, &pwa_dir).is_err());
+        assert!(app_code.is_file());
+    }
+
+    #[test]
+    fn test_collect_inventory_fails_loudly_when_docker_ps_or_volume_ls_fails_after_docker_info() {
+        let cfg = sample_alpine_config();
+
+        // 1. docker info succeeds, but `docker ps -aq` fails -> MUST return Err, not silently empty
+        let dir1 = tempdir().unwrap();
+        let mock1 = MockRunner::new();
+        mock1.push_response("hostname", CommandOutput::ok("node1\n"));
+        mock1.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock1.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock1.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock1.push_response("docker ps -aq", CommandOutput::err(1, "daemon timeout"));
+        let err1 = collect_inventory(&mock1, &cfg, TargetOs::Alpine, &dir1.path().join("meta"))
+            .expect_err("docker ps -aq failure must fail inventory instead of silently dropping containers")
+            .to_string();
+        assert!(err1.contains("docker ps"), "unexpected error: {err1}");
+
+        // 2. docker info & docker ps succeed, but `docker volume ls` fails -> MUST return Err
+        let dir2 = tempdir().unwrap();
+        let mock2 = MockRunner::new();
+        mock2.push_response("hostname", CommandOutput::ok("node2\n"));
+        mock2.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        mock2.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        mock2.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        mock2.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock2.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::err(1, "volume driver error"),
+        );
+        let err2 = collect_inventory(&mock2, &cfg, TargetOs::Alpine, &dir2.path().join("meta"))
+            .expect_err("docker volume ls failure must fail inventory instead of silently dropping volumes")
+            .to_string();
+        assert!(err2.contains("docker volume ls"), "unexpected error: {err2}");
+
+        // 3. inspect_docker_networks batches > 100 custom networks
+        let net_mock = MockRunner::new();
+        let nets: Vec<String> = (0..105).map(|i| format!("net_{i:03}")).collect();
+        net_mock.push_response("docker", CommandOutput::ok("[]"));
+        net_mock.push_response("docker", CommandOutput::ok("[]"));
+        let _ = inspect_docker_networks(&net_mock, &nets);
+        assert_eq!(
+            net_mock.calls().len(),
+            2,
+            "105 custom networks should be chunked into 2 inspect batches"
+        );
+    }
+
+    #[test]
+    fn test_collect_inventory_fails_when_docker_required_but_daemon_unreachable() {
+        let make_failing_docker_mock = || {
+            let m = MockRunner::new();
+            m.push_response("hostname", CommandOutput::ok("node1\n"));
+            m.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+            m.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+            m.push_response("docker info", CommandOutput::err(1, "Cannot connect to Docker daemon"));
+            m
+        };
+
+        // 1. export_docker_volumes = "always" -> MUST fail
+        let mut cfg_always = sample_alpine_config();
+        cfg_always.backup.export_docker_volumes = ExportVolumesMode::Always;
+        let d1 = tempdir().unwrap();
+        let err1 = collect_inventory(&make_failing_docker_mock(), &cfg_always, TargetOs::Alpine, d1.path())
+            .expect_err("unreachable Docker with export_docker_volumes=always must fail")
+            .to_string();
+        assert!(err1.contains("Docker daemon is unreachable"), "unexpected: {err1}");
+
+        // 2. auto_include_docker_binds = true -> MUST fail
+        let mut cfg_binds = sample_alpine_config();
+        cfg_binds.backup.auto_include_docker_binds = true;
+        let d2 = tempdir().unwrap();
+        let err2 = collect_inventory(&make_failing_docker_mock(), &cfg_binds, TargetOs::Alpine, d2.path())
+            .expect_err("unreachable Docker with auto_include_docker_binds=true must fail")
+            .to_string();
+        assert!(err2.contains("Docker daemon is unreachable"), "unexpected: {err2}");
+
+        // 3. stop_docker_containers non-empty -> MUST fail
+        let mut cfg_stop = sample_alpine_config();
+        cfg_stop.quiesce.stop_docker_containers = vec!["postgres".to_string()];
+        let d3 = tempdir().unwrap();
+        let err3 = collect_inventory(&make_failing_docker_mock(), &cfg_stop, TargetOs::Alpine, d3.path())
+            .expect_err("unreachable Docker with stop_docker_containers must fail")
+            .to_string();
+        assert!(err3.contains("Docker daemon is unreachable"), "unexpected: {err3}");
+
+        // 4. Optional Docker (auto, no binds, no stop_docker_containers) -> succeeds with docker_available=false
+        let cfg_opt = sample_alpine_config();
+        let d4 = tempdir().unwrap();
+        let manifest = collect_inventory(&make_failing_docker_mock(), &cfg_opt, TargetOs::Alpine, d4.path())
+            .expect("optional Docker should succeed when daemon unreachable");
+        assert!(!manifest.docker_available);
+
+        // 5. Mid-Stage 2 failure (e.g. `docker volume ls` fails AFTER `containers-inspect.json` and
+        //    `docker-compose.generated.yml` were written) scrubs plaintext secrets when cleanup is enabled
+        let d5 = tempdir().unwrap();
+        let m5 = MockRunner::new();
+        m5.push_response("hostname", CommandOutput::ok("node1\n"));
+        m5.push_response("uname -m", CommandOutput::ok("x86_64\n"));
+        m5.push_response("uname -r", CommandOutput::ok("6.6.0\n"));
+        m5.push_response("docker info", CommandOutput::ok("Server Version: 26.1\n"));
+        m5.push_response(
+            "docker info --format {{.DockerRootDir}}",
+            CommandOutput::ok("/var/lib/docker\n"),
+        );
+        m5.push_response(
+            "docker network ls --format {{json .}}",
+            CommandOutput::ok(""),
+        );
+        m5.push_response("docker ps -aq", CommandOutput::ok("cid1\n"));
+        m5.push_response("docker inspect cid1", CommandOutput::ok(sample_inspect_json()));
+        m5.push_response(
+            "docker volume ls --format {{json .}}",
+            CommandOutput::err(1, "daemon timeout"),
+        );
+        let mut cfg_scrub = sample_alpine_config();
+        cfg_scrub.backup.cleanup_sensitive_meta_after_backup = true;
+        let err5 = collect_inventory(&m5, &cfg_scrub, TargetOs::Alpine, d5.path())
+            .expect_err("docker volume ls failure must return Err")
+            .to_string();
+        assert!(err5.contains("docker volume ls"));
+        assert!(
+            !d5.path().join("docker/containers-inspect.json").exists(),
+            "plaintext containers-inspect.json must be scrubbed on mid-Stage 2 failure"
+        );
+        assert!(
+            !d5.path().join("docker/docker-compose.generated.yml").exists(),
+            "plaintext docker-compose.generated.yml must be scrubbed on mid-Stage 2 failure"
+        );
+        assert!(
+            !d5.path().join("db_dumps").exists(),
+            "empty db_dumps dir must also be cleaned on mid-Stage 2 failure to avoid doctor false-positive"
+        );
     }
 }

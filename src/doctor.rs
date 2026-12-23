@@ -7,13 +7,16 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::backup::{
-    existing_last_run_path, existing_quiesced_state_path, last_run_path, legacy_last_run_path,
+    existing_last_run_path, existing_quiesced_state_path, fallback_last_run_path,
+    fallback_quiesced_state_path, last_run_path, legacy_last_run_path, quiesced_state_path,
     LastRunReport,
 };
 use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
-use crate::config::{load_and_validate, StorageMode};
+use crate::config::{
+    load_and_validate, path_under_for_os, paths_overlap_for_os, ExportVolumesMode, StorageMode,
+};
 use crate::lock::available_space_gib;
-use crate::platform::{path_is_same_or_under, TargetOs};
+use crate::platform::TargetOs;
 use crate::repo::{parse_restic_version, ResticRepo};
 use crate::runner::{CommandRunner, CommandSpec};
 
@@ -130,14 +133,16 @@ pub fn run_doctor(
         }
     };
 
-    // 3. `docker` binary & daemon reachability (non-fatal info if Docker unused)
-    let docker_required = !cfg.quiesce.stop_docker_containers.is_empty();
+    // 3. `docker` binary & daemon reachability (matches Stage 2 `docker_explicitly_required`)
+    let docker_required = cfg.backup.export_docker_volumes == ExportVolumesMode::Always
+        || cfg.backup.auto_include_docker_binds
+        || !cfg.quiesce.stop_docker_containers.is_empty();
     if !runner.which("docker") {
         checks.push(DoctorCheck {
             name: "docker".to_string(),
             ok: !docker_required,
             detail: if docker_required {
-                "docker binary not found in PATH, but quiesce.stop_docker_containers is configured"
+                "docker binary not found in PATH, but Docker is explicitly required by configuration (export_docker_volumes = 'always', auto_include_docker_binds = true, or quiesce.stop_docker_containers is non-empty)"
                     .to_string()
             } else {
                 "docker binary not found in PATH (non-fatal: Docker backup features skipped)"
@@ -169,7 +174,7 @@ pub fn run_doctor(
                     ok: !docker_required,
                     detail: if docker_required {
                         format!(
-                            "Docker daemon unreachable ({reason}), but quiesce.stop_docker_containers is configured"
+                            "Docker daemon unreachable ({reason}), but Docker is explicitly required by configuration (export_docker_volumes = 'always', auto_include_docker_binds = true, or quiesce.stop_docker_containers is non-empty)"
                         )
                     } else {
                         format!(
@@ -195,114 +200,143 @@ pub fn run_doctor(
     }
 
     // 4. Local disk space check (local_repo + meta_dir in local-mirror; meta_dir in direct-cloud; plus cache_dir if configured)
+    // L1 / M1: When config validation failed and cloud.enabled = true, never stat/probe local_repo,
+    // meta_dir, cache_dir, or state files if overlapping cloud.mount_root (OS-aware for macOS APFS).
+    let unsafe_fuse_path = |p: &str| -> bool {
+        !config_ok
+            && cfg.cloud.enabled
+            && !p.trim().is_empty()
+            && !cfg.cloud.mount_root.trim().is_empty()
+            && paths_overlap_for_os(p, &cfg.cloud.mount_root, os)
+    };
     let min_gib = cfg.backup.min_free_space_gib;
     let cache_dir_trimmed = cfg.repository.cache_dir.trim();
-    let cache_space_res = (!cache_dir_trimmed.is_empty())
-        .then(|| available_space_gib(Path::new(cache_dir_trimmed)));
-    match cfg.repository.storage_mode {
-        StorageMode::LocalMirror => {
-            let local_res = available_space_gib(Path::new(&cfg.repository.local_repo));
-            let meta_res = available_space_gib(Path::new(&cfg.repository.meta_dir));
-            match (local_res, meta_res, cache_space_res) {
-                (Ok(local_avail), Ok(meta_avail), None) => {
-                    let ok = local_avail >= min_gib && meta_avail >= min_gib;
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok,
-                        detail: format!(
-                            "{local_avail} GiB available for local_repo '{}' and {meta_avail} GiB available for meta_dir '{}' (minimum required: {min_gib} GiB)",
-                            cfg.repository.local_repo, cfg.repository.meta_dir
-                        ),
-                    });
-                }
-                (Ok(local_avail), Ok(meta_avail), Some(Ok(cache_avail))) => {
-                    let ok =
-                        local_avail >= min_gib && meta_avail >= min_gib && cache_avail >= min_gib;
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok,
-                        detail: format!(
-                            "{local_avail} GiB available for local_repo '{}', {meta_avail} GiB available for meta_dir '{}', and {cache_avail} GiB available for cache_dir '{}' (minimum required: {min_gib} GiB)",
-                            cfg.repository.local_repo, cfg.repository.meta_dir, cache_dir_trimmed
-                        ),
-                    });
-                }
-                (Err(err), _, _) => {
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok: false,
-                        detail: format!(
-                            "failed to query free disk space for local_repo '{}': {err}",
-                            cfg.repository.local_repo
-                        ),
-                    });
-                }
-                (_, Err(err), _) => {
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok: false,
-                        detail: format!(
-                            "failed to query free disk space for meta_dir '{}': {err}",
-                            cfg.repository.meta_dir
-                        ),
-                    });
-                }
-                (_, _, Some(Err(err))) => {
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok: false,
-                        detail: format!(
-                            "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
-                        ),
-                    });
+    let any_disk_path_under_unverified_fuse = unsafe_fuse_path(&cfg.repository.meta_dir)
+        || unsafe_fuse_path(cache_dir_trimmed)
+        || (cfg.repository.storage_mode == StorageMode::LocalMirror
+            && unsafe_fuse_path(&cfg.repository.local_repo));
+    if any_disk_path_under_unverified_fuse {
+        checks.push(DoctorCheck {
+            name: "disk_space".to_string(),
+            ok: false,
+            detail: format!(
+                "skipped (local_repo/meta_dir/cache_dir overlaps unverified cloud.mount_root '{}')",
+                cfg.cloud.mount_root
+            ),
+        });
+    } else {
+        let cache_space_res = (!cache_dir_trimmed.is_empty())
+            .then(|| available_space_gib(Path::new(cache_dir_trimmed)));
+        match cfg.repository.storage_mode {
+            StorageMode::LocalMirror => {
+                let local_res = available_space_gib(Path::new(&cfg.repository.local_repo));
+                let meta_res = available_space_gib(Path::new(&cfg.repository.meta_dir));
+                match (local_res, meta_res, cache_space_res) {
+                    (Ok(local_avail), Ok(meta_avail), None) => {
+                        let ok = local_avail >= min_gib && meta_avail >= min_gib;
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok,
+                            detail: format!(
+                                "{local_avail} GiB available for local_repo '{}' and {meta_avail} GiB available for meta_dir '{}' (minimum required: {min_gib} GiB)",
+                                cfg.repository.local_repo, cfg.repository.meta_dir
+                            ),
+                        });
+                    }
+                    (Ok(local_avail), Ok(meta_avail), Some(Ok(cache_avail))) => {
+                        let ok = local_avail >= min_gib
+                            && meta_avail >= min_gib
+                            && cache_avail >= min_gib;
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok,
+                            detail: format!(
+                                "{local_avail} GiB available for local_repo '{}', {meta_avail} GiB available for meta_dir '{}', and {cache_avail} GiB available for cache_dir '{}' (minimum required: {min_gib} GiB)",
+                                cfg.repository.local_repo, cfg.repository.meta_dir, cache_dir_trimmed
+                            ),
+                        });
+                    }
+                    (Err(err), _, _) => {
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "failed to query free disk space for local_repo '{}': {err}",
+                                cfg.repository.local_repo
+                            ),
+                        });
+                    }
+                    (_, Err(err), _) => {
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "failed to query free disk space for meta_dir '{}': {err}",
+                                cfg.repository.meta_dir
+                            ),
+                        });
+                    }
+                    (_, _, Some(Err(err))) => {
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
+                            ),
+                        });
+                    }
                 }
             }
-        }
-        StorageMode::DirectCloud => {
-            let space_path = &cfg.repository.meta_dir;
-            match (available_space_gib(Path::new(space_path)), cache_space_res) {
-                (Ok(avail), None) => {
-                    let ok = avail >= min_gib;
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok,
-                        detail: format!(
-                            "{avail} GiB available for '{space_path}' (minimum required: {min_gib} GiB)"
-                        ),
-                    });
-                }
-                (Ok(avail), Some(Ok(cache_avail))) => {
-                    let ok = avail >= min_gib && cache_avail >= min_gib;
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok,
-                        detail: format!(
-                            "{avail} GiB available for '{space_path}' and {cache_avail} GiB available for cache_dir '{cache_dir_trimmed}' (minimum required: {min_gib} GiB)"
-                        ),
-                    });
-                }
-                (Err(err), _) => {
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok: false,
-                        detail: format!("failed to query free disk space for '{space_path}': {err}"),
-                    });
-                }
-                (_, Some(Err(err))) => {
-                    checks.push(DoctorCheck {
-                        name: "disk_space".to_string(),
-                        ok: false,
-                        detail: format!(
-                            "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
-                        ),
-                    });
+            StorageMode::DirectCloud => {
+                let space_path = &cfg.repository.meta_dir;
+                match (available_space_gib(Path::new(space_path)), cache_space_res) {
+                    (Ok(avail), None) => {
+                        let ok = avail >= min_gib;
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok,
+                            detail: format!(
+                                "{avail} GiB available for '{space_path}' (minimum required: {min_gib} GiB)"
+                            ),
+                        });
+                    }
+                    (Ok(avail), Some(Ok(cache_avail))) => {
+                        let ok = avail >= min_gib && cache_avail >= min_gib;
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok,
+                            detail: format!(
+                                "{avail} GiB available for '{space_path}' and {cache_avail} GiB available for cache_dir '{cache_dir_trimmed}' (minimum required: {min_gib} GiB)"
+                            ),
+                        });
+                    }
+                    (Err(err), _) => {
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "failed to query free disk space for '{space_path}': {err}"
+                            ),
+                        });
+                    }
+                    (_, Some(Err(err))) => {
+                        checks.push(DoctorCheck {
+                            name: "disk_space".to_string(),
+                            ok: false,
+                            detail: format!(
+                                "failed to query free disk space for cache_dir '{cache_dir_trimmed}': {err}"
+                            ),
+                        });
+                    }
                 }
             }
         }
     }
 
+    // M1: Use OS-aware containment (`path_under_for_os`) so macOS case-insensitive APFS paths
+    // (e.g. `/Volumes/clouddrive/...` under `/Volumes/CloudDrive`) match `validate_config`.
     let cloud_probe_allowed = config_ok
-        && path_is_same_or_under(&cfg.cloud.target_repo, &cfg.cloud.mount_root);
+        && path_under_for_os(&cfg.cloud.target_repo, &cfg.cloud.mount_root, os);
 
     // In direct-cloud mode, verify CloudDrive2 mount health BEFORE running `restic`
     // against `cloud.target_repo`.
@@ -361,6 +395,15 @@ pub fn run_doctor(
             name: "repository".to_string(),
             ok: false,
             detail: format!("skipped ({mount_err})"),
+        });
+    } else if unsafe_fuse_path(cfg.active_repo_path()) || unsafe_fuse_path(cache_dir_trimmed) {
+        checks.push(DoctorCheck {
+            name: "repository".to_string(),
+            ok: false,
+            detail: format!(
+                "skipped (repository/cache path overlaps unverified cloud.mount_root '{}')",
+                cfg.cloud.mount_root
+            ),
         });
     } else {
         let active_repo_path = cfg.active_repo_path();
@@ -648,22 +691,47 @@ pub fn run_doctor(
     }
 
     // 7. Last backup run status & freshness (`last-run-<hash12>.json`, picking the newest of
-    //    primary vs fallback state dir, and checking legacy `last-run.json` when neither exists)
-    let (lr_path, lr_read_res) = if let Some(found) = existing_last_run_path(&cfg) {
-        let res = fs::read_to_string(&found);
-        (found, res)
+    //    primary vs fallback state dir, and checking legacy `last-run.json` when neither exists).
+    // M2: Never synchronously stat primary `last_run_path` / `legacy_last_run_path` when it
+    // overlaps an unverified `cloud.mount_root` under an invalid config (prevents FUSE hang).
+    let primary_lr_path = last_run_path(&cfg);
+    let legacy_lr_path = legacy_last_run_path(&cfg);
+    let primary_lr_unsafe = unsafe_fuse_path(&primary_lr_path.to_string_lossy())
+        || unsafe_fuse_path(&legacy_lr_path.to_string_lossy());
+    if primary_lr_unsafe {
+        let fb_lr = fallback_last_run_path(&cfg);
+        if !unsafe_fuse_path(&fb_lr.to_string_lossy()) && fb_lr.is_file() {
+            checks.push(DoctorCheck {
+                name: "last_run".to_string(),
+                ok: false,
+                detail: format!(
+                    "skipped primary last-run state check (path overlaps unverified cloud.mount_root '{}'; fallback state exists at '{}')",
+                    cfg.cloud.mount_root,
+                    fb_lr.display()
+                ),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "last_run".to_string(),
+                ok: false,
+                detail: format!(
+                    "skipped (last-run state path overlaps unverified cloud.mount_root '{}')",
+                    cfg.cloud.mount_root
+                ),
+            });
+        }
     } else {
-        let primary_lr_path = last_run_path(&cfg);
-        let legacy = legacy_last_run_path(&cfg);
-        if legacy != primary_lr_path && legacy.exists() {
-            let res = fs::read_to_string(&legacy);
-            (legacy, res)
+        let (lr_path, lr_read_res) = if let Some(found) = existing_last_run_path(&cfg) {
+            let res = fs::read_to_string(&found);
+            (found, res)
+        } else if legacy_lr_path != primary_lr_path && legacy_lr_path.exists() {
+            let res = fs::read_to_string(&legacy_lr_path);
+            (legacy_lr_path, res)
         } else {
             let res = fs::read_to_string(&primary_lr_path);
             (primary_lr_path, res)
-        }
-    };
-    match lr_read_res {
+        };
+        match lr_read_res {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             checks.push(DoctorCheck {
                 name: "last_run".to_string(),
@@ -767,10 +835,13 @@ pub fn run_doctor(
                 }
             }
         },
+        }
     }
 
-    // #2.13: Surface leftover plaintext sensitive artifacts when cleanup_sensitive_meta_after_backup = true.
-    if cfg.backup.cleanup_sensitive_meta_after_backup {
+    // #2.13 / L1: Surface leftover plaintext sensitive artifacts when cleanup_sensitive_meta_after_backup = true
+    // (skipping when meta_dir overlaps an unverified cloud.mount_root).
+    if cfg.backup.cleanup_sensitive_meta_after_backup && !unsafe_fuse_path(&cfg.repository.meta_dir)
+    {
         let meta_dir = Path::new(&cfg.repository.meta_dir);
         let mut residual_sensitive = Vec::new();
         for rel in [
@@ -796,9 +867,16 @@ pub fn run_doctor(
         }
     }
 
-    // P1-5a / #1.2: Surface orphaned quiesced services from a previously killed run in Check 7
-    // (checking both primary and fallback state paths).
-    if let Some(qstate_path) = existing_quiesced_state_path(&cfg) {
+    // P1-5a / #1.2 / M2: Surface orphaned quiesced services from a previously killed run in Check 7
+    // (skipping primary state path if it overlaps an unverified cloud.mount_root).
+    let primary_qstate = quiesced_state_path(&cfg);
+    let qstate_found = if unsafe_fuse_path(&primary_qstate.to_string_lossy()) {
+        let fb = fallback_quiesced_state_path(&cfg);
+        (!unsafe_fuse_path(&fb.to_string_lossy()) && fb.is_file()).then_some(fb)
+    } else {
+        existing_quiesced_state_path(&cfg)
+    };
+    if let Some(qstate_path) = qstate_found {
         if let Some(last_check) = checks.last_mut() {
             last_check.ok = false;
             last_check.detail = format!(
@@ -1526,6 +1604,131 @@ enabled = false
                 && lr_check.detail.contains("db_dumps")
                 && lr_check.detail.contains("docker/containers-inspect.json"),
             "expected leftover sensitive metadata warning in detail, got: {}",
+            lr_check.detail
+        );
+    }
+
+    #[test]
+    fn test_doctor_fails_docker_check_when_export_always_or_auto_include_binds_without_stop_containers(
+    ) {
+        for (extra_backup_line, label) in [
+            ("export_docker_volumes = \"always\"", "export_docker_volumes=always"),
+            ("auto_include_docker_binds = true", "auto_include_docker_binds=true"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let local_repo = tmp.path().join("repo");
+            let meta_dir = tmp.path().join("meta");
+            let data_dir = tmp.path().join("data");
+            let pw_file = tmp.path().join("restic.key");
+            fs::create_dir_all(&local_repo).unwrap();
+            fs::create_dir_all(&data_dir).unwrap();
+            write_password_file(&pw_file);
+
+            let cfg_path = tmp.path().join("docker_req.toml");
+            let toml = format!(
+                r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+{extra_backup_line}
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+                toml_path(&data_dir),
+                toml_path(&local_repo),
+                toml_path(&meta_dir),
+                toml_path(&pw_file),
+            );
+            fs::write(&cfg_path, toml).unwrap();
+
+            // Docker CLI present, daemon unreachable, stop_docker_containers is EMPTY
+            let mock = MockRunner::new();
+            mock.allow_bin("restic");
+            mock.allow_bin("docker");
+            mock.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+            mock.push_response("docker info", CommandOutput::err(1, "Cannot connect to Docker daemon"));
+            mock.push_response("restic --no-lock cat config", CommandOutput::ok("{}\n"));
+            mock.push_response("restic --no-lock snapshots --json", CommandOutput::ok("[]"));
+
+            let checks = run_doctor(&mock, &cfg_path, TargetOs::Other);
+            let docker_check = checks.iter().find(|c| c.name == "docker").unwrap();
+            assert!(
+                !docker_check.ok,
+                "doctor docker check must FAIL when {label} and dockerd is unreachable, got ok=true: {}",
+                docker_check.detail
+            );
+        }
+    }
+
+    #[test]
+    fn test_round5_doctor_skips_local_paths_under_unverified_fuse_when_config_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let mount_root = tmp.path().join("cd2_mount");
+        let bad_local_repo = mount_root.join("local_repo");
+        let bad_meta_dir = mount_root.join("meta");
+        let target_repo = mount_root.join("cloud_repo");
+        let pw_file = tmp.path().join("restic.key");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(&pw_file, "secret\n").unwrap();
+
+        let cfg_path = tmp.path().join("bad_fuse_overlap.toml");
+        let toml_str = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+cleanup_sensitive_meta_after_backup = true
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+"#,
+            toml_path(&data_dir),
+            toml_path(&bad_local_repo),
+            toml_path(&bad_meta_dir),
+            toml_path(&pw_file),
+            toml_path(&mount_root),
+            toml_path(&target_repo),
+        );
+        fs::write(&cfg_path, &toml_str).unwrap();
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+        let checks = run_doctor(&mock, &cfg_path, TargetOs::Other);
+        assert!(!checks[0].ok, "config check must fail on FUSE overlap");
+        let disk_check = checks.iter().find(|c| c.name == "disk_space").unwrap();
+        assert!(!disk_check.ok && disk_check.detail.contains("skipped"));
+        let repo_check = checks.iter().find(|c| c.name == "repository").unwrap();
+        assert!(!repo_check.ok && repo_check.detail.contains("skipped"));
+        assert!(
+            mock.calls()
+                .iter()
+                .all(|c| !c.args.iter().any(|a| a == "cat" || a == "snapshots")),
+            "doctor must not invoke restic against local_repo under unverified cloud.mount_root"
+        );
+        // M2: Check 7 (`last_run`) must also be skipped when meta_dir/state_file is under unverified cloud.mount_root
+        let lr_check = checks.iter().find(|c| c.name == "last_run").unwrap();
+        assert!(
+            !lr_check.ok && lr_check.detail.contains("skipped"),
+            "expected skipped last_run check when state overlaps unverified cloud.mount_root, got: {}",
             lr_check.detail
         );
     }

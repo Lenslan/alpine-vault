@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -20,6 +20,7 @@ use crate::platform::{normalize_posix_path, unescape_proc_mount_field, TargetOs}
 use crate::runner::{CommandRunner, CommandSpec};
 
 const STREAM_BUF_SIZE: usize = 256 * 1024;
+const POST_CLOSE_BOUNDARY_BYTES: usize = 4096;
 const PROBE_PREFIX: &str = ".alpine-vault-probe";
 const MIRROR_OWNER_FILE: &str = ".alpine-vault-mirror-owner";
 const PROTECTED_TMP_SUFFIX: &str = ".alpine-vault-tmp";
@@ -165,24 +166,38 @@ pub fn interruptible_sleep(duration: Duration) {
     }
 }
 
-/// Runs a potentially blocking FUSE I/O closure on a worker thread guarded by a hard timeout.
+/// Runs a potentially blocking FUSE I/O closure on a worker thread guarded by a hard timeout,
+/// polling in 250ms slices so `SIGINT`/`SIGTERM` aborts promptly without blocking service recovery (H5).
 pub(crate) fn run_with_timeout<T, F>(timeout_secs: u64, label: &str, f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     let timeout_secs = timeout_secs.max(1);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let (tx, rx) = mpsc::channel::<Result<T>>();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(res) => res,
-        Err(RecvTimeoutError::Timeout) => {
+    std::thread::Builder::new()
+        .name("av-fuse-watchdog".to_string())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .with_context(|| format!("failed to spawn worker thread for {label}"))?;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
             bail!("{label} timed out after {timeout_secs}s (FUSE mount may be hung)");
         }
-        Err(RecvTimeoutError::Disconnected) => {
-            bail!("{label} worker thread terminated unexpectedly");
+        let step = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
+        match rx.recv_timeout(step) {
+            Ok(res) => return res,
+            Err(RecvTimeoutError::Timeout) => {
+                if crate::lock::is_shutdown_requested() {
+                    bail!("{label} interrupted by termination signal");
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                bail!("{label} worker thread terminated unexpectedly");
+            }
         }
     }
 }
@@ -435,10 +450,36 @@ fn verify_remote_eligible_for_new_owner_marker(local_repo: &Path, remote_repo: &
     }
 }
 
+fn write_marker_with_optional_dev_check(
+    marker_path: &Path,
+    payload: &[u8],
+    expected_dev: Option<u64>,
+    existed_before: bool,
+) -> Result<()> {
+    // Unlink any existing empty marker before recreating so FUSE mounts that disallow
+    // `O_TRUNC` in-place overwrites succeed cleanly.
+    if existed_before {
+        remove_existing_fuse_file_with_retry(marker_path, None)?;
+    }
+    #[cfg(unix)]
+    if let Some(exp_dev) = expected_dev {
+        return write_file_with_dev_check(marker_path, payload, exp_dev, "mirror owner marker");
+    }
+    #[cfg(not(unix))]
+    let _ = expected_dev;
+    fs::write(marker_path, payload).with_context(|| {
+        format!(
+            "failed to write mirror owner marker '{}'",
+            marker_path.display()
+        )
+    })
+}
+
 fn check_or_write_mirror_owner_inner(
     local_repo: Option<&Path>,
     remote_repo: &Path,
     expected_owner: &str,
+    expected_dev: Option<u64>,
     io_timeout_secs: u64,
     dry_run: bool,
 ) -> Result<()> {
@@ -454,6 +495,8 @@ fn check_or_write_mirror_owner_inner(
         io_timeout_secs.max(1),
         "CloudDrive2 mirror owner marker check",
         move || {
+            #[cfg(unix)]
+            verify_nearest_ancestor_dev(&remote_owned, expected_dev, "remote repository")?;
             match fs::read_to_string(&marker_owned) {
                 Ok(existing_raw) => {
                     let existing = existing_raw.trim();
@@ -468,46 +511,51 @@ fn check_or_write_mirror_owner_inner(
                         if let Some(ref local_dir) = local_owned {
                             verify_remote_eligible_for_new_owner_marker(local_dir, &remote_owned)?;
                         }
-                        fs::write(&marker_owned, format!("{expected}\n")).with_context(|| {
-                            format!(
-                                "failed to write mirror owner marker '{}'",
-                                marker_owned.display()
-                            )
-                        })?;
+                        write_marker_with_optional_dev_check(
+                            &marker_owned,
+                            format!("{expected}\n").as_bytes(),
+                            expected_dev,
+                            true,
+                        )?;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if !dry_run {
-                        match fs::metadata(&remote_owned) {
-                            Ok(meta) if meta.is_dir() => {
-                                if let Some(ref local_dir) = local_owned {
-                                    verify_remote_eligible_for_new_owner_marker(
-                                        local_dir,
-                                        &remote_owned,
-                                    )?;
-                                }
-                                fs::write(&marker_owned, format!("{expected}\n")).with_context(
-                                    || {
-                                        format!(
-                                            "failed to write mirror owner marker '{}'",
-                                            marker_owned.display()
-                                        )
-                                    },
+                    match fs::metadata(&remote_owned) {
+                        Ok(meta) if meta.is_dir() => {
+                            #[cfg(unix)]
+                            if expected_dev.is_some() {
+                                use std::os::unix::fs::MetadataExt;
+                                verify_expected_dev_id(meta.dev(), expected_dev, &remote_owned)?;
+                            }
+                            // Run eligibility check even on dry_run so unrelated non-empty folders
+                            // or mismatched repos are caught during preview (H4).
+                            if let Some(ref local_dir) = local_owned {
+                                verify_remote_eligible_for_new_owner_marker(
+                                    local_dir,
+                                    &remote_owned,
                                 )?;
                             }
-                            Ok(_) => {
-                                bail!(
-                                    "remote repository path '{}' exists but is not a directory",
-                                    remote_owned.display()
-                                );
+                            if !dry_run {
+                                write_marker_with_optional_dev_check(
+                                    &marker_owned,
+                                    format!("{expected}\n").as_bytes(),
+                                    expected_dev,
+                                    false,
+                                )?;
                             }
-                            Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
-                            Err(meta_err) => {
-                                return Err(anyhow::Error::new(meta_err).context(format!(
-                                    "failed to stat remote repository '{}' before writing mirror owner marker",
-                                    remote_owned.display()
-                                )));
-                            }
+                        }
+                        Ok(_) => {
+                            bail!(
+                                "remote repository path '{}' exists but is not a directory",
+                                remote_owned.display()
+                            );
+                        }
+                        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {}
+                        Err(meta_err) => {
+                            return Err(anyhow::Error::new(meta_err).context(format!(
+                                "failed to stat remote repository '{}' before writing mirror owner marker",
+                                remote_owned.display()
+                            )));
                         }
                     }
                 }
@@ -532,7 +580,14 @@ pub fn check_or_write_mirror_owner(
     io_timeout_secs: u64,
     dry_run: bool,
 ) -> Result<()> {
-    check_or_write_mirror_owner_inner(None, remote_repo, expected_owner, io_timeout_secs, dry_run)
+    check_or_write_mirror_owner_inner(
+        None,
+        remote_repo,
+        expected_owner,
+        None,
+        io_timeout_secs,
+        dry_run,
+    )
 }
 
 /// Same as [`check_or_write_mirror_owner`], additionally verifying `local_repo/config` vs
@@ -545,43 +600,301 @@ pub fn check_or_write_mirror_owner_for_repo(
     io_timeout_secs: u64,
     dry_run: bool,
 ) -> Result<()> {
-    check_or_write_mirror_owner_inner(
-        Some(local_repo),
+    check_or_write_mirror_owner_for_repo_with_dev(
+        local_repo,
         remote_repo,
         expected_owner,
+        None,
         io_timeout_secs,
         dry_run,
+    )
+}
+
+fn is_retryable_mirror_owner_error(err: &anyhow::Error) -> bool {
+    if crate::lock::is_shutdown_requested() {
+        return false;
+    }
+    let msg = format!("{err:#}");
+    let lower = msg.to_ascii_lowercase();
+    !(lower.contains("owner mismatch")
+        || lower.contains("different restic 'config'")
+        || lower.contains("non-empty non-restic remote directory")
+        || lower.contains("not a directory")
+        || lower.contains("not a regular file")
+        || lower.contains("unexpected filesystem device id")
+        || lower.contains("timed out")
+        || lower.contains("must not be empty"))
+}
+
+fn run_mirror_owner_with_retry<F, S>(
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+    sleep_fn: &mut S,
+    mut op: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+    S: FnMut(Duration),
+{
+    let max_attempts = max_retries.max(1);
+    let mut last_err = None;
+    for attempt in 1..=max_attempts {
+        if crate::lock::is_shutdown_requested() {
+            bail!("mirror owner check interrupted by termination signal");
+        }
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !is_retryable_mirror_owner_error(&err) || attempt >= max_attempts {
+                    return Err(err);
+                }
+                warn!(
+                    attempt,
+                    max_attempts,
+                    error = %err,
+                    "transient FUSE error during mirror owner marker check; retrying"
+                );
+                last_err = Some(err);
+                sleep_fn(retry_backoff(retry_base_delay_secs, attempt));
+                if crate::lock::is_shutdown_requested() {
+                    bail!("mirror owner check interrupted by termination signal");
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("unknown mirror owner check error")))
+}
+
+/// Same as [`check_or_write_mirror_owner_for_repo`], additionally guarding the owner-marker write
+/// with the expected Unix mount `st_dev` so a mid-flight FUSE unmount cannot write the marker
+/// onto an underlying local directory.
+pub fn check_or_write_mirror_owner_for_repo_with_dev(
+    local_repo: &Path,
+    remote_repo: &Path,
+    expected_owner: &str,
+    expected_dev: Option<u64>,
+    io_timeout_secs: u64,
+    dry_run: bool,
+) -> Result<()> {
+    check_or_write_mirror_owner_for_repo_with_retry(
+        local_repo,
+        remote_repo,
+        expected_owner,
+        expected_dev,
+        io_timeout_secs,
+        dry_run,
+        1,
+        0,
+    )
+}
+
+/// Same as [`check_or_write_mirror_owner_for_repo_with_dev`], retrying transient CloudDrive2/FUSE
+/// I/O errors (e.g. HTTP 429 / EIO) with exponential backoff while failing immediately on fatal
+/// identity mismatches, `st_dev` changes, or watchdog timeouts.
+#[allow(clippy::too_many_arguments)]
+pub fn check_or_write_mirror_owner_for_repo_with_retry(
+    local_repo: &Path,
+    remote_repo: &Path,
+    expected_owner: &str,
+    expected_dev: Option<u64>,
+    io_timeout_secs: u64,
+    dry_run: bool,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+) -> Result<()> {
+    run_mirror_owner_with_retry(
+        max_retries,
+        retry_base_delay_secs,
+        &mut interruptible_sleep,
+        || {
+            check_or_write_mirror_owner_inner(
+                Some(local_repo),
+                remote_repo,
+                expected_owner,
+                expected_dev,
+                io_timeout_secs,
+                dry_run,
+            )
+        },
     )
 }
 
 /// Checks whether a mount-table matcher accepts either the raw `mount_root` path OR its
 /// canonicalized target (computed inside a watchdog timeout so symlinked mountpoints such as
 /// macOS `/tmp/...` -> `/private/tmp/...` or Linux `/data/cd` -> `/mnt/clouddrive` match
-/// without risking an unbounded FUSE hang). Returns `Some(matched_path)` when matched.
+/// without risking an unbounded FUSE hang). Propagates watchdog timeouts and termination signals
+/// instead of swallowing them into `None` (M14).
 fn mount_table_matches_path<F>(
     mount_root: &Path,
     timeout_secs: u64,
     mut matcher: F,
-) -> Option<PathBuf>
+) -> Result<Option<PathBuf>>
 where
     F: FnMut(&str) -> bool,
 {
     let raw_str = mount_root.to_string_lossy();
     if matcher(&raw_str) {
-        return Some(mount_root.to_path_buf());
+        return Ok(Some(mount_root.to_path_buf()));
     }
     let owned = mount_root.to_path_buf();
-    if let Ok(canon) = run_with_timeout(
+    match run_with_timeout(
         timeout_secs,
         "CloudDrive2 mount_root canonicalization",
         move || fs::canonicalize(&owned).map_err(anyhow::Error::new),
     ) {
-        let canon_str = canon.to_string_lossy();
-        if canon_str != raw_str && matcher(&canon_str) {
-            return Some(canon);
+        Ok(canon) => {
+            let canon_str = canon.to_string_lossy();
+            if canon_str != raw_str && matcher(&canon_str) {
+                return Ok(Some(canon));
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if msg.contains("timed out") || msg.contains("interrupted by termination signal") {
+                return Err(err);
+            }
+            Ok(None)
         }
     }
-    None
+}
+
+#[cfg(any(unix, test))]
+fn verify_distinct_mount_dev(
+    mount_dev: u64,
+    parent_dev: u64,
+    mount_root: &Path,
+    parent: &Path,
+) -> Result<()> {
+    if mount_dev == parent_dev {
+        bail!(
+            "cloud mount root '{}' shares filesystem device id {} with its parent '{}' \
+             (CloudDrive2 FUSE mount disconnected before or during health probe); \
+             refusing to access local disk",
+            mount_root.display(),
+            mount_dev,
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_with_dev_check(
+    path: &Path,
+    payload: &[u8],
+    expected_dev: u64,
+    label: &str,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // H11: Reject symlinks and verify parent st_dev BEFORE creating, then unlink existing regular
+    // file and open with `create_new(true)` (never `O_TRUNC`), preventing root symlink truncation.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent_dev = fs::metadata(parent)
+            .with_context(|| format!("failed to stat parent directory of {label} '{}'", path.display()))?
+            .dev();
+        verify_expected_dev_id(parent_dev, Some(expected_dev), parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "refusing to write {label} '{}' because it is a symbolic link",
+                path.display()
+            );
+        }
+        Ok(meta) if meta.is_dir() => {
+            bail!(
+                "refusing to write {label} '{}' because it is a directory",
+                path.display()
+            );
+        }
+        Ok(meta) => {
+            verify_expected_dev_id(meta.dev(), Some(expected_dev), path)?;
+            let lstat_ino = meta.ino();
+            // Round-7 M3: For an existing regular file on the verified FUSE device, update in place
+            // WITHOUT `O_CREAT`/`O_TRUNC`, verifying `fstat` matches `(is_file, expected_dev, lstat_ino)`
+            // BEFORE calling `set_len(0)`. This preserves zero-TOCTOU symlink safety while avoiding
+            // BaiduNetdisk recycle-bin churn and FUSE unlink `EBUSY` errors on repeated probes.
+            let mut existing = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .with_context(|| format!("failed to open existing {label} '{}'", path.display()))?;
+            let fd_meta = existing
+                .metadata()
+                .with_context(|| format!("failed to fstat existing {label} '{}'", path.display()))?;
+            verify_expected_dev_id(fd_meta.dev(), Some(expected_dev), path)?;
+            if !fd_meta.is_file() || fd_meta.ino() != lstat_ino {
+                bail!(
+                    "refusing to write {label} '{}': file identity changed between lstat and open (possible symbolic link/TOCTOU race)",
+                    path.display()
+                );
+            }
+            let in_place_write = existing
+                .set_len(0)
+                .and_then(|()| existing.write_all(payload))
+                .and_then(|()| existing.flush());
+            match in_place_write {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    // FUSE backend disallows in-place truncate; fall back to unlink + `create_new`.
+                    drop(existing);
+                    remove_existing_fuse_file_with_retry(path, None)?;
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "failed to overwrite existing {label} '{}'",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "failed to lstat {label} '{}' before write",
+                path.display()
+            )));
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("failed to exclusively create {label} '{}'", path.display()))?;
+    let actual_dev = file
+        .metadata()
+        .with_context(|| format!("failed to fstat {label} '{}'", path.display()))?
+        .dev();
+    if let Err(dev_err) = verify_expected_dev_id(actual_dev, Some(expected_dev), path) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(dev_err);
+    }
+    file.write_all(payload)
+        .with_context(|| format!("failed to write {label} '{}'", path.display()))?;
+    file.flush()
+        .with_context(|| format!("failed to flush {label} '{}'", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_file_with_dev_check(
+    path: &Path,
+    payload: &[u8],
+    _expected_dev: u64,
+    label: &str,
+) -> Result<()> {
+    fs::write(path, payload)
+        .with_context(|| format!("failed to write {label} '{}'", path.display()))
+}
+
+fn write_probe_with_dev_check(probe_path: &Path, payload: &[u8], expected_dev: u64) -> Result<()> {
+    write_file_with_dev_check(probe_path, payload, expected_dev, "cloud mount health probe")
 }
 
 fn probe_cloud_mount_io(
@@ -590,6 +903,7 @@ fn probe_cloud_mount_io(
     target_repo: &Path,
     require_writable: bool,
     write_probe: bool,
+    enforce_distinct_parent_dev: bool,
 ) -> Result<MountToken> {
     let mount_meta = fs::metadata(mount_root).with_context(|| {
         format!(
@@ -607,8 +921,39 @@ fn probe_cloud_mount_io(
     #[cfg(unix)]
     let dev_id = {
         use std::os::unix::fs::MetadataExt;
-        mount_meta.dev()
+        let mount_dev = mount_meta.dev();
+        if enforce_distinct_parent_dev {
+            let matched_meta = fs::metadata(matched_mount_root).with_context(|| {
+                format!(
+                    "failed to stat matched cloud mount root '{}'",
+                    matched_mount_root.display()
+                )
+            })?;
+            let matched_dev = matched_meta.dev();
+            verify_expected_dev_id(mount_dev, Some(matched_dev), mount_root)?;
+            if let Some(parent) = matched_mount_root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let parent_meta = fs::metadata(parent).with_context(|| {
+                    format!(
+                        "failed to stat parent directory '{}' of cloud mount root '{}'",
+                        parent.display(),
+                        matched_mount_root.display()
+                    )
+                })?;
+                verify_distinct_mount_dev(
+                    matched_dev,
+                    parent_meta.dev(),
+                    matched_mount_root,
+                    parent,
+                )?;
+            }
+        }
+        mount_dev
     };
+    #[cfg(not(unix))]
+    let _ = enforce_distinct_parent_dev;
 
     // Verify readability on target_repo (falling back to parent / mount_root ONLY on NotFound;
     // any EIO/ENOTCONN/EACCES on target_repo or its parent MUST fail immediately instead of
@@ -650,12 +995,22 @@ fn probe_cloud_mount_io(
             )));
         }
     };
-    fs::read_dir(dir_to_read).with_context(|| {
+    // Actually read at least one entry from the directory iterator so FUSE_READDIR (not just
+    // FUSE_OPENDIR) is invoked, catching expired CloudDrive2 auth tokens with cached root attrs (L2).
+    let mut rd = fs::read_dir(dir_to_read).with_context(|| {
         format!(
             "cloud directory '{}' is not readable (FUSE mount may be stale or disconnected)",
             dir_to_read.display()
         )
     })?;
+    if let Some(first_res) = rd.next() {
+        first_res.with_context(|| {
+            format!(
+                "failed to enumerate entries in cloud directory '{}' (FUSE READDIR failed)",
+                dir_to_read.display()
+            )
+        })?;
+    }
 
     let token = MountToken {
         mount_root: mount_root.to_path_buf(),
@@ -674,12 +1029,49 @@ fn probe_cloud_mount_io(
         return Ok(token);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut ancestor: Option<&Path> = Some(target_repo);
+        while let Some(cur) = ancestor {
+            match fs::metadata(cur) {
+                Ok(meta) => {
+                    verify_expected_dev_id(meta.dev(), Some(dev_id), cur)?;
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    ancestor = cur.parent().filter(|p| !p.as_os_str().is_empty());
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!(
+                        "failed to stat cloud directory ancestor '{}' before mkdir",
+                        cur.display()
+                    )));
+                }
+            }
+        }
+    }
+
     fs::create_dir_all(target_repo).with_context(|| {
         format!(
             "failed to create cloud target repository directory '{}'",
             target_repo.display()
         )
     })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target_dev = fs::metadata(target_repo)
+            .with_context(|| {
+                format!(
+                    "failed to stat cloud target repository '{}' after mkdir",
+                    target_repo.display()
+                )
+            })?
+            .dev();
+        verify_expected_dev_id(target_dev, Some(dev_id), target_repo)?;
+    }
 
     if !write_probe {
         info!(
@@ -697,8 +1089,20 @@ fn probe_cloud_mount_io(
     let probe_path = target_repo.join(host_probe_filename());
     let pid = std::process::id();
     let payload = format!("alpine-vault-probe-pid-{pid}\n");
+    #[cfg(unix)]
+    let probe_dev_id = dev_id;
+    #[cfg(not(unix))]
+    let probe_dev_id = 0u64;
 
-    if let Err(first_err) = fs::write(&probe_path, payload.as_bytes()) {
+    if let Err(first_err) = write_probe_with_dev_check(&probe_path, payload.as_bytes(), probe_dev_id)
+    {
+        let err_msg = format!("{first_err:#}");
+        if err_msg.contains("unexpected filesystem device id")
+            || err_msg.contains("symbolic link")
+            || err_msg.contains("TOCTOU")
+        {
+            return Err(first_err);
+        }
         // Some FUSE mounts disallow O_TRUNC on existing files; retry once after unlink.
         if probe_path.exists() {
             for attempt in 1..=3u32 {
@@ -716,17 +1120,9 @@ fn probe_cloud_mount_io(
                     }
                 }
             }
-            fs::write(&probe_path, payload.as_bytes()).with_context(|| {
-                format!(
-                    "failed to write cloud mount health probe '{}'",
-                    probe_path.display()
-                )
-            })?;
+            write_probe_with_dev_check(&probe_path, payload.as_bytes(), probe_dev_id)?;
         } else {
-            return Err(anyhow::Error::new(first_err).context(format!(
-                "failed to write cloud mount health probe '{}'",
-                probe_path.display()
-            )));
+            return Err(first_err);
         }
     }
 
@@ -779,7 +1175,7 @@ pub fn verify_cloud_mount_health(
             .context("failed to read /proc/mounts while verifying CloudDrive2 mount")?;
         let Some(matched) = mount_table_matches_path(mount_root, timeout_secs, |p| {
             is_mounted_in_proc_mounts(&content, p)
-        }) else {
+        })? else {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in /proc/mounts); refusing to access local root disk",
                 mount_root.display()
@@ -799,7 +1195,7 @@ pub fn verify_cloud_mount_health(
         }
         let Some(matched) = mount_table_matches_path(mount_root, timeout_secs, |p| {
             is_mounted_in_macos_mount_output(&out.stdout, p)
-        }) else {
+        })? else {
             bail!(
                 "CloudDrive2 is not mounted at '{}' (no active exact mount in `mount` output); refusing to access local root disk",
                 mount_root.display()
@@ -810,6 +1206,7 @@ pub fn verify_cloud_mount_health(
         mount_root.to_path_buf()
     };
 
+    let enforce_distinct_parent_dev = os.is_linux() || os == TargetOs::MacOs;
     let mount_root_owned = mount_root.to_path_buf();
     let target_repo_owned = target_repo.to_path_buf();
     run_with_timeout(timeout_secs, "CloudDrive2 mount health probe", move || {
@@ -819,6 +1216,7 @@ pub fn verify_cloud_mount_health(
             &target_repo_owned,
             require_writable,
             write_probe,
+            enforce_distinct_parent_dev,
         )
     })
 }
@@ -964,7 +1362,7 @@ pub fn assert_mount_still_alive(
         let still_mounted = is_mounted_in_proc_mounts(&content, &matched_str)
             || mount_table_matches_path(&token.mount_root, io_timeout_secs.max(1), |p| {
                 is_mounted_in_proc_mounts(&content, p)
-            })
+            })?
             .is_some();
         if !still_mounted {
             bail!(
@@ -1090,17 +1488,29 @@ fn is_protected_repo_file(rel: &str) -> bool {
     rel == "config" || rel.starts_with("keys/")
 }
 
+fn scan_retry_delay(retry_base_delay_secs: u64, attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6) as u32;
+    if retry_base_delay_secs == 0 {
+        Duration::from_millis(500u64.saturating_mul(1u64 << shift).min(16_000))
+    } else {
+        Duration::from_secs(
+            retry_base_delay_secs
+                .saturating_mul(1u64 << shift)
+                .min(60),
+        )
+    }
+}
+
 fn read_dir_with_retry(
     dir: &Path,
     progress: &AtomicU64,
     started: Instant,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
 ) -> Result<Vec<fs::DirEntry>> {
-    // 5 retries with exponential backoff (1s, 2s, 4s, 8s, 16s = 31s total cooldown)
-    // to absorb BaiduNetdisk / CloudDrive2 HTTP 429 rate-limit windows.
-    const RETRY_DELAYS_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
-    const MAX_ATTEMPTS: usize = RETRY_DELAYS_MS.len() + 1;
+    let max_attempts = (max_retries.max(1) as usize).max(1);
     let mut last_err = None;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         if crate::lock::is_shutdown_requested() {
             bail!("repository scan interrupted by termination signal");
         }
@@ -1129,7 +1539,7 @@ fn read_dir_with_retry(
                         warn!(
                             dir = %dir.display(),
                             attempt,
-                            max_attempts = MAX_ATTEMPTS,
+                            max_attempts,
                             error = %err,
                             "transient error iterating remote directory; retrying"
                         );
@@ -1141,15 +1551,15 @@ fn read_dir_with_retry(
                 warn!(
                     dir = %dir.display(),
                     attempt,
-                    max_attempts = MAX_ATTEMPTS,
+                    max_attempts,
                     error = %err,
                     "transient error reading remote directory; retrying"
                 );
                 last_err = Some(err);
             }
         }
-        if attempt < MAX_ATTEMPTS {
-            let mut wait = Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]);
+        if attempt < max_attempts {
+            let mut wait = scan_retry_delay(retry_base_delay_secs, attempt);
             progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
             while !wait.is_zero() {
                 if crate::lock::is_shutdown_requested() {
@@ -1165,7 +1575,7 @@ fn read_dir_with_retry(
     }
     let err = last_err.unwrap_or_else(|| io::Error::other("unknown read_dir failure"));
     Err(anyhow::Error::new(err)
-        .context(format!("failed to read directory '{}' after {MAX_ATTEMPTS} attempts", dir.display())))
+        .context(format!("failed to read directory '{}' after {max_attempts} attempts", dir.display())))
 }
 
 fn retry_fuse_entry_op<T, F>(
@@ -1173,15 +1583,16 @@ fn retry_fuse_entry_op<T, F>(
     op_name: &str,
     progress: &AtomicU64,
     started: Instant,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
     mut op: F,
 ) -> Result<T>
 where
     F: FnMut() -> io::Result<T>,
 {
-    const RETRY_DELAYS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
-    const MAX_ATTEMPTS: usize = RETRY_DELAYS_MS.len() + 1;
+    let max_attempts = (max_retries.max(1) as usize).max(1);
     let mut last_err = None;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         if crate::lock::is_shutdown_requested() {
             bail!("repository scan interrupted by termination signal");
         }
@@ -1189,16 +1600,16 @@ where
         match op() {
             Ok(val) => return Ok(val),
             Err(err) => {
-                if attempt < MAX_ATTEMPTS {
+                if attempt < max_attempts {
                     warn!(
                         path = %path.display(),
                         op = op_name,
                         attempt,
-                        max_attempts = MAX_ATTEMPTS,
+                        max_attempts,
                         error = %err,
                         "transient FUSE metadata error while scanning remote repository; retrying"
                     );
-                    let mut wait = Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]);
+                    let mut wait = scan_retry_delay(retry_base_delay_secs, attempt);
                     while !wait.is_zero() {
                         if crate::lock::is_shutdown_requested() {
                             bail!("repository scan interrupted by termination signal");
@@ -1216,7 +1627,7 @@ where
     }
     let err = last_err.unwrap_or_else(|| io::Error::other("unknown FUSE entry error"));
     Err(anyhow::Error::new(err).context(format!(
-        "failed to {op_name} for '{}' after {MAX_ATTEMPTS} attempts",
+        "failed to {op_name} for '{}' after {max_attempts} attempts",
         path.display()
     )))
 }
@@ -1225,15 +1636,18 @@ fn scan_repo_files_recursive_with_progress(
     root: &Path,
     progress: &AtomicU64,
     started: Instant,
+    data_shard_filter: Option<&HashSet<String>>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
 ) -> Result<BTreeMap<String, u64>> {
     let mut files = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
 
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth, is_data_root)) = stack.pop() {
         if crate::lock::is_shutdown_requested() {
             bail!("repository scan interrupted by termination signal");
         }
-        let entries = read_dir_with_retry(&dir, progress, started)?;
+        let entries = read_dir_with_retry(&dir, progress, started, max_retries, retry_base_delay_secs)?;
         progress.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
         for entry in entries {
@@ -1241,6 +1655,13 @@ fn scan_repo_files_recursive_with_progress(
             let name = entry.file_name().to_string_lossy().into_owned();
             if depth == 0 && name == "locks" {
                 continue;
+            }
+            if is_data_root {
+                if let Some(allowed_shards) = data_shard_filter {
+                    if !allowed_shards.contains(&name) {
+                        continue;
+                    }
+                }
             }
             if name.starts_with(PROBE_PREFIX)
                 || name == MIRROR_OWNER_FILE
@@ -1255,10 +1676,12 @@ fn scan_repo_files_recursive_with_progress(
                 "inspect file type",
                 progress,
                 started,
+                max_retries,
+                retry_base_delay_secs,
                 || entry.file_type(),
             )?;
             if ft.is_dir() {
-                stack.push((path, depth + 1));
+                stack.push((path, depth + 1, depth == 0 && name == "data"));
             } else if ft.is_file() {
                 let rel = relative_posix_path(root, &path)?;
                 if is_ignored_rel_path(&rel) {
@@ -1269,6 +1692,8 @@ fn scan_repo_files_recursive_with_progress(
                     "read metadata",
                     progress,
                     started,
+                    max_retries,
+                    retry_base_delay_secs,
                     || entry.metadata(),
                 )?;
                 files.insert(rel, meta.len());
@@ -1280,11 +1705,23 @@ fn scan_repo_files_recursive_with_progress(
 }
 
 /// Scans a remote FUSE repository using an activity-heartbeat watchdog instead of a fixed total
-/// duration: cold-cache CloudDrive2 scans traversing all 256 `data/00..ff` shards continue as long
+/// duration: cold-cache CloudDrive2 scans traversing `data/00..ff` shards continue as long
 /// as directories/entries keep making progress, while a truly hung FUSE mount stalls out after
-/// `io_timeout_secs` without progress. Transient per-directory `read_dir` errors are retried up to
-/// 5 times with exponential backoff (1s..16s, 31s total cooldown).
+/// `io_timeout_secs` without progress. Transient per-directory errors are retried according to
+/// `max_retries` and `retry_base_delay_secs`.
+#[cfg(test)]
 fn scan_repo_files_with_heartbeat(root: &Path, io_timeout_secs: u64) -> Result<BTreeMap<String, u64>> {
+    scan_repo_files_with_heartbeat_opts(root, io_timeout_secs, None, None, 5, 1)
+}
+
+fn scan_repo_files_with_heartbeat_opts(
+    root: &Path,
+    io_timeout_secs: u64,
+    data_shard_filter: Option<HashSet<String>>,
+    expected_dev: Option<u64>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+) -> Result<BTreeMap<String, u64>> {
     let timeout_secs = io_timeout_secs.max(1);
     let timeout_ms = timeout_secs.saturating_mul(1000);
     let start = Instant::now();
@@ -1293,35 +1730,71 @@ fn scan_repo_files_with_heartbeat(root: &Path, io_timeout_secs: u64) -> Result<B
     let root_owned = root.to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<BTreeMap<String, u64>>>();
 
-    std::thread::spawn(move || {
-        let res = (|| {
-            // Distinguish genuine NotFound (brand-new remote repo -> empty map) from transient
-            // FUSE EIO/ENOTCONN/EACCES (must retry and error out, NEVER silently return empty map
-            // and bypass config SHA-256 identity / snapshot-wipe guards).
-            let maybe_meta = retry_fuse_entry_op(
-                &root_owned,
-                "stat remote repository root",
-                &progress_worker,
-                start,
-                || match fs::metadata(&root_owned) {
-                    Ok(m) => Ok(Some(m)),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(e) => Err(e),
-                },
-            )?;
-            let Some(meta) = maybe_meta else {
-                return Ok(BTreeMap::new());
-            };
-            if !meta.is_dir() {
-                bail!(
-                    "remote repository path '{}' exists but is not a directory",
-                    root_owned.display()
-                );
-            }
-            scan_repo_files_recursive_with_progress(&root_owned, &progress_worker, start)
-        })();
-        let _ = tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("av-fuse-scan".to_string())
+        .spawn(move || {
+            let res = (|| {
+                // Distinguish genuine NotFound (brand-new remote repo -> empty map) from transient
+                // FUSE EIO/ENOTCONN/EACCES (must retry and error out, NEVER silently return empty map
+                // and bypass config SHA-256 identity / snapshot-wipe guards).
+                let maybe_meta = retry_fuse_entry_op(
+                    &root_owned,
+                    "stat remote repository root",
+                    &progress_worker,
+                    start,
+                    max_retries,
+                    retry_base_delay_secs,
+                    || match fs::metadata(&root_owned) {
+                        Ok(m) => Ok(Some(m)),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(e),
+                    },
+                )?;
+                let Some(meta) = maybe_meta else {
+                    #[cfg(unix)]
+                    verify_nearest_ancestor_dev(&root_owned, expected_dev, "remote repository")?;
+                    #[cfg(not(unix))]
+                    let _ = expected_dev;
+                    return Ok(BTreeMap::new());
+                };
+                #[cfg(unix)]
+                if expected_dev.is_some() {
+                    use std::os::unix::fs::MetadataExt;
+                    verify_expected_dev_id(meta.dev(), expected_dev, &root_owned)?;
+                }
+                #[cfg(not(unix))]
+                let _ = expected_dev;
+                if !meta.is_dir() {
+                    bail!(
+                        "remote repository path '{}' exists but is not a directory",
+                        root_owned.display()
+                    );
+                }
+                // Only apply `data_shard_filter` when `remote_repo/config` exists; otherwise perform
+                // a full scan so damaged repos or unrelated non-empty folders containing `data/...`
+                // without `config` can NEVER look empty and bypass the missing-config guard (H4).
+                let effective_shard_filter = if root_owned.join("config").is_file() {
+                    data_shard_filter.as_ref()
+                } else {
+                    None
+                };
+                scan_repo_files_recursive_with_progress(
+                    &root_owned,
+                    &progress_worker,
+                    start,
+                    effective_shard_filter,
+                    max_retries,
+                    retry_base_delay_secs,
+                )
+            })();
+            let _ = tx.send(res);
+        })
+        .with_context(|| {
+            format!(
+                "failed to spawn FUSE repository scan worker thread for '{}'",
+                root.display()
+            )
+        })?;
 
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -1393,11 +1866,59 @@ fn scan_repo_files(root: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(files)
 }
 
+fn select_data_sample_indices(len: usize, sample: DataSample) -> HashSet<usize> {
+    match sample {
+        DataSample::All => (0..len).collect(),
+        DataSample::Percent(pct) if pct >= 100 => (0..len).collect(),
+        DataSample::Percent(pct) => sampled_data_indices(len, pct),
+        DataSample::Bucket { index, total } => {
+            if total == 0 || index == 0 || index > total {
+                HashSet::new()
+            } else {
+                let target_rem = index - 1;
+                (0..len).filter(|i| i % total == target_rem).collect()
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_sync_internal<F>(
     local_repo: &Path,
     remote_repo: &Path,
     verify_existing: bool,
+    io_timeout_secs: Option<u64>,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
+    sleep_fn: &mut F,
+) -> Result<SyncPlan>
+where
+    F: FnMut(Duration),
+{
+    plan_sync_internal_with_options(
+        local_repo,
+        remote_repo,
+        verify_existing,
+        DataSample::All,
+        true,
+        None,
+        io_timeout_secs,
+        mount_check,
+        max_retries,
+        retry_base_delay_secs,
+        sleep_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sync_internal_with_options<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    verify_existing: bool,
+    verify_sample: DataSample,
+    need_remote_deletes: bool,
+    expected_dev: Option<u64>,
     io_timeout_secs: Option<u64>,
     mount_check: Option<&dyn Fn() -> Result<()>>,
     max_retries: u32,
@@ -1415,8 +1936,31 @@ where
     }
 
     let local_files = scan_repo_files(local_repo)?;
+    let shard_filter = if !need_remote_deletes && !verify_existing {
+        let mut shards = HashSet::new();
+        for rel in local_files.keys() {
+            if let Some(rest) = rel.strip_prefix("data/") {
+                if let Some((shard, _)) = rest.split_once('/') {
+                    if !shard.is_empty() {
+                        shards.insert(shard.to_string());
+                    }
+                }
+            }
+        }
+        Some(shards)
+    } else {
+        None
+    };
+
     let remote_files = if let Some(timeout_secs) = io_timeout_secs {
-        scan_repo_files_with_heartbeat(remote_repo, timeout_secs)?
+        scan_repo_files_with_heartbeat_opts(
+            remote_repo,
+            timeout_secs,
+            shard_filter,
+            expected_dev,
+            max_retries,
+            retry_base_delay_secs,
+        )?
     } else {
         match fs::metadata(remote_repo) {
             Ok(meta) if meta.is_dir() => scan_repo_files(remote_repo)?,
@@ -1459,18 +2003,22 @@ where
     // P0-2: Always verify Restic `config` SHA-256 whenever both local and remote have a `config`
     // file (only ~155 bytes), even in size-only mode. Two distinct Restic repos almost always have
     // identical `config` file sizes; refusing on mismatch prevents wiping an unrelated repo.
+    // Uses `sha256_remote_with_retry` so transient CloudDrive2/BaiduNetdisk 429/EIO blips do not
+    // abort sync without backoff retry.
     if local_files.contains_key("config") && remote_files.contains_key("config") {
         let local_cfg = join_rel_posix(local_repo, "config");
         let remote_cfg = join_rel_posix(remote_repo, "config");
         let local_hash = sha256_file(&local_cfg)?;
-        let remote_hash = if let Some(timeout_secs) = io_timeout_secs {
-            let remote_cfg_owned = remote_cfg.clone();
-            run_with_timeout(timeout_secs, "FUSE remote config SHA-256 check", move || {
-                sha256_file(&remote_cfg_owned)
-            })?
-        } else {
-            sha256_file(&remote_cfg)?
-        };
+        let remote_hash = sha256_remote_with_retry(
+            &remote_cfg,
+            "config",
+            "FUSE remote config SHA-256 check",
+            io_timeout_secs,
+            mount_check,
+            max_retries,
+            retry_base_delay_secs,
+            sleep_fn,
+        )?;
         if local_hash != remote_hash {
             bail!(
                 "remote repository '{}' has a different Restic 'config' than local repository '{}' (different repo ID / keys); refusing to sync to prevent wiping unrelated historical backups",
@@ -1495,12 +2043,50 @@ where
         );
     }
 
+    // H3: Guard against wiping all remote encryption keys when `local_repo/keys/` is empty
+    // (deleting every key file permanently bricks the encrypted repository).
+    let local_has_keys = local_files.keys().any(|k| k.starts_with("keys/"));
+    let remote_key_count = remote_files
+        .keys()
+        .filter(|k| k.starts_with("keys/"))
+        .count();
+    if !local_has_keys && remote_key_count > 0 {
+        bail!(
+            "refusing to sync local repository '{}' (0 keys) onto remote repository '{}' ({remote_key_count} key(s)): refusing to delete all remote encryption keys",
+            local_repo.display(),
+            remote_repo.display()
+        );
+    }
+
+    // When `verify_existing` is enabled with a rotating `DataSample` (e.g. `1/20`), select which
+    // same-size `data/*` pack files to hash in this pass (metadata files are always hashed 100%).
+    let sampled_data_rels: HashSet<&String> = if verify_existing {
+        let same_size_data: Vec<&String> = local_files
+            .iter()
+            .filter(|(rel, &lsize)| {
+                rel.starts_with("data/") && remote_files.get(*rel) == Some(&lsize)
+            })
+            .map(|(rel, _)| rel)
+            .collect();
+        let selected_idx = select_data_sample_indices(same_size_data.len(), verify_sample);
+        same_size_data
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| selected_idx.contains(i))
+            .map(|(_, rel)| rel)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let mut plan = SyncPlan::default();
 
     for (rel, &local_size) in &local_files {
         let needs_upload = match remote_files.get(rel) {
             Some(&remote_size) if remote_size == local_size => {
-                if verify_existing {
+                let should_hash = verify_existing
+                    && (!rel.starts_with("data/") || sampled_data_rels.contains(rel));
+                if should_hash {
                     if crate::lock::is_shutdown_requested() {
                         bail!("cloud sync interrupted by termination signal");
                     }
@@ -1559,7 +2145,10 @@ where
 
     plan.batch1_upload.sort();
     plan.batch2_upload.sort();
-    plan.batch3_delete.sort();
+    // H2: Always delete stale `snapshots/*` STRICTLY BEFORE stale `index/*` so an interrupted
+    // Batch 3 never leaves a remote snapshot pointing at a deleted index.
+    plan.batch3_delete
+        .sort_by(|a, b| (!a.starts_with("snapshots/"), a).cmp(&(!b.starts_with("snapshots/"), b)));
     plan.batch4_delete.sort();
 
     Ok(plan)
@@ -1614,12 +2203,13 @@ fn finalize_sha256_hex(hasher: Sha256) -> String {
 
 /// Computes the streaming SHA-256 hex digest (lowercase) of a file using a 256 KiB buffer.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    sha256_file_with_progress(path, None)
+    sha256_file_with_progress(path, None, None)
 }
 
 fn sha256_file_with_progress(
     path: &Path,
     progress: Option<(&AtomicU64, Instant)>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<String> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open '{}' for SHA-256 hashing", path.display()))?;
@@ -1627,6 +2217,11 @@ fn sha256_file_with_progress(
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
 
     loop {
+        if crate::lock::is_shutdown_requested()
+            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            bail!("SHA-256 read of '{}' cancelled or interrupted", path.display());
+        }
         let n = file
             .read(&mut buf)
             .with_context(|| format!("failed to read '{}' for SHA-256 hashing", path.display()))?;
@@ -1650,6 +2245,132 @@ fn retry_backoff(base_delay_secs: u64, attempt: u32) -> Duration {
     Duration::from_secs(base_delay_secs.saturating_mul(1u64 << shift))
 }
 
+#[derive(Debug)]
+struct StreamCopyResult {
+    total_written: u64,
+    local_hash: Option<String>,
+    fsync_supported: bool,
+    head_bytes: Vec<u8>,
+    tail_bytes: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn verify_nearest_ancestor_dev(path: &Path, expected_dev: Option<u64>, label: &str) -> Result<()> {
+    if expected_dev.is_none() {
+        return Ok(());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let mut ancestor: Option<&Path> = Some(path);
+    while let Some(cur) = ancestor {
+        match fs::metadata(cur) {
+            Ok(meta) => {
+                verify_expected_dev_id(meta.dev(), expected_dev, cur)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                ancestor = cur.parent().filter(|p| !p.as_os_str().is_empty());
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to stat {label} ancestor '{}' before mkdir",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn verify_expected_dev_id(actual_dev: u64, expected_dev: Option<u64>, path: &Path) -> Result<()> {
+    if let Some(exp) = expected_dev {
+        if actual_dev != exp {
+            bail!(
+                "remote file '{}' is on unexpected filesystem device id {} (expected mount device id {}); CloudDrive2 unmounted mid-sync — aborted immediately to protect local disk",
+                path.display(),
+                actual_dev,
+                exp
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Re-opens `dst` after `close(2)` and verifies its leading and trailing boundary bytes
+/// (up to 4 KiB each) against what was streamed from `src`. Catches silent FUSE `close(2)`
+/// flush failures (dropped files, truncated writes, zero-filled tails) on backends where
+/// `fsync`/`fdatasync` returned `ENOSYS`/`EINVAL` and `std::fs::File::drop` discards `close(2)` errors.
+fn verify_post_close_boundary(
+    dst: &Path,
+    expected_len: u64,
+    expected_head: &[u8],
+    expected_tail: &[u8],
+) -> Result<()> {
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let mut file = File::open(dst).with_context(|| {
+        format!(
+            "failed post-close reopen of remote file '{}' (FUSE close/flush may have discarded it)",
+            dst.display()
+        )
+    })?;
+    if !expected_head.is_empty() {
+        let mut head_buf = vec![0u8; expected_head.len()];
+        file.read_exact(&mut head_buf).with_context(|| {
+            format!(
+                "failed post-close head read of remote file '{}'",
+                dst.display()
+            )
+        })?;
+        if head_buf != expected_head {
+            bail!(
+                "remote file '{}' failed post-close head boundary verification (FUSE flush/close data mismatch)",
+                dst.display()
+            );
+        }
+    }
+    if expected_len > expected_head.len() as u64 && !expected_tail.is_empty() {
+        let tail_offset = expected_len.saturating_sub(expected_tail.len() as u64);
+        file.seek(SeekFrom::Start(tail_offset)).with_context(|| {
+            format!(
+                "failed post-close seek to tail of remote file '{}'",
+                dst.display()
+            )
+        })?;
+        let mut tail_buf = vec![0u8; expected_tail.len()];
+        file.read_exact(&mut tail_buf).with_context(|| {
+            format!(
+                "failed post-close tail read of remote file '{}'",
+                dst.display()
+            )
+        })?;
+        if tail_buf != expected_tail {
+            bail!(
+                "remote file '{}' failed post-close tail boundary verification (FUSE flush/close data mismatch)",
+                dst.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn update_tail_window(tail: &mut Vec<u8>, chunk: &[u8], max_len: usize) {
+    if max_len == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= max_len {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - max_len..]);
+    } else {
+        let overflow = (tail.len() + chunk.len()).saturating_sub(max_len);
+        if overflow > 0 {
+            tail.drain(..overflow);
+        }
+        tail.extend_from_slice(chunk);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_copy_with_hash<F>(
     src_file: &mut File,
@@ -1659,14 +2380,24 @@ fn stream_copy_with_hash<F>(
     compute_hash: bool,
     bandwidth_bytes_per_sec: Option<f64>,
     progress: Option<(&AtomicU64, Instant)>,
+    cancelled: Option<&AtomicBool>,
     sleep_fn: &mut F,
-) -> Result<(u64, Option<String>)>
+) -> Result<StreamCopyResult>
 where
     F: FnMut(Duration),
 {
-    let mut buf = vec![0u8; STREAM_BUF_SIZE];
-    let mut hasher = compute_hash.then(Sha256::new);
     let bytes_per_sec = bandwidth_bytes_per_sec.filter(|&rate| rate > 0.0);
+    // Use a smaller 64 KiB write chunk under slow upload throttles (< 512 KiB/s) so progress
+    // heartbeats refresh 4x more frequently and upload pacing stays smooth.
+    let buf_size = if bytes_per_sec.is_some_and(|rate| rate < 512.0 * 1024.0) {
+        64 * 1024
+    } else {
+        STREAM_BUF_SIZE
+    };
+    let mut buf = vec![0u8; buf_size];
+    let mut hasher = compute_hash.then(Sha256::new);
+    let mut head_bytes = Vec::with_capacity(POST_CLOSE_BOUNDARY_BYTES);
+    let mut tail_bytes = Vec::with_capacity(POST_CLOSE_BOUNDARY_BYTES);
 
     let start = Instant::now();
     let mut total_written: u64 = 0;
@@ -1675,17 +2406,27 @@ where
         if crate::lock::is_shutdown_requested() {
             bail!("cloud sync interrupted by termination signal");
         }
+        if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            bail!("cloud sync upload worker cancelled after watchdog timeout");
+        }
         let n = src_file
             .read(&mut buf)
             .with_context(|| format!("failed to read local file '{}'", src.display()))?;
         if n == 0 {
             break;
         }
+        let slice = &buf[..n];
+        if head_bytes.len() < POST_CLOSE_BOUNDARY_BYTES {
+            let take = (POST_CLOSE_BOUNDARY_BYTES - head_bytes.len()).min(n);
+            head_bytes.extend_from_slice(&slice[..take]);
+        }
+        update_tail_window(&mut tail_bytes, slice, POST_CLOSE_BOUNDARY_BYTES);
+
         if let Some(ref mut h) = hasher {
-            h.update(&buf[..n]);
+            h.update(slice);
         }
         dst_file
-            .write_all(&buf[..n])
+            .write_all(slice)
             .with_context(|| format!("failed to write remote file '{}'", dst.display()))?;
         total_written = total_written.saturating_add(n as u64);
         if let Some((hb, started)) = progress {
@@ -1726,6 +2467,7 @@ where
         );
     }
 
+    let mut fsync_supported = true;
     match dst_file.sync_all() {
         Ok(()) => {}
         Err(err)
@@ -1734,11 +2476,37 @@ where
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
             ) =>
         {
-            debug!(
-                path = %dst.display(),
-                error = %err,
-                "remote filesystem does not support fsync; continuing after flush"
-            );
+            match dst_file.sync_data() {
+                Ok(()) => {}
+                Err(data_err)
+                    if matches!(
+                        data_err.kind(),
+                        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                    ) =>
+                {
+                    fsync_supported = false;
+                    static FSYNC_UNSUPPORTED_WARNED: AtomicBool = AtomicBool::new(false);
+                    if !FSYNC_UNSUPPORTED_WARNED.swap(true, Ordering::Relaxed) {
+                        warn!(
+                            path = %dst.display(),
+                            sync_all_err = %err,
+                            sync_data_err = %data_err,
+                            "remote FUSE filesystem does not support fsync/fdatasync; enabling post-close boundary read-back verification (suppressing further per-file warnings)"
+                        );
+                    } else {
+                        debug!(
+                            path = %dst.display(),
+                            sync_all_err = %err,
+                            sync_data_err = %data_err,
+                            "remote FUSE filesystem does not support fsync/fdatasync; using post-close boundary read-back verification"
+                        );
+                    }
+                }
+                Err(data_err) => {
+                    return Err(anyhow::Error::new(data_err)
+                        .context(format!("failed to fdatasync remote file '{}'", dst.display())));
+                }
+            }
         }
         Err(err) => {
             return Err(anyhow::Error::new(err)
@@ -1762,7 +2530,13 @@ where
         );
     }
 
-    Ok((total_written, hasher.map(finalize_sha256_hex)))
+    Ok(StreamCopyResult {
+        total_written,
+        local_hash: hasher.map(finalize_sha256_hex),
+        fsync_supported,
+        head_bytes,
+        tail_bytes,
+    })
 }
 
 enum UploadErr {
@@ -1772,6 +2546,7 @@ enum UploadErr {
     Retryable(anyhow::Error),
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn copy_and_verify_file_with<F, H>(
     src: &Path,
@@ -1786,9 +2561,66 @@ fn copy_and_verify_file_with<F, H>(
 ) -> Result<u64>
 where
     F: FnMut(Duration),
-    H: FnOnce(&Path) -> Result<String>,
+    H: FnMut(&Path) -> Result<String>,
+{
+    copy_and_verify_file_with_dev(
+        src,
+        dst,
+        verify_mode,
+        bandwidth_bytes_per_sec,
+        is_protected,
+        None,
+        3,
+        0,
+        progress,
+        cancelled,
+        sleep_fn,
+        remote_hash_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_and_verify_file_with_dev<F, H>(
+    src: &Path,
+    dst: &Path,
+    verify_mode: VerifyMode,
+    bandwidth_bytes_per_sec: Option<f64>,
+    is_protected: bool,
+    expected_dev: Option<u64>,
+    verify_max_retries: u32,
+    verify_retry_base_delay_secs: u64,
+    progress: Option<(&AtomicU64, Instant)>,
+    cancelled: Option<&AtomicBool>,
+    sleep_fn: &mut F,
+    mut remote_hash_fn: H,
+) -> Result<u64>
+where
+    F: FnMut(Duration),
+    H: FnMut(&Path) -> Result<String>,
 {
     if let Some(parent) = dst.parent() {
+        #[cfg(unix)]
+        if expected_dev.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            let mut ancestor: Option<&Path> = Some(parent);
+            while let Some(cur) = ancestor {
+                match fs::metadata(cur) {
+                    Ok(meta) => {
+                        verify_expected_dev_id(meta.dev(), expected_dev, cur)?;
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        ancestor = cur.parent().filter(|p| !p.as_os_str().is_empty());
+                    }
+                    Err(err) => {
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to stat remote parent ancestor '{}' before mkdir",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
+        }
         fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create remote parent directory '{}'",
@@ -1797,18 +2629,35 @@ where
         })?;
     }
 
-    let existed_before = match fs::metadata(dst) {
-        Ok(_) => true,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+    // L3: Use `symlink_metadata` so dangling/live symlinks on symlink-capable mounts are rejected
+    // rather than followed, and open `write_target` with `create_new(true)` (never `O_TRUNC`).
+    let (existed_before, existed_as_dir, existed_as_symlink) = match fs::symlink_metadata(dst) {
+        Ok(meta) => (true, meta.is_dir(), meta.file_type().is_symlink()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false, false),
         Err(err) => {
             return Err(anyhow::Error::new(err).context(format!(
-                "failed to stat remote destination '{}' before upload",
+                "failed to lstat remote destination '{}' before upload",
                 dst.display()
             )));
         }
     };
-    let safe_replace_protected = is_protected && existed_before;
-    let write_target = if safe_replace_protected {
+    if existed_as_symlink {
+        bail!(
+            "remote destination '{}' is a symbolic link; refusing to overwrite or follow symlink",
+            dst.display()
+        );
+    }
+    if existed_as_dir {
+        bail!(
+            "remote destination '{}' exists and is a directory; cannot overwrite with file",
+            dst.display()
+        );
+    }
+    // H12: Always stage protected files (`config`, `keys/*`) into `<dst>.alpine-vault-tmp`
+    // even on initial upload (`!existed_before`), so a stall/crash/cancel never leaves a 0-byte or
+    // truncated `config` on CloudDrive2 FUSE that permanently deadlocks future syncs.
+    let stage_protected = is_protected;
+    let write_target = if stage_protected {
         let mut os_str = dst.as_os_str().to_os_string();
         os_str.push(PROTECTED_TMP_SUFFIX);
         PathBuf::from(os_str)
@@ -1823,36 +2672,72 @@ where
         .with_context(|| format!("failed to stat local file '{}'", src.display()))?
         .len();
 
-    // P0-2: For non-protected content-addressed files (`data/*`, `index/*`, `snapshots/*`),
+    // P0-2 / H12: For non-protected content-addressed files (`data/*`, `index/*`, `snapshots/*`),
     // unlink any stale/truncated destination first so FUSE backends that disallow `O_TRUNC`
-    // in-place overwrite succeed cleanly. For existing protected files (`config`, `keys/*`),
-    // stage into `<dst>.alpine-vault-tmp` so the existing valid `dst` is NEVER truncated.
-    if !is_protected && existed_before {
-        let _ = fs::remove_file(dst);
-    } else if safe_replace_protected {
-        match fs::metadata(&write_target) {
+    // in-place overwrite succeed cleanly. For protected files (`config`, `keys/*`), clean any
+    // leftover `.alpine-vault-tmp` staging file while keeping any existing valid `dst` intact.
+    if !stage_protected && existed_before {
+        remove_existing_fuse_file_with_retry(dst, cancelled)?;
+    } else if stage_protected {
+        match fs::symlink_metadata(&write_target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "remote staging path '{}' is a symbolic link; refusing to overwrite",
+                    write_target.display()
+                );
+            }
             Ok(_) => {
-                let _ = fs::remove_file(&write_target);
+                remove_existing_fuse_file_with_retry(&write_target, cancelled)?;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(anyhow::Error::new(err).context(format!(
-                    "failed to stat staging file '{}' before upload",
+                    "failed to lstat staging file '{}' before upload",
                     write_target.display()
                 )));
             }
         }
     }
 
-    let dst_file = File::create(&write_target).with_context(|| {
-        format!(
-            "failed to create remote file '{}'",
-            write_target.display()
-        )
-    })?;
+    let dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&write_target)
+        .with_context(|| {
+            format!(
+                "failed to exclusively create remote file '{}'",
+                write_target.display()
+            )
+        })?;
+
+    // P0: Immediately fstat the open target file descriptor before writing a single payload byte.
+    // Closes the 2-second mount-check throttle window so a mid-sync FUSE unmount can NEVER
+    // penetrate and write 64-128 MiB pack payloads into the underlying local root disk.
+    #[cfg(unix)]
+    if expected_dev.is_some() {
+        use std::os::unix::fs::MetadataExt;
+        let actual_dev = dst_file
+            .metadata()
+            .with_context(|| {
+                format!(
+                    "failed to fstat remote file '{}' right after create",
+                    write_target.display()
+                )
+            })?
+            .dev();
+        if let Err(dev_err) = verify_expected_dev_id(actual_dev, expected_dev, &write_target) {
+            drop(dst_file);
+            if stage_protected || !(is_protected && existed_before) {
+                let _ = fs::remove_file(&write_target);
+            }
+            return Err(dev_err);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_dev;
 
     let result = (|| -> Result<u64> {
-        let (total_written, local_hash) = stream_copy_with_hash(
+        let copy_res = stream_copy_with_hash(
             &mut src_file,
             src,
             dst_file,
@@ -1860,39 +2745,95 @@ where
             verify_mode == VerifyMode::Sha256,
             bandwidth_bytes_per_sec,
             progress,
+            cancelled,
             sleep_fn,
         )?;
 
-        let remote_len = fs::metadata(&write_target)
-            .with_context(|| {
-                format!(
-                    "failed to stat remote file '{}' after upload",
-                    write_target.display()
-                )
-            })?
-            .len();
-        if remote_len != expected_len {
-            bail!(
-                "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
-                write_target.display(),
-                expected_len,
-                remote_len
-            );
-        }
-
-        if let Some(expected_hash) = local_hash {
-            let remote_hash = remote_hash_fn(&write_target)?;
-            if remote_hash != expected_hash {
-                bail!(
-                    "remote SHA-256 mismatch for '{}': local={} remote={}",
-                    write_target.display(),
-                    expected_hash,
-                    remote_hash
+        // M1 / M15: Retry transient post-close FUSE read-back I/O errors (e.g. BaiduNetdisk HTTP 429)
+        // honoring configured `max_retries` and `retry_base_delay_secs` (with watchdog heartbeat
+        // refresh via `sleep_fn`) before unlinking a valid 64-128 MiB uploaded pack, while failing
+        // immediately on actual size/SHA-256/boundary data mismatches.
+        let mut verify_attempt = 0u32;
+        let max_verify_attempts = verify_max_retries.max(1);
+        loop {
+            verify_attempt += 1;
+            if crate::lock::is_shutdown_requested()
+                || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+            {
+                bail!("cloud sync interrupted during post-upload verification");
+            }
+            if let Some((hb, started)) = progress {
+                hb.store(
+                    pack_progress(started.elapsed().as_millis() as u64, false),
+                    Ordering::Relaxed,
                 );
+            }
+            let verify_res: Result<()> = (|| {
+                let remote_len = fs::metadata(&write_target)
+                    .with_context(|| {
+                        format!(
+                            "failed to stat remote file '{}' after upload",
+                            write_target.display()
+                        )
+                    })?
+                    .len();
+                if remote_len != expected_len {
+                    bail!(
+                        "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
+                        write_target.display(),
+                        expected_len,
+                        remote_len
+                    );
+                }
+
+                if let Some(ref expected_hash) = copy_res.local_hash {
+                    let remote_hash = remote_hash_fn(&write_target)?;
+                    if &remote_hash != expected_hash {
+                        bail!(
+                            "remote SHA-256 mismatch for '{}': local={} remote={}",
+                            write_target.display(),
+                            expected_hash,
+                            remote_hash
+                        );
+                    }
+                } else if !copy_res.fsync_supported && expected_len > 0 {
+                    verify_post_close_boundary(
+                        &write_target,
+                        expected_len,
+                        &copy_res.head_bytes,
+                        &copy_res.tail_bytes,
+                    )?;
+                }
+                Ok(())
+            })();
+
+            match verify_res {
+                Ok(()) => break,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let is_content_mismatch = msg.contains("mismatch");
+                    if is_content_mismatch || verify_attempt >= max_verify_attempts {
+                        return Err(err);
+                    }
+                    warn!(
+                        path = %write_target.display(),
+                        attempt = verify_attempt,
+                        max_attempts = max_verify_attempts,
+                        error = %err,
+                        "transient FUSE error during post-upload verification; retrying read-back before unlinking"
+                    );
+                    let delay = if verify_retry_base_delay_secs == 0 {
+                        Duration::from_millis(500 * u64::from(verify_attempt))
+                    } else {
+                        retry_backoff(verify_retry_base_delay_secs, verify_attempt)
+                            .min(Duration::from_secs(60))
+                    };
+                    sleep_fn(delay);
+                }
             }
         }
 
-        if safe_replace_protected {
+        if stage_protected {
             if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 bail!(
                     "aborted atomic rename of protected file '{}' because upload worker was cancelled",
@@ -1920,16 +2861,16 @@ where
             }
         }
 
-        Ok(total_written)
+        Ok(copy_res.total_written)
     })();
 
-    // P0-2: Never delete an already-existing protected file (`config` or `keys/*`) on error
+    // P0-2 / H12: Never delete an already-existing protected file (`config` or `keys/*`) on error
     // (only clean up its sibling `.alpine-vault-tmp` staging file), and never delete `dst` if
     // the watchdog has already cancelled this worker thread (prevents an orphaned timed-out
     // thread from unlinking a later upload).
     let was_cancelled = cancelled.is_some_and(|c| c.load(Ordering::SeqCst));
     if result.is_err() && !was_cancelled {
-        if safe_replace_protected {
+        if stage_protected {
             let _ = fs::remove_file(&write_target);
         } else if !(is_protected && existed_before) {
             let _ = fs::remove_file(dst);
@@ -1939,11 +2880,58 @@ where
     result
 }
 
+fn remove_existing_fuse_file_with_retry(path: &Path, cancelled: Option<&AtomicBool>) -> Result<()> {
+    for attempt in 1..=3u32 {
+        if crate::lock::is_shutdown_requested()
+            || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+        {
+            bail!(
+                "cloud sync interrupted while removing stale remote file '{}'",
+                path.display()
+            );
+        }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to remove stale remote file '{}' before re-upload",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+const UNTHROTTLED_WORST_CASE_RATE_BPS: f64 = 48.0 * 1024.0;
+
+/// Computes the effective per-chunk streaming watchdog timeout. Always budgets enough headroom
+/// for an 8 MiB kernel FUSE writeback buffer to drain at `min(bandwidth_bytes_per_sec, 48 KiB/s)`
+/// (or `48 KiB/s` when unthrottled) so throttled ~50 KiB/s BaiduNetdisk uplinks never trigger
+/// false non-retryable `FatalStall` aborts, capped at `max(io_timeout_secs, 600)` seconds.
+fn effective_stream_timeout_secs(
+    io_timeout_secs: u64,
+    bandwidth_bytes_per_sec: Option<f64>,
+) -> u64 {
+    let base = io_timeout_secs.max(1);
+    let max_stream_timeout = base.max(600);
+    let worst_case_rate = bandwidth_bytes_per_sec
+        .filter(|&r| r > 0.0)
+        .map(|r| r.min(UNTHROTTLED_WORST_CASE_RATE_BPS))
+        .unwrap_or(UNTHROTTLED_WORST_CASE_RATE_BPS);
+    let buffer_drain_secs = ((8.0 * 1024.0 * 1024.0) / worst_case_rate).ceil() as u64;
+    base.max(buffer_drain_secs).min(max_stream_timeout)
+}
+
 /// Computes the effective flush/sync/close watchdog timeout for a file of `expected_len` bytes,
-/// using a baseline rate of `min(bandwidth_bytes_per_sec, 256 KiB/s)` when throttled or
-/// `128 KiB/s` when unthrottled (so slow 100–200 KiB/s uplinks don't trigger false `FatalStall`
-/// aborts), bounded below by `io_timeout_secs` and capped above at `max(io_timeout_secs, 3600)`
-/// seconds (1 hour) so very low `bandwidth_limit_kbps` settings never hang for tens of hours.
+/// using a baseline rate of `min(bandwidth_bytes_per_sec, 48 KiB/s)` (or `48 KiB/s` when
+/// unthrottled) so neither unthrottled runs nor client-side caps like `500 KiB/s` assume the
+/// cloud backend is faster than ~50 KiB/s, bounded below by `io_timeout_secs` and capped above
+/// at `max(io_timeout_secs, 3600)` seconds (1 hour).
 fn effective_flush_timeout_secs(
     io_timeout_secs: u64,
     expected_len: u64,
@@ -1953,28 +2941,51 @@ fn effective_flush_timeout_secs(
     let max_timeout = base.max(MAX_FLUSH_TIMEOUT_SECS);
     let worst_case_rate = bandwidth_bytes_per_sec
         .filter(|&r| r > 0.0)
-        .map(|r| r.min(256.0 * 1024.0))
-        .unwrap_or(128.0 * 1024.0);
+        .map(|r| r.min(UNTHROTTLED_WORST_CASE_RATE_BPS))
+        .unwrap_or(UNTHROTTLED_WORST_CASE_RATE_BPS);
     let size_secs = ((expected_len as f64) / worst_case_rate).ceil() as u64;
     base.max(size_secs).min(max_timeout)
+}
+
+fn effective_flush_timeout_secs_with_override(
+    io_timeout_secs: u64,
+    flush_timeout_override_secs: u64,
+    expected_len: u64,
+    bandwidth_bytes_per_sec: Option<f64>,
+) -> u64 {
+    if flush_timeout_override_secs > 0 {
+        flush_timeout_override_secs.max(io_timeout_secs.max(1))
+    } else {
+        effective_flush_timeout_secs(io_timeout_secs, expected_len, bandwidth_bytes_per_sec)
+    }
 }
 
 /// Runs a single file upload + verification on a worker thread with a progress-heartbeat
 /// watchdog: if no chunk/flush/hash progress occurs for the active phase timeout, marks the
 /// worker cancelled and returns [`UploadErr::FatalStall`] so the caller aborts immediately
 /// without concurrently overwriting the same `dst`.
+#[allow(clippy::too_many_arguments)]
 fn copy_and_verify_file_with_watchdog(
     src: &Path,
     dst: &Path,
     verify_mode: VerifyMode,
     bandwidth_bytes_per_sec: Option<f64>,
     is_protected: bool,
+    expected_dev: Option<u64>,
     io_timeout_secs: u64,
+    flush_timeout_override_secs: u64,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
 ) -> std::result::Result<u64, UploadErr> {
     let expected_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    let stream_timeout_secs = io_timeout_secs.max(1);
-    let flush_timeout_secs =
-        effective_flush_timeout_secs(stream_timeout_secs, expected_len, bandwidth_bytes_per_sec);
+    let stream_timeout_secs =
+        effective_stream_timeout_secs(io_timeout_secs, bandwidth_bytes_per_sec);
+    let flush_timeout_secs = effective_flush_timeout_secs_with_override(
+        io_timeout_secs,
+        flush_timeout_override_secs,
+        expected_len,
+        bandwidth_bytes_per_sec,
+    );
     let start = Instant::now();
     let packed_progress = Arc::new(AtomicU64::new(pack_progress(0, false)));
     let progress_worker = Arc::clone(&packed_progress);
@@ -1985,41 +2996,67 @@ fn copy_and_verify_file_with_watchdog(
     let dst_owned = dst.to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<u64>>();
 
-    std::thread::spawn(move || {
-        let mut throttle_sleep = |d: Duration| {
-            let mut rem = d;
-            while !rem.is_zero() {
-                if crate::lock::is_shutdown_requested() || cancelled_worker.load(Ordering::SeqCst) {
-                    return;
+    if let Err(err) = std::thread::Builder::new()
+        .name("av-fuse-upload".to_string())
+        .spawn(move || {
+            let cancelled_sleep = Arc::clone(&cancelled_worker);
+            let progress_sleep = Arc::clone(&progress_worker);
+            let mut throttle_sleep = move |d: Duration| {
+                let mut rem = d;
+                while !rem.is_zero() {
+                    if crate::lock::is_shutdown_requested() || cancelled_sleep.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let step = rem.min(Duration::from_millis(250));
+                    std::thread::sleep(step);
+                    progress_sleep.store(
+                        pack_progress(start.elapsed().as_millis() as u64, false),
+                        Ordering::Relaxed,
+                    );
+                    rem = rem.saturating_sub(step);
                 }
-                let step = rem.min(Duration::from_millis(250));
-                std::thread::sleep(step);
-                progress_worker.store(
-                    pack_progress(start.elapsed().as_millis() as u64, false),
-                    Ordering::Relaxed,
-                );
-                rem = rem.saturating_sub(step);
-            }
-        };
-        let progress_for_hash = Arc::clone(&progress_worker);
-        let res = copy_and_verify_file_with(
-            &src_owned,
-            &dst_owned,
-            verify_mode,
-            bandwidth_bytes_per_sec,
-            is_protected,
-            Some((&progress_worker, start)),
-            Some(&cancelled_worker),
-            &mut throttle_sleep,
-            move |remote_dst| sha256_file_with_progress(remote_dst, Some((&progress_for_hash, start))),
-        );
-        let _ = tx.send(res);
-    });
+            };
+            let progress_for_hash = Arc::clone(&progress_worker);
+            let cancelled_for_hash = Arc::clone(&cancelled_worker);
+            let res = copy_and_verify_file_with_dev(
+                &src_owned,
+                &dst_owned,
+                verify_mode,
+                bandwidth_bytes_per_sec,
+                is_protected,
+                expected_dev,
+                max_retries,
+                retry_base_delay_secs,
+                Some((&progress_worker, start)),
+                Some(&cancelled_worker),
+                &mut throttle_sleep,
+                move |remote_dst| {
+                    sha256_file_with_progress(
+                        remote_dst,
+                        Some((&progress_for_hash, start)),
+                        Some(&cancelled_for_hash),
+                    )
+                },
+            );
+            let _ = tx.send(res);
+        })
+    {
+        return Err(UploadErr::Retryable(anyhow::Error::new(err).context(format!(
+            "failed to spawn FUSE upload worker thread for '{}'",
+            dst.display()
+        ))));
+    }
 
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(written)) => return Ok(written),
-            Ok(Err(err)) => return Err(UploadErr::Retryable(err)),
+            Ok(Err(err)) => {
+                if format!("{err:#}").contains("unexpected filesystem device id") {
+                    return Err(UploadErr::FatalStall(err));
+                }
+                return Err(UploadErr::Retryable(err));
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if crate::lock::is_shutdown_requested() {
                     cancelled.store(true, Ordering::SeqCst);
@@ -2120,6 +3157,69 @@ pub fn execute_sync_with_options<F>(
     verify_existing: bool,
     prune_remote: bool,
     mount_check: Option<&dyn Fn() -> Result<()>>,
+    sleep_fn: F,
+) -> Result<SyncStats>
+where
+    F: FnMut(Duration),
+{
+    execute_sync_with_mount_dev(
+        local_repo,
+        remote_repo,
+        cfg,
+        dry_run,
+        verify_existing,
+        prune_remote,
+        mount_check,
+        None,
+        sleep_fn,
+    )
+}
+
+/// Same as [`execute_sync_with_options`], additionally passing the expected Unix mount `st_dev`
+/// (`expected_dev`) so every created/deleted remote file is immediately verified via `fstat`/`lstat`
+/// against the live FUSE mount device ID (closing the 2-second mount-check throttle window).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_with_mount_dev<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    cfg: &CloudConfig,
+    dry_run: bool,
+    verify_existing: bool,
+    prune_remote: bool,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    expected_dev: Option<u64>,
+    sleep_fn: F,
+) -> Result<SyncStats>
+where
+    F: FnMut(Duration),
+{
+    execute_sync_with_sample(
+        local_repo,
+        remote_repo,
+        cfg,
+        dry_run,
+        verify_existing,
+        DataSample::All,
+        prune_remote,
+        mount_check,
+        expected_dev,
+        sleep_fn,
+    )
+}
+
+/// Same as [`execute_sync_with_mount_dev`], adding a [`DataSample`] partition for
+/// `verify_existing` (e.g. rotating `1/20..20/20` buckets on 1 TB+ repositories).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sync_with_sample<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    cfg: &CloudConfig,
+    dry_run: bool,
+    verify_existing: bool,
+    verify_sample: DataSample,
+    prune_remote: bool,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    expected_dev: Option<u64>,
     mut sleep_fn: F,
 ) -> Result<SyncStats>
 where
@@ -2129,17 +3229,20 @@ where
         check().context("cloud mount check failed before sync planning")?;
     }
 
-    let plan = plan_sync_internal(
+    let should_delete = !cfg.defer_delete || prune_remote;
+    let plan = plan_sync_internal_with_options(
         local_repo,
         remote_repo,
         verify_existing,
+        verify_sample,
+        should_delete,
+        expected_dev,
         Some(cfg.io_timeout_secs),
         mount_check,
         cfg.max_retries,
         cfg.retry_base_delay_secs,
         &mut sleep_fn,
     )?;
-    let should_delete = !cfg.defer_delete || prune_remote;
 
     if dry_run {
         return Ok(SyncStats {
@@ -2154,17 +3257,40 @@ where
         });
     }
 
+    if let Some(check) = mount_check {
+        let _force = ForceMountCheckGuard::enter();
+        check().context("cloud mount check failed before creating remote repository directory")?;
+    }
+
     let remote_root_owned = remote_repo.to_path_buf();
     run_with_timeout(
         cfg.io_timeout_secs,
         "FUSE remote repository mkdir",
         move || {
+            #[cfg(unix)]
+            verify_nearest_ancestor_dev(&remote_root_owned, expected_dev, "remote repository")?;
             fs::create_dir_all(&remote_root_owned).with_context(|| {
                 format!(
                     "failed to create remote repository directory '{}'",
                     remote_root_owned.display()
                 )
-            })
+            })?;
+            #[cfg(unix)]
+            if expected_dev.is_some() {
+                use std::os::unix::fs::MetadataExt;
+                let actual_dev = fs::metadata(&remote_root_owned)
+                    .with_context(|| {
+                        format!(
+                            "failed to stat remote repository directory '{}' after mkdir",
+                            remote_root_owned.display()
+                        )
+                    })?
+                    .dev();
+                verify_expected_dev_id(actual_dev, expected_dev, &remote_root_owned)?;
+            }
+            #[cfg(not(unix))]
+            let _ = expected_dev;
+            Ok(())
         },
     )?;
 
@@ -2203,7 +3329,11 @@ where
                 cfg.verify_mode,
                 bandwidth_bytes_per_sec,
                 is_protected,
+                expected_dev,
                 cfg.io_timeout_secs,
+                cfg.flush_timeout_secs,
+                cfg.max_retries,
+                cfg.retry_base_delay_secs,
             ) {
                 Ok(written) => {
                     stats.uploaded_files += 1;
@@ -2274,11 +3404,12 @@ where
                     bail!("cloud sync interrupted by termination signal");
                 }
             } else if cfg.defer_delete && prune_remote {
-                warn!(
-                    pending_deletes,
-                    "running --prune-remote in the same sync pass as new uploads with post_upload_settle_secs = 0; \
-                     prefer running `alpine-vault sync` first, confirming CloudDrive2's upload queue is empty, \
-                     and then running `alpine-vault sync --prune-remote`"
+                bail!(
+                    "uploaded {} new file(s) in this pass; refusing to delete {pending_deletes} stale remote file(s) \
+                     in the same pass while CloudDrive2's async upload queue may still be draining \
+                     (confirm CloudDrive2's upload queue is empty and re-run `alpine-vault sync --prune-remote`, \
+                     or configure `cloud.post_upload_settle_secs > 0`)",
+                    stats.uploaded_files
                 );
             }
         }
@@ -2305,9 +3436,40 @@ where
                 let dst_owned = dst.clone();
                 let del_label = format!("FUSE delete '{rel}'");
                 let remove_res = run_with_timeout(cfg.io_timeout_secs, &del_label, move || {
+                    #[cfg(unix)]
+                    if expected_dev.is_some() {
+                        use std::os::unix::fs::MetadataExt;
+                        match fs::symlink_metadata(&dst_owned) {
+                            Ok(meta) => {
+                                verify_expected_dev_id(meta.dev(), expected_dev, &dst_owned)?;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                verify_nearest_ancestor_dev(
+                                    &dst_owned,
+                                    expected_dev,
+                                    "stale remote file",
+                                )?;
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                return Err(anyhow::Error::new(err).context(format!(
+                                    "failed to stat stale remote file '{}' before delete",
+                                    dst_owned.display()
+                                )));
+                            }
+                        }
+                    }
                     match fs::remove_file(&dst_owned) {
                         Ok(()) => Ok(()),
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            #[cfg(unix)]
+                            verify_nearest_ancestor_dev(
+                                &dst_owned,
+                                expected_dev,
+                                "stale remote file",
+                            )?;
+                            Ok(())
+                        }
                         Err(err) => Err(anyhow::Error::new(err).context(format!(
                             "failed to remove stale remote file '{}'",
                             dst_owned.display()
@@ -2321,11 +3483,14 @@ where
                         deleted = true;
                         break;
                     }
-                    Err(err) if err.to_string().contains("timed out") => {
-                        // P2-2c: Treat FUSE delete timeout as a FatalStall — abort immediately
-                        // instead of spawning `max_retries` hung kernel threads.
+                    Err(err)
+                        if err.to_string().contains("timed out")
+                            || format!("{err:#}").contains("unexpected filesystem device id") =>
+                    {
+                        // P2-2c / P0: Treat FUSE delete timeout or mount device-ID mismatch as a
+                        // fatal abort — never retry across an unmounted or wedged FUSE mount.
                         return Err(err.context(format!(
-                            "fatal FUSE stall while deleting stale remote file '{rel}'; aborting sync immediately to avoid stacking hung FUSE delete threads"
+                            "fatal FUSE error while deleting stale remote file '{rel}'; aborting sync immediately"
                         )));
                     }
                     Err(err) => {
@@ -2378,34 +3543,47 @@ fn sampled_data_indices(total: usize, pct: u8) -> HashSet<usize> {
     }
     let sample_count = ((total as u128 * u128::from(pct)).div_ceil(100) as usize).clamp(1, total);
     (0..sample_count)
-        .map(|k| (k * total) / sample_count)
+        .map(|k| (((k as u128) * (total as u128)) / (sample_count as u128)) as usize)
         .collect()
 }
 
 fn sha256_file_with_watchdog(path: &Path, io_timeout_secs: u64, label: &str) -> Result<String> {
-    let timeout_secs = io_timeout_secs.max(1);
+    // M16: Scale read stall timeout consistently with `effective_stream_timeout_secs` (171s floor
+    // for 8 MiB range fetches at 48-50 KiB/s) and pass cancellation flag to stop detached reads.
+    let timeout_secs = effective_stream_timeout_secs(io_timeout_secs, None);
     let timeout_ms = timeout_secs.saturating_mul(1000);
     let start = Instant::now();
     let last_progress_ms = Arc::new(AtomicU64::new(0));
     let progress_worker = Arc::clone(&last_progress_ms);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_worker = Arc::clone(&cancelled);
     let path_owned = path.to_path_buf();
     let (tx, rx) = mpsc::channel::<Result<String>>();
 
-    std::thread::spawn(move || {
-        let res = sha256_file_with_progress(&path_owned, Some((&progress_worker, start)));
-        let _ = tx.send(res);
-    });
+    std::thread::Builder::new()
+        .name("av-fuse-sha256".to_string())
+        .spawn(move || {
+            let res = sha256_file_with_progress(
+                &path_owned,
+                Some((&progress_worker, start)),
+                Some(&cancelled_worker),
+            );
+            let _ = tx.send(res);
+        })
+        .with_context(|| format!("failed to spawn worker thread for {label}"))?;
 
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(res) => return res,
             Err(RecvTimeoutError::Timeout) => {
                 if crate::lock::is_shutdown_requested() {
+                    cancelled.store(true, Ordering::SeqCst);
                     bail!("{label} interrupted by termination signal");
                 }
                 let now_ms = start.elapsed().as_millis() as u64;
                 let last_ms = last_progress_ms.load(Ordering::Relaxed);
                 if now_ms.saturating_sub(last_ms) >= timeout_ms {
+                    cancelled.store(true, Ordering::SeqCst);
                     bail!(
                         "{label} stalled with no progress for {timeout_secs}s while reading '{}'",
                         path.display()
@@ -2413,6 +3591,7 @@ fn sha256_file_with_watchdog(path: &Path, io_timeout_secs: u64, label: &str) -> 
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::SeqCst);
                 bail!(
                     "{label} worker thread terminated unexpectedly while reading '{}'",
                     path.display()
@@ -2535,6 +3714,38 @@ pub fn verify_remote_mirror_with_options<F>(
     mount_check: Option<&dyn Fn() -> Result<()>>,
     max_retries: u32,
     retry_base_delay_secs: u64,
+    sleep_fn: F,
+) -> Result<VerifyDiff>
+where
+    F: FnMut(Duration),
+{
+    verify_remote_mirror_with_mount_dev(
+        local_repo,
+        remote_repo,
+        verify_mode,
+        data_sample,
+        io_timeout_secs,
+        mount_check,
+        None,
+        max_retries,
+        retry_base_delay_secs,
+        sleep_fn,
+    )
+}
+
+/// Same as [`verify_remote_mirror_with_options`], additionally passing `expected_dev` so remote
+/// scanning verifies Unix `st_dev` directly and runs a forced mount check post-scan (M17).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_remote_mirror_with_mount_dev<F>(
+    local_repo: &Path,
+    remote_repo: &Path,
+    verify_mode: VerifyMode,
+    data_sample: DataSample,
+    io_timeout_secs: u64,
+    mount_check: Option<&dyn Fn() -> Result<()>>,
+    expected_dev: Option<u64>,
+    max_retries: u32,
+    retry_base_delay_secs: u64,
     mut sleep_fn: F,
 ) -> Result<VerifyDiff>
 where
@@ -2548,11 +3759,24 @@ where
     }
 
     if let Some(check) = mount_check {
+        let _force = ForceMountCheckGuard::enter();
         check().context("cloud mount check failed before mirror verification")?;
     }
 
     let local_files = scan_repo_files(local_repo)?;
-    let remote_files = scan_repo_files_with_heartbeat(remote_repo, io_timeout_secs)?;
+    let remote_files = scan_repo_files_with_heartbeat_opts(
+        remote_repo,
+        io_timeout_secs,
+        None,
+        expected_dev,
+        max_retries,
+        retry_base_delay_secs,
+    )?;
+
+    if let Some(check) = mount_check {
+        let _force = ForceMountCheckGuard::enter();
+        check().context("cloud mount check failed after scanning remote mirror")?;
+    }
 
     let mut diff = VerifyDiff::default();
     let mut size_matched_meta: Vec<&String> = Vec::new();
@@ -2575,7 +3799,32 @@ where
         }
     }
 
-    if verify_mode == VerifyMode::Sha256 {
+    if verify_mode == VerifyMode::Size {
+        // M2: Always verify Restic `config` SHA-256 even in size-only mode (only ~155 bytes)
+        // so bit-flipped or alien same-size remote `config` files are never reported as CLEAN.
+        if size_matched_meta.iter().any(|rel| rel.as_str() == "config") {
+            if crate::lock::is_shutdown_requested() {
+                bail!("remote mirror verification interrupted by termination signal");
+            }
+            let local_cfg = join_rel_posix(local_repo, "config");
+            let remote_cfg = join_rel_posix(remote_repo, "config");
+            diff.hashed_files += 1;
+            let local_digest = sha256_file(&local_cfg)?;
+            let remote_digest = sha256_remote_with_retry(
+                &remote_cfg,
+                "config",
+                "FUSE mirror config SHA-256 verification",
+                Some(io_timeout_secs),
+                mount_check,
+                max_retries,
+                retry_base_delay_secs,
+                &mut sleep_fn,
+            )?;
+            if local_digest != remote_digest {
+                diff.hash_mismatched.push("config".to_string());
+            }
+        }
+    } else if verify_mode == VerifyMode::Sha256 {
         // Always hash 100% of small metadata files.
         for rel in size_matched_meta {
             if crate::lock::is_shutdown_requested() {
@@ -2601,21 +3850,7 @@ where
         }
 
         // Hash either 100%, a percentage sample, or an N/M rotating bucket of `data/*` pack files.
-        let selected_data: HashSet<usize> = match data_sample {
-            DataSample::All => (0..size_matched_data.len()).collect(),
-            DataSample::Percent(pct) if pct >= 100 => (0..size_matched_data.len()).collect(),
-            DataSample::Percent(pct) => sampled_data_indices(size_matched_data.len(), pct),
-            DataSample::Bucket { index, total } => {
-                if total == 0 || index == 0 || index > total {
-                    HashSet::new()
-                } else {
-                    let target_rem = index - 1;
-                    (0..size_matched_data.len())
-                        .filter(|i| i % total == target_rem)
-                        .collect()
-                }
-            }
-        };
+        let selected_data = select_data_sample_indices(size_matched_data.len(), data_sample);
         for (idx, rel) in size_matched_data.into_iter().enumerate() {
             if !selected_data.contains(&idx) {
                 continue;
@@ -2712,7 +3947,7 @@ mod tests {
         );
         assert_eq!(
             plan.batch3_delete,
-            vec!["index/idx-old".to_string(), "snapshots/snap-old".to_string()]
+            vec!["snapshots/snap-old".to_string(), "index/idx-old".to_string()]
         );
         assert_eq!(
             plan.batch4_delete,
@@ -2904,7 +4139,8 @@ mod tests {
         .unwrap();
         assert!(size_diff.is_clean());
         assert_eq!(size_diff.checked_files, 3);
-        assert_eq!(size_diff.hashed_files, 0);
+        // M2: `config` is always SHA-256 verified even in VerifyMode::Size (1 hashed file)
+        assert_eq!(size_diff.hashed_files, 1);
 
         // SHA-256 mode catches the corrupted file
         let hash_diff = verify_remote_mirror(
@@ -3028,16 +4264,49 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         let mount_root_posix = normalize_posix_path(&mount_root.to_string_lossy());
         let mock = MockRunner::new();
 
+        // Direct unit test of distinct parent st_dev guard (protects against TOCTOU unmount
+        // between mount-table read and probe stat poisoning MountToken.dev_id with local disk).
+        assert!(verify_distinct_mount_dev(100, 200, &mount_root, tmp.path()).is_ok());
+        let same_dev_err = verify_distinct_mount_dev(100, 100, &mount_root, tmp.path())
+            .expect_err("identical mount_dev and parent_dev must be rejected")
+            .to_string();
+        assert!(same_dev_err.contains("shares filesystem device id"));
+
+        // On Unix, a fake macOS `mount` output pointing to a plain local TempDir (same st_dev as
+        // parent) MUST be rejected by `verify_cloud_mount_health` without creating `target_repo`.
+        #[cfg(unix)]
+        {
+            mock.push_response(
+                "mount",
+                CommandOutput::ok(format!(
+                    "/dev/disk3s1s1 on / (apfs, sealed)\nclouddrive@macfuse0 on {mount_root_posix} (macfuse, nodev)\n"
+                )),
+            );
+            let toctou_err = verify_cloud_mount_health(
+                &mock,
+                TargetOs::MacOs,
+                &mount_root,
+                &target_repo,
+                true,
+                true,
+                10,
+            )
+            .expect_err("same-st_dev directory must be rejected as disconnected mount on Unix")
+            .to_string();
+            assert!(
+                toctou_err.contains("shares filesystem device id"),
+                "unexpected error: {toctou_err}"
+            );
+            assert!(
+                !target_repo.exists(),
+                "disconnected mount probe must never create target_repo on local disk"
+            );
+        }
+
         // Read-only probe (require_writable = false) succeeds without creating target_repo or probes
-        mock.push_response(
-            "mount",
-            CommandOutput::ok(format!(
-                "/dev/disk3s1s1 on / (apfs, sealed)\nclouddrive@macfuse0 on {mount_root_posix} (macfuse, nodev)\n"
-            )),
-        );
         verify_cloud_mount_health(
             &mock,
-            TargetOs::MacOs,
+            TargetOs::Other,
             &mount_root,
             &target_repo,
             false,
@@ -3051,15 +4320,9 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         );
 
         // Writable probe creates target_repo and writes single fixed `.alpine-vault-probe`
-        mock.push_response(
-            "mount",
-            CommandOutput::ok(format!(
-                "/dev/disk3s1s1 on / (apfs, sealed)\nclouddrive@macfuse0 on {mount_root_posix} (macfuse, nodev)\n"
-            )),
-        );
         verify_cloud_mount_health(
             &mock,
-            TargetOs::MacOs,
+            TargetOs::Other,
             &mount_root,
             &target_repo,
             true,
@@ -3080,7 +4343,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         assert_eq!(remaining, vec![expected_probe]);
         assert!(scan_repo_files(&target_repo).unwrap().is_empty());
 
-        // Unmounted mount_root must fail
+        // Unmounted mount_root must fail on TargetOs::MacOs
         mock.push_response(
             "mount",
             CommandOutput::ok("/dev/disk3s1s1 on / (apfs, sealed)\n"),
@@ -3096,6 +4359,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         )
         .unwrap_err();
         assert!(err.to_string().contains("not mounted"));
+        let _ = mount_root_posix;
     }
 
     #[test]
@@ -3257,7 +4521,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
         );
 
         // Cancelled worker MUST NOT unlink dst on error (protects against orphaned watchdog threads)
-        let cancel_flag = AtomicBool::new(true);
+        let cancel_flag = AtomicBool::new(false);
         let cancel_err = copy_and_verify_file_with(
             &src,
             &dst,
@@ -3268,6 +4532,7 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             Some(&cancel_flag),
             &mut |_| {},
             |remote_dst| {
+                cancel_flag.store(true, Ordering::SeqCst);
                 fs::write(remote_dst, b"originaX-pack-bytes").unwrap();
                 sha256_file(remote_dst)
             },
@@ -3456,11 +4721,12 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             ..Default::default()
         };
 
-        // Call 1 (before plan) succeeds, Call 2 (before pack1) succeeds, Call 3 (before pack2) fails!
+        // Call 1 (before plan), Call 2 (before remote config SHA-256), Call 3 (before remote mkdir),
+        // and Call 4 (before pack1) succeed; Call 5 (before pack2) fails!
         let checks = AtomicUsize::new(0);
         let mount_check = || -> Result<()> {
             let n = checks.fetch_add(1, Ordering::SeqCst) + 1;
-            if n >= 3 {
+            if n >= 5 {
                 bail!("simulated FUSE unmount mid-sync");
             }
             Ok(())
@@ -3662,9 +4928,9 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
             Some((500 * 1024) as f64)
         );
 
-        // Verify flush timeout scales up dynamically for large packs (e.g. 64 MiB at 128 KiB/s fallback -> 512s > 60s)
+        // Verify flush timeout scales up dynamically for large packs (e.g. 64 MiB at 48 KiB/s fallback -> 1366s > 60s)
         assert_eq!(effective_flush_timeout_secs(60, 1024, None), 60);
-        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024, None), 512);
+        assert_eq!(effective_flush_timeout_secs(60, 64 * 1024 * 1024, None), 1366);
     }
 
     #[test]
@@ -3841,17 +5107,21 @@ clouddrive@macfuse1 on /Volumes/My CloudDrive (macfuse, nodev, nosuid, synchrono
     #[test]
     fn test_effective_flush_timeout_scales_with_low_bandwidth_limit() {
         let pack_64_mib = 64 * 1024 * 1024;
-        // Unthrottled uses 128 KiB/s conservative fallback -> 512s
-        assert_eq!(effective_flush_timeout_secs(60, pack_64_mib, None), 512);
-        // Fast throttle (> 256 KiB/s, e.g. 10 MiB/s) uses 256 KiB/s floor -> 256s
+        // Unthrottled uses 48 KiB/s conservative fallback -> ceil(65536 / 48) = 1366s
+        assert_eq!(effective_flush_timeout_secs(60, pack_64_mib, None), 1366);
+        // Fast client-side cap (e.g. 10 MiB/s or 100 KiB/s) NEVER shrinks below 48 KiB/s floor -> 1366s
         assert_eq!(
             effective_flush_timeout_secs(60, pack_64_mib, Some(10.0 * 1024.0 * 1024.0)),
-            256
+            1366
         );
-        // Low throttle (e.g. bandwidth_limit_kbps = 100 -> 100 KiB/s) scales proportionally -> ceil(65536 / 100) = 656s
         assert_eq!(
             effective_flush_timeout_secs(60, pack_64_mib, Some(100.0 * 1024.0)),
-            656
+            1366
+        );
+        // Sub-48 KiB/s throttle (e.g. bandwidth_limit_kbps = 20 -> 20 KiB/s) scales proportionally -> ceil(65536 / 20) = 3277s
+        assert_eq!(
+            effective_flush_timeout_secs(60, pack_64_mib, Some(20.0 * 1024.0)),
+            3277
         );
         // Very low throttle (bandwidth_limit_kbps = 1 -> 1 KiB/s) is capped at 3600s (1 hour), never 18-36h
         assert_eq!(
@@ -4214,5 +5484,696 @@ CloudDrive on Mac@macfuse0 on /Volumes/CloudDrive (macfuse, nodev, nosuid)
             !host_a_remote.path().join(MIRROR_OWNER_FILE).exists(),
             "Host B must NOT have written .alpine-vault-mirror-owner onto Host A's repo"
         );
+    }
+
+    #[test]
+    fn test_verify_expected_dev_id_and_post_close_boundary_and_stream_cancel() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Device ID verification detects mount-loss penetration immediately
+        assert!(verify_expected_dev_id(42, None, Path::new("/mnt/cd/pack")).is_ok());
+        assert!(verify_expected_dev_id(42, Some(42), Path::new("/mnt/cd/pack")).is_ok());
+        let dev_err = verify_expected_dev_id(1, Some(42), Path::new("/mnt/cd/pack"))
+            .expect_err("mismatched st_dev must fail immediately")
+            .to_string();
+        assert!(
+            dev_err.contains("unexpected filesystem device id"),
+            "unexpected dev error: {dev_err}"
+        );
+
+        // 2. Post-close boundary check catches silent FUSE close(2) corruption/zero-fill/disappearance
+        let mut big = vec![0u8; 16 * 1024];
+        big[..16].copy_from_slice(b"HEAD-MAGIC-BYTES");
+        big[16 * 1024 - 16..].copy_from_slice(b"TAIL-MAGIC-BYTES");
+        let ok_file = tmp.path().join("ok.pack");
+        fs::write(&ok_file, &big).unwrap();
+        verify_post_close_boundary(
+            &ok_file,
+            big.len() as u64,
+            &big[..4096],
+            &big[big.len() - 4096..],
+        )
+        .expect("matching head+tail should pass");
+
+        let mut bad_tail = big.clone();
+        bad_tail[16 * 1024 - 4..].copy_from_slice(b"\0\0\0\0");
+        let bad_file = tmp.path().join("bad_tail.pack");
+        fs::write(&bad_file, &bad_tail).unwrap();
+        let tail_err = verify_post_close_boundary(
+            &bad_file,
+            big.len() as u64,
+            &big[..4096],
+            &big[big.len() - 4096..],
+        )
+        .expect_err("zero-filled tail after close must fail boundary check")
+        .to_string();
+        assert!(
+            tail_err.contains("post-close"),
+            "unexpected boundary error: {tail_err}"
+        );
+
+        // 3. stream_copy_with_hash honors watchdog `cancelled` flag immediately
+        let src = tmp.path().join("cancel.src");
+        let dst = tmp.path().join("cancel.dst");
+        fs::write(&src, &big).unwrap();
+        let mut src_f = File::open(&src).unwrap();
+        let dst_f = File::create(&dst).unwrap();
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = stream_copy_with_hash(
+            &mut src_f,
+            &src,
+            dst_f,
+            &dst,
+            false,
+            None,
+            None,
+            Some(&cancelled),
+            &mut |_| {},
+        )
+        .expect_err("cancelled flag must abort stream_copy_with_hash")
+        .to_string();
+        assert!(
+            cancel_err.contains("cancelled"),
+            "unexpected cancel error: {cancel_err}"
+        );
+    }
+
+    #[test]
+    fn test_p1_stream_timeout_scaling_flush_override_and_pre_mkdir_dev_guard() {
+        // 1. Unthrottled and fast-capped stream timeout both budget 8 MiB @ 48 KiB/s = 171s
+        assert_eq!(effective_stream_timeout_secs(60, None), 171);
+        assert_eq!(
+            effective_stream_timeout_secs(60, Some(10.0 * 1024.0 * 1024.0)),
+            171
+        );
+        // Sub-48 KiB/s throttle (20 KiB/s) -> ceil(8192 / 20) = 410s
+        assert_eq!(
+            effective_stream_timeout_secs(60, Some(20.0 * 1024.0)),
+            410
+        );
+        // Ultra-low throttle (1 KiB/s) -> capped at 600s
+        assert_eq!(effective_stream_timeout_secs(60, Some(1024.0)), 600);
+        assert_eq!(effective_stream_timeout_secs(900, Some(1024.0)), 900);
+
+        // 2. Explicit flush_timeout_secs override takes precedence (floored at io_timeout_secs)
+        let pack_64_mib = 64 * 1024 * 1024;
+        assert_eq!(
+            effective_flush_timeout_secs_with_override(60, 0, pack_64_mib, None),
+            1366
+        );
+        assert_eq!(
+            effective_flush_timeout_secs_with_override(60, 7200, pack_64_mib, None),
+            7200
+        );
+        assert_eq!(
+            effective_flush_timeout_secs_with_override(120, 30, pack_64_mib, None),
+            120
+        );
+
+        // 3. plan_sync_internal uses sha256_remote_with_retry for remote `config` SHA-256 check
+        //    (invoking mount_check before reading remote config)
+        let local_cfg_test = TempDir::new().unwrap();
+        let remote_cfg_test = TempDir::new().unwrap();
+        write_file(local_cfg_test.path(), "config", b"same-cfg");
+        write_file(local_cfg_test.path(), "snapshots/s1", b"snap");
+        write_file(remote_cfg_test.path(), "config", b"same-cfg");
+        write_file(remote_cfg_test.path(), "snapshots/s1", b"snap");
+        let cfg_mount_checks = std::sync::atomic::AtomicUsize::new(0);
+        let cfg_check = || -> Result<()> {
+            cfg_mount_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let plan = plan_sync_internal(
+            local_cfg_test.path(),
+            remote_cfg_test.path(),
+            false,
+            Some(10),
+            Some(&cfg_check),
+            3,
+            1,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(plan.skipped_unchanged, 2);
+        assert!(
+            cfg_mount_checks.load(Ordering::SeqCst) >= 1,
+            "remote config SHA-256 check must run through sha256_remote_with_retry with mount_check"
+        );
+
+        // 4. On Unix, pre-mkdir st_dev check refuses to create nested parent dirs on mismatched device
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_dir = TempDir::new().unwrap();
+            let dst_dir = TempDir::new().unwrap();
+            let src = src_dir.path().join("pack");
+            fs::write(&src, b"payload").unwrap();
+            let actual_dev = fs::metadata(dst_dir.path()).unwrap().dev();
+            let wrong_dev = actual_dev.wrapping_add(1);
+            let nested_dst = dst_dir.path().join("data").join("ab").join("pack");
+            let err = copy_and_verify_file_with_dev(
+                &src,
+                &nested_dst,
+                VerifyMode::Size,
+                None,
+                false,
+                Some(wrong_dev),
+                1,
+                0,
+                None,
+                None,
+                &mut |_| {},
+                |_| unreachable!(),
+            )
+            .expect_err("mismatched expected_dev must abort before create_dir_all")
+            .to_string();
+            assert!(err.contains("unexpected filesystem device id"));
+            assert!(
+                !dst_dir.path().join("data").exists(),
+                "nested data/ab directory must NOT be created on local disk when st_dev mismatches"
+            );
+        }
+
+        // 5. execute_sync_with_mount_dev runs a forced mount_check right BEFORE creating remote_repo
+        //    so a FUSE disconnect during planning NEVER pollutes an empty local mountpoint directory.
+        let local_mkdir_test = TempDir::new().unwrap();
+        let mount_parent = TempDir::new().unwrap();
+        let missing_remote = mount_parent.path().join("BaiduNetdisk").join("repo");
+        write_file(local_mkdir_test.path(), "config", b"cfg");
+        write_file(local_mkdir_test.path(), "snapshots/s1", b"snap");
+        let mkdir_checks = std::sync::atomic::AtomicUsize::new(0);
+        let fail_on_mkdir_check = || -> Result<()> {
+            let n = mkdir_checks.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= 2 {
+                bail!("simulated FUSE unmount after planning");
+            }
+            Ok(())
+        };
+        let mkdir_err = execute_sync_with_mount_dev(
+            local_mkdir_test.path(),
+            &missing_remote,
+            &CloudConfig::default(),
+            false,
+            false,
+            false,
+            Some(&fail_on_mkdir_check),
+            None,
+            |_| {},
+        )
+        .expect_err("post-plan mount_check failure must abort before creating remote_repo")
+        .to_string();
+        assert!(
+            mkdir_err.contains("creating remote repository directory"),
+            "unexpected error: {mkdir_err}"
+        );
+        assert!(
+            !mount_parent.path().join("BaiduNetdisk").exists(),
+            "remote_repo directory tree must NOT be created when post-plan mount_check fails"
+        );
+    }
+
+    #[test]
+    fn test_prune_remote_refuses_same_pass_delete_when_uploads_occur_and_settle_is_zero() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        write_file(local.path(), "config", b"same-cfg");
+        write_file(local.path(), "data/00/new-pack", b"new-pack-data");
+        write_file(local.path(), "snapshots/new-snap", b"new-snap-data");
+
+        write_file(remote.path(), "config", b"same-cfg");
+        write_file(remote.path(), "snapshots/old-snap", b"old-snap-data");
+        write_file(remote.path(), "data/ff/old-pack", b"old-pack-data");
+
+        let cfg = CloudConfig {
+            verify_mode: VerifyMode::Size,
+            defer_delete: true,
+            post_upload_settle_secs: 0,
+            ..Default::default()
+        };
+
+        // Pass 1: prune_remote = true with pending uploads and settle = 0 uploads new files
+        //         but REFUSES to execute Batch 3/4 deletes in the same pass.
+        let err = execute_sync_with_options(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            false,
+            true,
+            None,
+            |_| {},
+        )
+        .expect_err("same-pass --prune-remote with uploads and post_upload_settle_secs=0 must refuse deletion")
+        .to_string();
+        assert!(
+            err.contains("refusing to delete") && err.contains("upload queue"),
+            "unexpected error: {err}"
+        );
+        // Uploads succeeded, stale remote files were preserved safely
+        assert!(join_rel_posix(remote.path(), "data/00/new-pack").exists());
+        assert!(join_rel_posix(remote.path(), "snapshots/new-snap").exists());
+        assert!(join_rel_posix(remote.path(), "snapshots/old-snap").exists());
+        assert!(join_rel_posix(remote.path(), "data/ff/old-pack").exists());
+
+        // Pass 2: now that no new uploads remain (operator confirmed CloudDrive2 queue empty),
+        //         `--prune-remote` succeeds and deletes stale files cleanly!
+        let stats = execute_sync_with_options(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            false,
+            true,
+            None,
+            |_| {},
+        )
+        .expect("second-pass --prune-remote with zero new uploads should succeed");
+        assert_eq!(stats.uploaded_files, 0);
+        assert_eq!(stats.deleted_files, 2);
+        assert!(!join_rel_posix(remote.path(), "snapshots/old-snap").exists());
+        assert!(!join_rel_posix(remote.path(), "data/ff/old-pack").exists());
+    }
+
+    #[test]
+    fn test_verify_existing_bucket_sampling_and_deferred_scan_skips_unused_remote_shards() {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+
+        write_file(local.path(), "config", b"same-cfg");
+        write_file(local.path(), "snapshots/s1", b"snap-one");
+        write_file(local.path(), "data/00/pack-a", b"AAAA1111");
+        write_file(local.path(), "data/01/pack-b", b"BBBB2222");
+
+        write_file(remote.path(), "config", b"same-cfg");
+        write_file(remote.path(), "snapshots/s1", b"snap-one");
+        // Both packs have matching size (8 bytes) but corrupted contents on remote
+        write_file(remote.path(), "data/00/pack-a", b"XXXX1111");
+        write_file(remote.path(), "data/01/pack-b", b"YYYY2222");
+
+        let cfg = CloudConfig {
+            verify_mode: VerifyMode::Size,
+            defer_delete: true,
+            ..Default::default()
+        };
+
+        // Bucket 1/2 repairs ONLY data/00/pack-a (index 0) and leaves data/01/pack-b untouched
+        let stats_b1 = execute_sync_with_sample(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            true,
+            DataSample::Bucket { index: 1, total: 2 },
+            false,
+            None,
+            None,
+            |_| {},
+        )
+        .expect("bucket 1/2 verify-existing sync should succeed");
+        assert_eq!(stats_b1.uploaded_files, 1);
+        assert_eq!(
+            fs::read(join_rel_posix(remote.path(), "data/00/pack-a")).unwrap(),
+            b"AAAA1111"
+        );
+        assert_eq!(
+            fs::read(join_rel_posix(remote.path(), "data/01/pack-b")).unwrap(),
+            b"YYYY2222"
+        );
+
+        // Bucket 2/2 repairs data/01/pack-b (index 1)
+        let stats_b2 = execute_sync_with_sample(
+            local.path(),
+            remote.path(),
+            &cfg,
+            false,
+            true,
+            DataSample::Bucket { index: 2, total: 2 },
+            false,
+            None,
+            None,
+            |_| {},
+        )
+        .expect("bucket 2/2 verify-existing sync should succeed");
+        assert_eq!(stats_b2.uploaded_files, 1);
+        assert_eq!(
+            fs::read(join_rel_posix(remote.path(), "data/01/pack-b")).unwrap(),
+            b"BBBB2222"
+        );
+
+        // Shard-filtered remote scan skips unused `data/ff` shard when only `00` is requested
+        write_file(remote.path(), "data/ff/unused-shard-pack", b"stale");
+        let progress = AtomicU64::new(0);
+        let shard_filter: HashSet<String> = ["00".to_string()].into_iter().collect();
+        let scanned = scan_repo_files_recursive_with_progress(
+            remote.path(),
+            &progress,
+            Instant::now(),
+            Some(&shard_filter),
+            1,
+            0,
+        )
+        .unwrap();
+        assert!(scanned.contains_key("config"));
+        assert!(scanned.contains_key("snapshots/s1"));
+        assert!(scanned.contains_key("data/00/pack-a"));
+        assert!(
+            !scanned.contains_key("data/ff/unused-shard-pack"),
+            "unused remote data shard 'ff' must be skipped when shard_filter is set"
+        );
+    }
+
+    #[test]
+    fn test_mirror_owner_retries_transient_io_errors_and_flush_timeout_survives_50kib_uplink() {
+        // 1. Unthrottled flush timeout for 64 MiB and 128 MiB packs must exceed 50 KiB/s drain times
+        //    (64 MiB @ 50 KiB/s = 1311s; 128 MiB @ 50 KiB/s = 2622s)
+        let pack_64_mib = 64 * 1024 * 1024;
+        let pack_128_mib = 128 * 1024 * 1024;
+        assert!(
+            effective_flush_timeout_secs(60, pack_64_mib, None) >= 1311,
+            "64 MiB unthrottled flush timeout must survive 50 KiB/s uplink, got {}",
+            effective_flush_timeout_secs(60, pack_64_mib, None)
+        );
+        assert!(
+            effective_flush_timeout_secs(60, pack_128_mib, None) >= 2622,
+            "128 MiB unthrottled flush timeout must survive 50 KiB/s uplink, got {}",
+            effective_flush_timeout_secs(60, pack_128_mib, None)
+        );
+
+        // 2. Transient mirror owner FUSE error classification: transient EIO is retryable,
+        //    while owner mismatch, config mismatch, st_dev mismatch, and timeout fail immediately.
+        assert!(is_retryable_mirror_owner_error(&anyhow::anyhow!(
+            "failed to read mirror owner marker: Input/output error (os error 5)"
+        )));
+        for non_retryable in [
+            "remote cloud mirror '/mnt/cd/repo' is owned by a different host/local_repo (owner mismatch)",
+            "remote repository '/mnt/cd/repo' has a different Restic 'config' than local repository",
+            "refusing to write mirror owner marker into non-empty non-Restic remote directory",
+            "remote file '/mnt/cd/repo' is on unexpected filesystem device id 1",
+            "CloudDrive2 mirror owner marker check timed out after 60s",
+        ] {
+            assert!(
+                !is_retryable_mirror_owner_error(&anyhow::anyhow!("{non_retryable}")),
+                "fatal error must NOT be retried: {non_retryable}"
+            );
+        }
+
+        // 3. Retry loop retries transient errors up to max_retries with backoff and succeeds on recovery
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let mut sleeps = Vec::new();
+        run_mirror_owner_with_retry(
+            3,
+            2,
+            &mut |d| sleeps.push(d),
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 3 {
+                    bail!("transient FUSE EIO on attempt {n}");
+                }
+                Ok(())
+            },
+        )
+        .expect("transient mirror owner errors should succeed on 3rd attempt");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(sleeps, vec![Duration::from_secs(2), Duration::from_secs(4)]);
+
+        // 4. Setting a client-side bandwidth cap (e.g. 500 KiB/s or 1 MiB/s) MUST NOT invert/shrink
+        //    flush_timeout below the unthrottled 48 KiB/s floor, and unthrottled stream_timeout must
+        //    have enough headroom (>= 171s) for an 8 MiB Linux FUSE writeback drain at 48-50 KiB/s.
+        let unthrottled_flush_64 = effective_flush_timeout_secs(60, pack_64_mib, None);
+        let capped_500k_flush_64 =
+            effective_flush_timeout_secs(60, pack_64_mib, Some(500.0 * 1024.0));
+        let capped_1m_flush_64 =
+            effective_flush_timeout_secs(60, pack_64_mib, Some(1024.0 * 1024.0));
+        assert!(
+            capped_500k_flush_64 >= unthrottled_flush_64,
+            "500 KiB/s cap must not shrink flush timeout below unthrottled floor ({capped_500k_flush_64} < {unthrottled_flush_64})"
+        );
+        assert!(
+            capped_1m_flush_64 >= unthrottled_flush_64,
+            "1 MiB/s cap must not shrink flush timeout below unthrottled floor ({capped_1m_flush_64} < {unthrottled_flush_64})"
+        );
+        assert!(
+            effective_stream_timeout_secs(60, None) >= 171,
+            "unthrottled stream timeout must tolerate 8 MiB writeback drain at ~48-50 KiB/s, got {}",
+            effective_stream_timeout_secs(60, None)
+        );
+        assert!(
+            effective_stream_timeout_secs(60, Some(500.0 * 1024.0)) >= 171,
+            "500 KiB/s capped stream timeout must tolerate 8 MiB writeback drain at ~48-50 KiB/s, got {}",
+            effective_stream_timeout_secs(60, Some(500.0 * 1024.0))
+        );
+
+        // 5. H3: Refuses to wipe all remote `keys/*` when local `keys/` is empty
+        let local_nokey = TempDir::new().unwrap();
+        let remote_withkey = TempDir::new().unwrap();
+        write_file(local_nokey.path(), "config", b"same-cfg");
+        write_file(local_nokey.path(), "snapshots/s1", b"snap");
+        write_file(remote_withkey.path(), "config", b"same-cfg");
+        write_file(remote_withkey.path(), "snapshots/s1", b"snap");
+        write_file(remote_withkey.path(), "keys/k1", b"master-key");
+        let key_err = plan_sync(local_nokey.path(), remote_withkey.path())
+            .expect_err("must refuse syncing 0 local keys onto remote repo with keys")
+            .to_string();
+        assert!(key_err.contains("encryption keys"), "unexpected error: {key_err}");
+
+        // 6. H4: Damaged remote missing `config` with `data/ff/old` is NEVER masked by shard_filter
+        let local_00 = TempDir::new().unwrap();
+        let remote_broken = TempDir::new().unwrap();
+        write_file(local_00.path(), "config", b"cfg");
+        write_file(local_00.path(), "keys/k1", b"key");
+        write_file(local_00.path(), "snapshots/s1", b"snap");
+        write_file(local_00.path(), "data/00/p1", b"pack");
+        write_file(remote_broken.path(), "data/ff/unrelated", b"precious");
+        let broken_err = execute_sync(
+            local_00.path(),
+            remote_broken.path(),
+            &CloudConfig {
+                defer_delete: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .expect_err("shard_filter must not mask missing remote config when remote has data/ff/*")
+        .to_string();
+        assert!(
+            broken_err.contains("missing Restic 'config'"),
+            "unexpected error: {broken_err}"
+        );
+
+        // 7. M2: verify_remote_mirror detects same-size corrupted `config` even in VerifyMode::Size
+        let local_v = TempDir::new().unwrap();
+        let remote_v = TempDir::new().unwrap();
+        write_file(local_v.path(), "config", b"local-config-123");
+        write_file(remote_v.path(), "config", b"ALIEN-config-123");
+        let vdiff = verify_remote_mirror(
+            local_v.path(),
+            remote_v.path(),
+            VerifyMode::Size,
+            DataSample::All,
+            10,
+        )
+        .unwrap();
+        assert_eq!(vdiff.hash_mismatched, vec!["config".to_string()]);
+        assert_eq!(vdiff.hashed_files, 1);
+
+        // 8. M1: Transient post-upload read-back I/O error retries without unlinking the valid pack
+        let m1_src_dir = TempDir::new().unwrap();
+        let m1_dst_dir = TempDir::new().unwrap();
+        let m1_src = m1_src_dir.path().join("pack1");
+        let m1_dst = m1_dst_dir.path().join("pack1");
+        fs::write(&m1_src, b"valid-pack-bytes").unwrap();
+        let expected_digest = sha256_file(&m1_src).unwrap();
+        let hash_calls = std::sync::atomic::AtomicU32::new(0);
+        let written = copy_and_verify_file_with(
+            &m1_src,
+            &m1_dst,
+            VerifyMode::Sha256,
+            None,
+            false,
+            None,
+            None,
+            &mut |_| {},
+            |_| {
+                let n = hash_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    bail!("transient HTTP 429 EIO");
+                }
+                Ok(expected_digest.clone())
+            },
+        )
+        .expect("transient post-upload hash EIO should retry and succeed without re-uploading");
+        assert_eq!(written, b"valid-pack-bytes".len() as u64);
+        assert_eq!(hash_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_round5_cloud_sync_protected_initial_staging_retries_cancel_and_post_scan_mount_check() {
+        let dir = TempDir::new().unwrap();
+
+        // H12: Initial upload of protected `config` (when `!existed_before`) MUST stage through
+        // `<dst>.alpine-vault-tmp` and clean up staging without leaving a corrupt `config` on error.
+        let src = dir.path().join("src_config");
+        fs::write(&src, b"restic-config-initial").unwrap();
+        let dst = dir.path().join("remote").join("config");
+        let saw_tmp_during_hash = Arc::new(AtomicBool::new(false));
+        let saw_tmp_clone = Arc::clone(&saw_tmp_during_hash);
+        let expected_hash = sha256_file(&src).unwrap();
+        let err = copy_and_verify_file_with_dev(
+            &src,
+            &dst,
+            VerifyMode::Sha256,
+            None,
+            true,
+            None,
+            1,
+            0,
+            None,
+            None,
+            &mut |_| {},
+            move |remote_path| {
+                if remote_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(PROTECTED_TMP_SUFFIX))
+                {
+                    saw_tmp_clone.store(true, Ordering::SeqCst);
+                }
+                Ok("0000mismatch".to_string())
+            },
+        )
+        .expect_err("hash mismatch on initial protected config must fail");
+        assert!(err.to_string().contains("mismatch"));
+        assert!(
+            saw_tmp_during_hash.load(Ordering::SeqCst),
+            "initial upload of protected config must stage via .alpine-vault-tmp"
+        );
+        assert!(
+            !dst.exists(),
+            "failed initial protected upload must never leave partial config at dst"
+        );
+
+        // Succeeding initial upload of protected config atomically renames into place
+        copy_and_verify_file_with_dev(
+            &src,
+            &dst,
+            VerifyMode::Sha256,
+            None,
+            true,
+            None,
+            1,
+            0,
+            None,
+            None,
+            &mut |_| {},
+            |_| Ok(expected_hash.clone()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"restic-config-initial");
+
+        // M15: Post-upload verification honors configured `verify_max_retries` + exponential backoff
+        let src2 = dir.path().join("pack2");
+        fs::write(&src2, b"pack2-bytes").unwrap();
+        let dst2 = dir.path().join("remote").join("data/00/pack2");
+        let pack2_hash = sha256_file(&src2).unwrap();
+        let mut sleeps = Vec::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_c = Arc::clone(&calls);
+        copy_and_verify_file_with_dev(
+            &src2,
+            &dst2,
+            VerifyMode::Sha256,
+            None,
+            false,
+            None,
+            4,
+            2,
+            None,
+            None,
+            &mut |d| sleeps.push(d),
+            move |_| {
+                let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                if n < 4 {
+                    bail!("HTTP 429 rate limited");
+                }
+                Ok(pack2_hash.clone())
+            },
+        )
+        .expect("should succeed on 4th attempt honoring configured max_retries=4");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8)
+            ]
+        );
+
+        // M16: `sha256_file_with_progress` honors cancellation flag immediately
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = sha256_file_with_progress(&src, None, Some(&cancelled))
+            .expect_err("cancelled sha256 read must abort immediately");
+        assert!(cancel_err.to_string().contains("cancelled"));
+
+        // M17: `verify_remote_mirror_with_mount_dev` invokes mount_check both before AND after remote scan
+        let local_repo = dir.path().join("local_repo");
+        let remote_repo = dir.path().join("remote_repo");
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&remote_repo).unwrap();
+        fs::write(local_repo.join("config"), b"cfg").unwrap();
+        fs::write(remote_repo.join("config"), b"cfg").unwrap();
+        let mount_checks = Arc::new(AtomicU64::new(0));
+        let mc_clone = Arc::clone(&mount_checks);
+        let diff = verify_remote_mirror_with_mount_dev(
+            &local_repo,
+            &remote_repo,
+            VerifyMode::Size,
+            DataSample::All,
+            10,
+            Some(&move || {
+                mc_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            None,
+            1,
+            0,
+            |_| {},
+        )
+        .unwrap();
+        assert!(diff.is_clean());
+        assert!(
+            mount_checks.load(Ordering::SeqCst) >= 2,
+            "verify_remote_mirror must check mount health before AND after scanning remote"
+        );
+
+        // Round-7 M3: On Unix, updating an existing regular probe file via `write_file_with_dev_check`
+        // preserves its inode (no unlink/recycle-bin churn) AND refuses symlinks immediately.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let probe_file = dir.path().join(".alpine-vault-probe-test");
+            let dev = fs::metadata(dir.path()).unwrap().dev();
+            write_file_with_dev_check(&probe_file, b"first-probe\n", dev, "test probe").unwrap();
+            let ino_before = fs::symlink_metadata(&probe_file).unwrap().ino();
+            write_file_with_dev_check(&probe_file, b"second\n", dev, "test probe").unwrap();
+            let ino_after = fs::symlink_metadata(&probe_file).unwrap().ino();
+            assert_eq!(
+                ino_before, ino_after,
+                "in-place probe overwrite must preserve inode without unlinking"
+            );
+            assert_eq!(fs::read(&probe_file).unwrap(), b"second\n");
+
+            let sym_probe = dir.path().join(".alpine-vault-probe-sym");
+            std::os::unix::fs::symlink(&probe_file, &sym_probe).unwrap();
+            let sym_err = write_file_with_dev_check(&sym_probe, b"evil", dev, "test probe")
+                .expect_err("symlink probe must be rejected");
+            assert!(sym_err.to_string().contains("symbolic link"));
+            assert_eq!(
+                fs::read(&probe_file).unwrap(),
+                b"second\n",
+                "symlink target must remain untouched"
+            );
+        }
     }
 }

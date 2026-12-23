@@ -41,6 +41,9 @@ pub struct BackupOutcome {
 pub struct BackupRequest {
     pub paths: Vec<String>,
     pub excludes: Vec<String>,
+    /// Case-insensitive exclude patterns passed via `restic --iexclude` (used on macOS
+    /// case-insensitive APFS so `/Users/Alice` vs `/Users/alice` never bypasses auto-excludes).
+    pub iexcludes: Vec<String>,
     pub tags: Vec<String>,
     pub host_id: Option<String>,
     pub one_file_system: bool,
@@ -83,12 +86,34 @@ pub fn is_fatal_restic_repo_error(err: &anyhow::Error) -> bool {
         || lower.contains("read-only")
 }
 
-fn parse_backup_json_output(stdout: &str) -> (String, Option<u64>, Vec<String>) {
+const MAX_ERROR_STDERR_SNIPPET_BYTES: usize = 4096;
+
+fn truncate_stderr_snippet(stderr: &str, max_bytes: usize) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut start = trimmed.len().saturating_sub(max_bytes);
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "...(stderr truncated, showing last {} of {} bytes)... {}",
+        trimmed.len() - start,
+        trimmed.len(),
+        &trimmed[start..]
+    )
+}
+
+fn parse_backup_json_output(stdout: &str, stderr: &str) -> (String, Option<u64>, Vec<String>) {
     let mut snapshot_id: Option<String> = None;
     let mut total_files_processed: Option<u64> = None;
     let mut error_paths: Vec<String> = Vec::new();
+    let mut seen_errors: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for line in stdout.lines() {
+    // Official Restic writes `status`/`summary` JSON to stdout and `error` JSON to stderr.
+    // Parse both streams so critical error paths are always detected regardless of Restic version.
+    for line in stdout.lines().chain(stderr.lines()) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -116,7 +141,9 @@ fn parse_backup_json_output(stdout: &str) -> (String, Option<u64>, Vec<String>) 
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    error_paths.push(item.to_string());
+                    if seen_errors.insert(item.to_string()) {
+                        error_paths.push(item.to_string());
+                    }
                 }
             }
             _ => {}
@@ -130,6 +157,13 @@ fn parse_backup_json_output(stdout: &str) -> (String, Option<u64>, Vec<String>) 
     )
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResticRuntimeTuning {
+    pub gomaxprocs: u32,
+    pub gogc: u32,
+    pub gomemlimit: Option<String>,
+}
+
 /// Wrapper around the official `restic` CLI binary.
 ///
 /// Repository location and password file are always passed via environment variables
@@ -139,6 +173,7 @@ pub struct ResticRepo<'a> {
     repo_path: String,
     password_file: String,
     cache_dir: Option<String>,
+    check_tmpdir_base: Option<String>,
     no_cache: bool,
     no_lock: bool,
     timeout_secs: Option<u64>,
@@ -198,6 +233,7 @@ impl<'a> ResticRepo<'a> {
             repo_path: repo_path.into(),
             password_file: password_file.into(),
             cache_dir: normalized_cache,
+            check_tmpdir_base: None,
             no_cache: false,
             no_lock: false,
             timeout_secs: None,
@@ -205,6 +241,15 @@ impl<'a> ResticRepo<'a> {
             gogc: None,
             gomemlimit: None,
         }
+    }
+
+    /// Sets a fallback persistent local directory for `restic check` temporary caches
+    /// (`TMPDIR`) when `cache_dir` is not explicitly configured, avoiding RAM `/tmp` ENOSPC.
+    pub fn with_check_tmpdir_base(mut self, dir: Option<String>) -> Self {
+        self.check_tmpdir_base = dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     pub fn with_no_cache(mut self, no_cache: bool) -> Self {
@@ -239,8 +284,17 @@ impl<'a> ResticRepo<'a> {
         self
     }
 
+    pub fn with_tuning(self, tuning: &ResticRuntimeTuning) -> Self {
+        self.with_gomaxprocs(tuning.gomaxprocs)
+            .with_gogc(tuning.gogc)
+            .with_gomemlimit(tuning.gomemlimit.clone())
+    }
+
     fn base_cmd(&self) -> CommandSpec {
         let mut cmd = CommandSpec::new("restic")
+            .env_remove("RESTIC_PASSWORD")
+            .env_remove("RESTIC_PASSWORD_COMMAND")
+            .env_remove("RESTIC_REPOSITORY_FILE")
             .env("RESTIC_REPOSITORY", &self.repo_path)
             .env("RESTIC_PASSWORD_FILE", &self.password_file)
             .grace_period_secs(10);
@@ -336,11 +390,30 @@ impl<'a> ResticRepo<'a> {
             bail!("restic backup requires at least one path");
         }
 
+        let mut meta_dir_prefixes: Vec<String> = Vec::new();
+        for tag in &req.tags {
+            if let Some(raw_meta) = tag.trim().strip_prefix("meta_dir:").map(str::trim) {
+                if !raw_meta.is_empty() && raw_meta != "/" {
+                    meta_dir_prefixes.push(raw_meta.to_string());
+                    // H3: Also pin the canonicalized meta_dir path so errors emitted under a
+                    // symlink target (e.g. `/private/var/...` on macOS or `/mnt/data/...`) are
+                    // never evicted from the bounded stdout/stderr buffer.
+                    if let Ok(canon) = std::fs::canonicalize(raw_meta) {
+                        let canon_str = canon.to_string_lossy().into_owned();
+                        if !canon_str.is_empty() && canon_str != "/" && canon_str != raw_meta {
+                            meta_dir_prefixes.push(canon_str);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut cmd = self
             .base_cmd()
             .stream_stderr(true)
             .max_stdout_bytes(4 * 1024 * 1024)
             .priority_stdout_substrings(req.paths.iter().cloned())
+            .priority_stdout_prefixes(meta_dir_prefixes)
             .args([
                 "backup",
                 "--json",
@@ -374,6 +447,14 @@ impl<'a> ResticRepo<'a> {
         {
             cmd = cmd.args(["--exclude", exclude]);
         }
+        for iexclude in req
+            .iexcludes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            cmd = cmd.args(["--iexclude", iexclude]);
+        }
         cmd = cmd.arg("--").args(req.paths.iter().cloned());
 
         let out = self
@@ -382,7 +463,7 @@ impl<'a> ResticRepo<'a> {
             .context("failed to execute `restic backup`")?;
 
         let (snapshot_id, total_files_processed, error_paths) =
-            parse_backup_json_output(&out.stdout);
+            parse_backup_json_output(&out.stdout, &out.stderr);
 
         if out.status_code == 0 {
             return Ok(BackupOutcome {
@@ -393,10 +474,10 @@ impl<'a> ResticRepo<'a> {
             });
         }
 
+        let stderr_snippet = truncate_stderr_snippet(&out.stderr, MAX_ERROR_STDERR_SNIPPET_BYTES);
         if out.status_code == 3 && req.allow_partial_backup && snapshot_id != "unknown" {
             let warning = format!(
-                "restic backup exited with code 3 (partial backup; snapshot created with skipped/unreadable files): {}",
-                out.stderr.trim()
+                "restic backup exited with code 3 (partial backup; snapshot created with skipped/unreadable files): {stderr_snippet}"
             );
             tracing::warn!(snapshot_id = %snapshot_id, error_paths = ?error_paths, "{warning}");
             return Ok(BackupOutcome {
@@ -407,10 +488,9 @@ impl<'a> ResticRepo<'a> {
             });
         }
 
-        let stderr = out.stderr.trim();
-        let hint = stale_lock_hint(stderr);
+        let hint = stale_lock_hint(&out.stderr);
         bail!(
-            "restic backup failed (exit {}): {stderr}{hint}",
+            "restic backup failed (exit {}): {stderr_snippet}{hint}",
             out.status_code
         );
     }
@@ -491,12 +571,45 @@ impl<'a> ResticRepo<'a> {
         Ok(out.stdout)
     }
 
-    pub fn check(&self, subset: &str) -> Result<String> {
+    fn check_with_cache(&self, subset: &str, use_cache: bool) -> Result<String> {
         let mut cmd = self
             .base_cmd()
             .stream_stderr(true)
             .max_stdout_bytes(4 * 1024 * 1024)
             .arg("check");
+        // Keep an RAII temp directory on persistent local storage when running fresh `restic check`
+        // (without `--with-cache`), because official Restic creates `restic-check-cache-*` under
+        // `$TMPDIR` (default `/tmp`, often a small RAM tmpfs on Alpine) when `--with-cache` is omitted.
+        let mut _fresh_check_tmpdir: Option<tempfile::TempDir> = None;
+        if use_cache && !self.no_cache {
+            cmd = cmd.arg("--with-cache");
+        } else if !use_cache && !self.no_cache {
+            if let Some(base_dir) = self
+                .cache_dir
+                .as_deref()
+                .or(self.check_tmpdir_base.as_deref())
+            {
+                let base_path = Path::new(base_dir);
+                let created_tmp = std::fs::create_dir_all(base_path).ok().and_then(|()| {
+                    // M18: Reclaim any stale `.alpine-vault-check-tmp-*` dirs left by a prior
+                    // SIGKILL/OOM crash before creating a fresh temp dir.
+                    sweep_stale_check_tmpdirs(base_path);
+                    tempfile::Builder::new()
+                        .prefix(".alpine-vault-check-tmp-")
+                        .tempdir_in(base_path)
+                        .ok()
+                });
+                if let Some(tmp_dir) = created_tmp {
+                    cmd = cmd.env("TMPDIR", tmp_dir.path().to_string_lossy().into_owned());
+                    _fresh_check_tmpdir = Some(tmp_dir);
+                } else {
+                    tracing::warn!(
+                        dir = %base_dir,
+                        "could not create temporary restic check directory inside persistent base; leaving TMPDIR inherited"
+                    );
+                }
+            }
+        }
         let subset = subset.trim();
         if !subset.is_empty() {
             cmd = cmd.arg(format!("--read-data-subset={subset}"));
@@ -515,6 +628,16 @@ impl<'a> ResticRepo<'a> {
             );
         }
         Ok(out.stdout)
+    }
+
+    pub fn check(&self, subset: &str) -> Result<String> {
+        self.check_with_cache(subset, true)
+    }
+
+    /// Runs `restic check` WITHOUT `--with-cache` so explicit `alpine-vault verify` reads fresh
+    /// index and tree metadata directly from the repository rather than potentially stale cache.
+    pub fn check_fresh(&self, subset: &str) -> Result<String> {
+        self.check_with_cache(subset, false)
     }
 
     pub fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
@@ -548,6 +671,32 @@ impl<'a> ResticRepo<'a> {
         Ok(parsed.unwrap_or_default())
     }
 
+    /// Resolves `snapshot` (`"latest"`, full ID, short ID, or prefix) in a single
+    /// `restic snapshots --json` call and returns both the concrete snapshot ID and the matched
+    /// [`SnapshotInfo`] (including `meta_dir:` tags), avoiding a redundant second `snapshots`
+    /// round-trip over high-latency FUSE mounts (L4).
+    pub fn resolve_snapshot_info(
+        &self,
+        snapshot: &str,
+        host: Option<&str>,
+    ) -> Result<(String, Option<SnapshotInfo>)> {
+        let trimmed = snapshot.trim();
+        let effective_host = host.map(str::trim).filter(|s| !s.is_empty());
+        let snaps = self.snapshots_for_host(effective_host)?;
+        if let Some(matched) = match_snapshot_info(&snaps, trimmed) {
+            return Ok((matched.id.clone(), Some(matched.clone())));
+        }
+        if trimmed.eq_ignore_ascii_case("latest") {
+            if let Some(h) = effective_host {
+                bail!(
+                    "no snapshots found for host '{h}' in repository '{}'",
+                    self.repo_path
+                );
+            }
+        }
+        Ok((trimmed.to_string(), None))
+    }
+
     /// Resolves `"latest"` to a concrete snapshot ID (optionally filtered by `host`) so that
     /// multi-step restore operations (`find_paths`, `ls_paths`, `restore`) all pin to the exact
     /// same snapshot even if a concurrent backup adds a newer snapshot mid-restore.
@@ -557,39 +706,39 @@ impl<'a> ResticRepo<'a> {
     pub fn resolve_snapshot_id(&self, snapshot: &str, host: Option<&str>) -> Result<String> {
         let trimmed = snapshot.trim();
         if trimmed.eq_ignore_ascii_case("latest") {
-            let effective_host = host.map(str::trim).filter(|s| !s.is_empty());
-            let snaps = self.snapshots_for_host(effective_host)?;
-            if let Some(last) = snaps.last() {
-                return Ok(last.id.clone());
-            }
-            if let Some(h) = effective_host {
-                bail!(
-                    "no snapshots found for host '{h}' in repository '{}'",
-                    self.repo_path
-                );
-            }
+            let (id, _) = self.resolve_snapshot_info(trimmed, host)?;
+            return Ok(id);
         }
         Ok(trimmed.to_string())
     }
 
     pub fn find_paths(&self, snapshot: &str, pattern: &str) -> Result<Vec<String>> {
+        self.find_paths_multi(snapshot, &[pattern])
+    }
+
+    /// Runs a single `restic find --json --snapshot <id> -- <patterns...>` query so searching for
+    /// both `manifest.json` and `system.json` traverses the snapshot tree only once (L3).
+    pub fn find_paths_multi(&self, snapshot: &str, patterns: &[&str]) -> Result<Vec<String>> {
         let snapshot = snapshot.trim();
         if snapshot.is_empty() {
             bail!("restic find requires a non-empty snapshot ID");
         }
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            bail!("restic find requires a non-empty pattern");
+        let cleaned: Vec<&str> = patterns
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            bail!("restic find requires at least one non-empty pattern");
         }
 
-        let cmd = self.base_cmd().args([
-            "find",
-            "--json",
-            "--snapshot",
-            snapshot,
-            "--",
-            pattern,
-        ]);
+        let mut cmd = self
+            .base_cmd()
+            .max_stdout_bytes(16 * 1024 * 1024)
+            .args(["find", "--json", "--snapshot", snapshot, "--"]);
+        for pat in cleaned {
+            cmd = cmd.arg(pat);
+        }
         let out = self
             .runner
             .run(&cmd)
@@ -691,30 +840,36 @@ impl<'a> ResticRepo<'a> {
     }
 
     /// Looks up the `meta_dir:<path>` tag recorded on `snapshot` (or the last snapshot when
+    /// `snapshot == "latest"`), optionally filtered by `host`, propagating fatal repository/auth
+    /// errors (`wrong password`, missing repo, stale lock) immediately.
+    pub fn snapshot_meta_dir_tag_checked(
+        &self,
+        snapshot: &str,
+        host: Option<&str>,
+    ) -> Result<Option<String>> {
+        let snapshot = snapshot.trim();
+        if snapshot.is_empty() {
+            return Ok(None);
+        }
+        let snaps = match self.snapshots_for_host(host) {
+            Ok(s) => s,
+            Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let Some(matched) = match_snapshot_info(&snaps, snapshot) else {
+            return Ok(None);
+        };
+
+        Ok(snapshot_info_meta_dir_tag(matched))
+    }
+
+    /// Looks up the `meta_dir:<path>` tag recorded on `snapshot` (or the last snapshot when
     /// `snapshot == "latest"`), optionally filtered by `host`, enabling O(1) metadata discovery
     /// without `restic ls`.
     pub fn snapshot_meta_dir_tag(&self, snapshot: &str, host: Option<&str>) -> Option<String> {
-        let snapshot = snapshot.trim();
-        if snapshot.is_empty() {
-            return None;
-        }
-        let snaps = self.snapshots_for_host(host).ok()?;
-        let matched = if snapshot.eq_ignore_ascii_case("latest") {
-            snaps.last()
-        } else {
-            snaps.iter().find(|s| {
-                s.id == snapshot
-                    || (!s.short_id.is_empty() && s.short_id == snapshot)
-                    || s.id.starts_with(snapshot)
-            })
-        }?;
-
-        matched.tags.iter().find_map(|tag| {
-            tag.strip_prefix("meta_dir:")
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(ToString::to_string)
-        })
+        self.snapshot_meta_dir_tag_checked(snapshot, host)
+            .ok()
+            .flatten()
     }
 
     pub fn restore(&self, snapshot: &str, target: &Path, includes: &[String]) -> Result<()> {
@@ -763,6 +918,90 @@ impl<'a> ResticRepo<'a> {
     }
 }
 
+/// Escapes Restic glob metacharacters (`\`, `*`, `?`, `[`) in a literal snapshot/host path so
+/// paths containing literal brackets or wildcards (e.g. `/Users/alice/Documents/[2025]`) match
+/// literally when passed to `restic restore --include`/`--exclude` or `restic backup --exclude` (H7/H1).
+pub fn escape_restic_pattern(literal_path: &str) -> String {
+    let bytes = literal_path.as_bytes();
+    let is_windows_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':';
+    let (prefix, rest) = if let Some(after) = literal_path.strip_prefix("/?/") {
+        ("/?/", after)
+    } else if let Some(after) = literal_path.strip_prefix(r"\\?\") {
+        (r"\\?\", after)
+    } else {
+        ("", literal_path)
+    };
+    let treat_backslash_as_sep = is_windows_drive || !prefix.is_empty();
+    let mut out = String::with_capacity(literal_path.len());
+    out.push_str(prefix);
+    for ch in rest.chars() {
+        match ch {
+            '\\' if !treat_backslash_as_sep => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '*' | '?' | '[' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Removes leftover `.alpine-vault-check-tmp-*` directories under `base_path` left behind by an
+/// earlier `SIGKILL`/OOM crash during `restic check` (M18).
+fn sweep_stale_check_tmpdirs(base_path: &Path) {
+    let Ok(entries) = std::fs::read_dir(base_path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with(".alpine-vault-check-tmp-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Extracts the `meta_dir:<path>` tag value from a [`SnapshotInfo`], if present.
+pub fn snapshot_info_meta_dir_tag(info: &SnapshotInfo) -> Option<String> {
+    info.tags.iter().find_map(|tag| {
+        tag.strip_prefix("meta_dir:")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// Matches a requested snapshot selector (`"latest"`, full ID, `short_id`, or ID prefix) against a
+/// slice returned by `restic snapshots --json`.
+fn match_snapshot_info<'a>(snaps: &'a [SnapshotInfo], snapshot: &str) -> Option<&'a SnapshotInfo> {
+    let trimmed = snapshot.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("latest") {
+        snaps.last()
+    } else {
+        snaps.iter().find(|s| {
+            s.id == trimmed
+                || (!s.short_id.is_empty() && s.short_id == trimmed)
+                || s.id.starts_with(trimmed)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,7 +1011,10 @@ mod tests {
     fn test_restic_uses_env_vars_never_password_in_args() {
         let mock = MockRunner::new();
         mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
-        mock.push_response("restic check --read-data-subset=5%", CommandOutput::ok("no errors\n"));
+        mock.push_response(
+            "restic check --with-cache --read-data-subset=5%",
+            CommandOutput::ok("no errors\n"),
+        );
         mock.push_response(
             "restic ls -- latest",
             CommandOutput::ok("snapshot abcdef12 of [/etc] at 2026-01-01:\n/etc\n/etc/hosts\n"),
@@ -836,6 +1078,7 @@ mod tests {
         let req = BackupRequest {
             paths: vec!["/etc".into(), "/var/data".into()],
             excludes: vec!["/tmp".into(), "   ".into(), "*.log".into()],
+            iexcludes: vec![],
             tags: vec!["alpine-vault".into(), "".into(), "scheduled".into()],
             host_id: Some("alpine-prod-01".into()),
             one_file_system: true,
@@ -902,6 +1145,7 @@ mod tests {
         let req = BackupRequest {
             paths: vec!["/etc".into()],
             excludes: vec![],
+            iexcludes: vec![],
             tags: vec!["alpine-vault".into()],
             host_id: None,
             one_file_system: true,
@@ -1622,6 +1866,7 @@ mod tests {
         let req = BackupRequest {
             paths: vec!["/srv/data".into(), "/var/backups/meta".into()],
             excludes: vec![],
+            iexcludes: vec![],
             tags: vec!["alpine-vault".into()],
             host_id: None,
             one_file_system: false,
@@ -1670,5 +1915,229 @@ mod tests {
             .contains(&("GOMEMLIMIT".to_string(), "512MiB".to_string())));
         assert!(!calls[1].envs.iter().any(|(k, _)| k == "GOGC"));
         assert!(!calls[1].envs.iter().any(|(k, _)| k == "GOMEMLIMIT"));
+    }
+
+    #[test]
+    fn test_base_cmd_strips_conflicting_restic_password_envs_and_check_uses_with_cache() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic --cache-dir /var/cache/av check --with-cache --read-data-subset=5%",
+            CommandOutput::ok("no errors\n"),
+        );
+        mock.push_response(
+            "restic check --with-cache",
+            CommandOutput::ok("no errors\n"),
+        );
+        mock.push_response(
+            "restic --no-cache check --read-data-subset=5%",
+            CommandOutput::ok("no errors\n"),
+        );
+
+        let repo_cached = ResticRepo::new(
+            &mock,
+            "/mnt/clouddrive/repo",
+            "/etc/alpine-vault/restic.key",
+            Some("/var/cache/av".to_string()),
+        );
+        assert_eq!(repo_cached.check("5%").unwrap(), "no errors\n");
+
+        let repo_default = ResticRepo::new(
+            &mock,
+            "/var/backups/repo",
+            "/etc/alpine-vault/restic.key",
+            None,
+        );
+        assert_eq!(repo_default.check("").unwrap(), "no errors\n");
+
+        let repo_nocache = ResticRepo::new(
+            &mock,
+            "/var/backups/repo",
+            "/etc/alpine-vault/restic.key",
+            Some("/var/cache/av".to_string()),
+        )
+        .with_no_cache(true);
+        assert_eq!(repo_nocache.check("5%").unwrap(), "no errors\n");
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 3);
+        for call in &calls {
+            assert!(
+                call.env_removes.contains(&"RESTIC_PASSWORD".to_string()),
+                "must strip inherited RESTIC_PASSWORD: {:?}",
+                call.env_removes
+            );
+            assert!(
+                call.env_removes
+                    .contains(&"RESTIC_PASSWORD_COMMAND".to_string()),
+                "must strip inherited RESTIC_PASSWORD_COMMAND: {:?}",
+                call.env_removes
+            );
+        }
+        assert!(calls[0].args.contains(&"--with-cache".to_string()));
+        assert!(calls[1].args.contains(&"--with-cache".to_string()));
+        assert!(
+            !calls[2].args.contains(&"--with-cache".to_string()),
+            "--with-cache must NOT be combined with --no-cache"
+        );
+    }
+
+    #[test]
+    fn test_find_paths_sets_max_stdout_bytes_cap() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic find --json --snapshot abc123 -- manifest.json",
+            CommandOutput::ok("[]\n"),
+        );
+        let repo = ResticRepo::new(&mock, "/var/backups/repo", "/etc/alpine-vault/restic.key", None);
+        assert!(repo.find_paths("abc123", "manifest.json").unwrap().is_empty());
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].max_stdout_bytes, Some(16 * 1024 * 1024));
+    }
+
+    #[test]
+    fn test_check_fresh_places_tmpdir_inside_configured_cache_dir_instead_of_ram_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("ssd-cache");
+        let cache_dir_str = cache_dir.to_string_lossy().into_owned();
+
+        let mock = MockRunner::new();
+        mock.push_response(
+            format!("restic --cache-dir {cache_dir_str} check --read-data-subset=5%"),
+            CommandOutput::ok("no errors\n"),
+        );
+
+        let repo = ResticRepo::new(
+            &mock,
+            "/mnt/clouddrive/repo",
+            "/etc/alpine-vault/restic.key",
+            Some(cache_dir_str.clone()),
+        );
+        assert_eq!(repo.check_fresh("5%").unwrap(), "no errors\n");
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].args.contains(&"--with-cache".to_string()));
+        let tmpdir_env = calls[0]
+            .envs
+            .iter()
+            .find(|(k, _)| k == "TMPDIR")
+            .map(|(_, v)| v.as_str())
+            .expect("check_fresh with cache_dir must set TMPDIR inside cache_dir to avoid RAM /tmp ENOSPC");
+        assert!(
+            tmpdir_env.starts_with(&cache_dir_str),
+            "TMPDIR '{tmpdir_env}' must live under cache_dir '{cache_dir_str}'"
+        );
+        // Temporary check subdir must be cleaned up automatically after check_fresh returns
+        assert!(
+            !Path::new(tmpdir_env).exists() || tmpdir_env == cache_dir_str,
+            "temporary check TMPDIR subdir should be cleaned up on return: {tmpdir_env}"
+        );
+
+        // C1 + H1 + L1: Restic emits {"message_type":"error"} JSON to stderr; parse_backup_json_output
+        // must extract error_paths from stderr, cap partial_warning length, and strip RESTIC_REPOSITORY_FILE.
+        assert!(calls[0]
+            .env_removes
+            .contains(&"RESTIC_REPOSITORY_FILE".to_string()));
+        let huge_stderr = format!(
+            "{}\n{}",
+            "noise-line-".repeat(1000),
+            r#"{"message_type":"error","during":"archival","item":"/Users/admin/Documents","error":"operation not permitted"}"#
+        );
+        let (sid, total, errs) = parse_backup_json_output(
+            r#"{"message_type":"summary","total_files_processed":7,"snapshot_id":"stderrsnap99"}"#,
+            &huge_stderr,
+        );
+        assert_eq!(sid, "stderrsnap99");
+        assert_eq!(total, Some(7));
+        assert_eq!(errs, vec!["/Users/admin/Documents".to_string()]);
+        let truncated = truncate_stderr_snippet(&huge_stderr, 4096);
+        assert!(truncated.len() < 4300);
+        assert!(truncated.contains("/Users/admin/Documents"));
+    }
+
+    #[test]
+    fn test_round5_escape_restic_pattern_stale_check_sweep_resolve_info_and_multi_find() {
+        // H7: escape_restic_pattern escapes Restic glob metacharacters while keeping normal chars
+        assert_eq!(
+            escape_restic_pattern("/Users/alice/Docs/[2025]/a*b?c\\d"),
+            r"/Users/alice/Docs/\[2025]/a\*b\?c\\d"
+        );
+        assert_eq!(
+            escape_restic_pattern("/var/backups/alpine-vault/meta"),
+            "/var/backups/alpine-vault/meta"
+        );
+
+        // M18: sweep_stale_check_tmpdirs cleans leftover `.alpine-vault-check-tmp-*` dirs only
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join(".alpine-vault-check-tmp-old123");
+        let keep = dir.path().join("keep-dir");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(stale.join("leftover"), b"x").unwrap();
+        sweep_stale_check_tmpdirs(dir.path());
+        assert!(!stale.exists(), "stale check tmpdir must be swept");
+        assert!(keep.exists(), "unrelated dir must be preserved");
+
+        // L4 + L3: resolve_snapshot_info returns ID + SnapshotInfo in 1 call, and find_paths_multi
+        // passes both patterns in a single `restic find` call.
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic snapshots --json",
+            CommandOutput::ok(
+                r#"[{"id":"snap9999aaaa","short_id":"snap9999","time":"2026-12-23T00:00:00Z","hostname":"h1","paths":["/"],"tags":["meta_dir:/opt/meta"]}]"#,
+            ),
+        );
+        mock.push_response(
+            "restic find --json --snapshot snap9999aaaa -- manifest.json system.json",
+            CommandOutput::ok(
+                r#"[{"hits":2,"snapshot":"snap9999aaaa","matches":[{"path":"/opt/meta/manifest.json"},{"path":"/opt/meta/system.json"}]}]"#,
+            ),
+        );
+        let repo = ResticRepo::new(&mock, "/repo", "/key", None);
+        let (id, info) = repo.resolve_snapshot_info("latest", None).unwrap();
+        assert_eq!(id, "snap9999aaaa");
+        assert_eq!(
+            snapshot_info_meta_dir_tag(info.as_ref().unwrap()).as_deref(),
+            Some("/opt/meta")
+        );
+        let found = repo
+            .find_paths_multi(&id, &["manifest.json", "system.json"])
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![
+                "/opt/meta/manifest.json".to_string(),
+                "/opt/meta/system.json".to_string()
+            ]
+        );
+
+        // Round-7 H1: BackupRequest.iexcludes emits `--iexclude` flags
+        let iex_mock = MockRunner::new();
+        iex_mock.push_response(
+            "restic",
+            CommandOutput::ok("{\"message_type\":\"summary\",\"snapshot_id\":\"iexsnap01\"}\n"),
+        );
+        let iex_repo = ResticRepo::new(&iex_mock, "/repo", "/key", None);
+        let iex_req = BackupRequest {
+            paths: vec!["/Users/Alice".into()],
+            excludes: vec!["*.tmp".into()],
+            iexcludes: vec!["/Users/alice/restic.key".into(), "/private/var/repo".into()],
+            tags: vec![],
+            host_id: None,
+            one_file_system: false,
+            compression: CompressionMode::Auto,
+            pack_size_mib: 64,
+            allow_partial_backup: false,
+        };
+        assert_eq!(iex_repo.backup(&iex_req).unwrap().snapshot_id, "iexsnap01");
+        let args = &iex_mock.calls()[0].args;
+        assert!(args.windows(2).any(|w| w == ["--exclude", "*.tmp"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--iexclude", "/Users/alice/restic.key"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--iexclude", "/private/var/repo"]));
     }
 }

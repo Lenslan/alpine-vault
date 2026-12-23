@@ -10,7 +10,7 @@ use crate::cloud_sync::SyncStats;
 use crate::config::{self, Config};
 use crate::doctor::{self, DoctorCheck};
 use crate::platform::TargetOs;
-use crate::repo::SnapshotInfo;
+use crate::repo::{ResticRuntimeTuning, SnapshotInfo};
 use crate::restore_alpine::{self, AlpineRestoreOptions, AlpineRestoreSummary};
 use crate::restore_macos::{self, MacOsRestoreOptions, MacOsRestoreSummary};
 use crate::runner::CommandRunner;
@@ -154,6 +154,10 @@ pub enum Commands {
         #[arg(long)]
         verify_existing: bool,
 
+        /// Optional pack subset for --verify-existing (e.g. "10%", "1/20") to rotate SHA-256 repair across runs
+        #[arg(long, requires = "verify_existing")]
+        subset: Option<String>,
+
         /// Delete stale remote files even when `cloud.defer_delete = true`
         #[arg(long)]
         prune_remote: bool,
@@ -274,6 +278,18 @@ pub enum Commands {
         #[arg(long, default_value_t = 0)]
         volume_timeout_secs: u64,
 
+        /// Optional Go GOGC percentage passed to Restic (0 = default 100; e.g. 20 on low-RAM Live ISOs)
+        #[arg(long, default_value_t = 0)]
+        gogc: u32,
+
+        /// Optional Go GOMEMLIMIT soft cap passed to Restic (e.g. "512MiB", "1GiB")
+        #[arg(long)]
+        gomemlimit: Option<String>,
+
+        /// Optional Go GOMAXPROCS CPU thread cap passed to Restic (0 = Restic default)
+        #[arg(long, default_value_t = 0)]
+        gomaxprocs: u32,
+
         /// Verify snapshot metadata and target mounts without modifying the target disk
         #[arg(long)]
         dry_run: bool,
@@ -341,6 +357,18 @@ pub enum Commands {
         /// Optional per-volume timeout in seconds for Docker volume import/verification (0 = no timeout)
         #[arg(long, default_value_t = 0)]
         volume_timeout_secs: u64,
+
+        /// Optional Go GOGC percentage passed to Restic (0 = default 100; e.g. 20 on low-RAM hosts)
+        #[arg(long, default_value_t = 0)]
+        gogc: u32,
+
+        /// Optional Go GOMEMLIMIT soft cap passed to Restic (e.g. "512MiB", "1GiB")
+        #[arg(long)]
+        gomemlimit: Option<String>,
+
+        /// Optional Go GOMAXPROCS CPU thread cap passed to Restic (0 = Restic default)
+        #[arg(long, default_value_t = 0)]
+        gomaxprocs: u32,
 
         /// Additional snapshot paths to extract into `<dest>/fs` (repeatable)
         #[arg(long = "include")]
@@ -445,11 +473,30 @@ pub(crate) fn execute_with_io(
             config,
             dry_run,
             verify_existing,
+            subset,
             prune_remote,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let stats = backup::run_sync(runner, &cfg, os, dry_run, verify_existing, prune_remote)?;
+            if let Some(ref spec) = subset {
+                if !config::is_valid_sync_subset(spec) {
+                    return Err(CliError::ConfigValidation {
+                        message: format!(
+                            "invalid --subset value '{spec}': use '<1..=100>%' or '<N>/<M>' (byte-size specs are not supported for sync)"
+                        ),
+                        already_printed: false,
+                    });
+                }
+            }
+            let stats = backup::run_sync_with_subset(
+                runner,
+                &cfg,
+                os,
+                dry_run,
+                verify_existing,
+                subset.as_deref(),
+                prune_remote,
+            )?;
             println!("{}", format_sync_summary(&stats, dry_run));
             Ok(())
         }
@@ -554,9 +601,27 @@ pub(crate) fn execute_with_io(
             cryptroot_uuid,
             resume_uuid,
             volume_timeout_secs,
+            gogc,
+            gomemlimit,
+            gomaxprocs,
             dry_run,
             yes,
         } => {
+            if let Some(ref limit) = gomemlimit {
+                if !limit.trim().is_empty() && !config::is_valid_gomemlimit(limit) {
+                    return Err(CliError::ConfigValidation {
+                        message: format!(
+                            "invalid --gomemlimit value '{limit}': use e.g. '512MiB', '1GiB'"
+                        ),
+                        already_printed: false,
+                    });
+                }
+            }
+            let tuning = ResticRuntimeTuning {
+                gomaxprocs,
+                gogc,
+                gomemlimit,
+            };
             let mut opts = AlpineRestoreOptions {
                 repo,
                 password_file,
@@ -577,7 +642,14 @@ pub(crate) fn execute_with_io(
             };
 
             if !opts.dry_run && !opts.yes {
-                let resolved_snap = best_effort_resolve_snapshot_info(runner, &opts);
+                // Fail fast on obvious invalid local options BEFORE prompting for YES.
+                restore_alpine::validate_restore_target_path(&opts.target)?;
+                if let Some(ref bd) = opts.boot_disk {
+                    restore_alpine::validate_boot_disk_path(bd)?;
+                }
+                config::validate_restore_password_file(&opts.password_file)?;
+
+                let resolved_snap = best_effort_resolve_snapshot_info(runner, &opts, &tuning);
                 let confirmed = prompt_alpine_restore_confirmation(
                     &opts,
                     resolved_snap.as_ref(),
@@ -604,7 +676,7 @@ pub(crate) fn execute_with_io(
                 opts.yes = true;
             }
 
-            let summary = restore_alpine::run_restore_alpine(runner, &opts)?;
+            let summary = restore_alpine::run_restore_alpine_with_tuning(runner, &opts, &tuning)?;
             println!("{}", format_alpine_restore_summary(&summary));
             Ok(())
         }
@@ -624,8 +696,26 @@ pub(crate) fn execute_with_io(
             helper_image,
             overwrite_volumes,
             volume_timeout_secs,
+            gogc,
+            gomemlimit,
+            gomaxprocs,
             extra_includes,
         } => {
+            if let Some(ref limit) = gomemlimit {
+                if !limit.trim().is_empty() && !config::is_valid_gomemlimit(limit) {
+                    return Err(CliError::ConfigValidation {
+                        message: format!(
+                            "invalid --gomemlimit value '{limit}': use e.g. '512MiB', '1GiB'"
+                        ),
+                        already_printed: false,
+                    });
+                }
+            }
+            let tuning = ResticRuntimeTuning {
+                gomaxprocs,
+                gogc,
+                gomemlimit,
+            };
             let opts = MacOsRestoreOptions {
                 repo,
                 password_file,
@@ -643,7 +733,7 @@ pub(crate) fn execute_with_io(
                 volume_timeout_secs,
                 extra_includes,
             };
-            let summary = restore_macos::run_restore_macos(runner, &opts)?;
+            let summary = restore_macos::run_restore_macos_with_tuning(runner, &opts, &tuning)?;
             println!("{}", format_macos_restore_summary(&summary));
             Ok(())
         }
@@ -686,45 +776,111 @@ fn render_example_toml_for_os(os: TargetOs, home: Option<&str>) -> String {
 }
 
 fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
-    if path.exists() && !force {
-        bail!(
-            "config file '{}' already exists; pass --force to overwrite",
-            path.display()
-        );
+    // M11: Use `symlink_metadata` so dangling/existing symlinks are always refused (never followed
+    // or truncated into an unintended target).
+    if let Ok(sym_meta) = fs::symlink_metadata(path) {
+        if sym_meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write example config to symbolic link '{}'; remove the symlink or choose a regular file path",
+                path.display()
+            );
+        }
+        if !force {
+            bail!(
+                "config file '{}' already exists; pass --force to overwrite",
+                path.display()
+            );
+        }
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent_existed = parent.exists();
         fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create parent directory '{}' for example config",
                 parent.display()
             )
         })?;
+        #[cfg(unix)]
+        if !parent_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        let _ = parent_existed;
     }
     let current_home = std::env::var("HOME").ok();
     let content = render_example_toml_for_os(os, current_home.as_deref());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
+    // L2: When `force == true`, write to an exclusive 0600 sibling tempfile and atomically
+    // `persist(path)` so a symlink planted between `symlink_metadata` and open can never be
+    // followed/truncated, and `--force` overwrites are atomic.
+    if force {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".alpine-vault-example-config-")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .with_context(|| {
+                format!(
+                    "failed to create temporary file in '{}' for example config",
+                    parent.display()
+                )
+            })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0600 permissions on temporary example config in '{}'",
+                        parent.display()
+                    )
+                })?;
+        }
+        tmp.write_all(content.as_bytes())
             .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
-            format!(
-                "failed to set 0600 permissions on example config '{}'",
-                path.display()
-            )
+        tmp.as_file()
+            .flush()
+            .with_context(|| format!("failed to flush example config to '{}'", path.display()))?;
+        tmp.persist(path).map_err(|err| {
+            anyhow::Error::new(err.error)
+                .context(format!("failed to persist example config to '{}'", path.display()))
         })?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content)
-            .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+            file.write_all(content.as_bytes()).with_context(|| {
+                format!("failed to write example config to '{}'", path.display())
+            })?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0600 permissions on example config '{}'",
+                        path.display()
+                    )
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .with_context(|| format!("failed to write example config to '{}'", path.display()))?;
+            file.write_all(content.as_bytes()).with_context(|| {
+                format!("failed to write example config to '{}'", path.display())
+            })?;
+        }
     }
 
     let default_key_path = if os == TargetOs::MacOs {
@@ -750,14 +906,18 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
 fn best_effort_resolve_snapshot_info(
     runner: &dyn CommandRunner,
     opts: &AlpineRestoreOptions,
+    tuning: &ResticRuntimeTuning,
 ) -> Option<SnapshotInfo> {
     if !runner.which("restic") || !Path::new(&opts.password_file).exists() {
         return None;
     }
+    // M10: Forward Go runtime tuning (--gogc/--gomemlimit/--gomaxprocs) and give slow 50 KiB/s
+    // FUSE mounts enough time (120s) to resolve and pin `--snapshot latest` before YES prompt.
     let repo = crate::repo::ResticRepo::new(runner, &opts.repo, &opts.password_file, None)
         .with_no_lock(true)
         .with_no_cache(true)
-        .with_timeout_secs(Some(30));
+        .with_tuning(tuning)
+        .with_timeout_secs(Some(120));
     let snaps = repo.snapshots_for_host(opts.host.as_deref()).ok()?;
     let target = opts.snapshot.trim();
     if target.eq_ignore_ascii_case("latest") {
@@ -807,6 +967,12 @@ fn prompt_alpine_restore_confirmation(
             writer,
             "  Snapshot   : {} (resolved: {}, time: {}, host: {})",
             opts.snapshot, resolved_id, snap.time, host_display
+        )?;
+    } else if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
+        writeln!(
+            writer,
+            "  Snapshot   : {} (warning: could not pre-resolve/pin 'latest' before confirmation)",
+            opts.snapshot
         )?;
     } else {
         writeln!(writer, "  Snapshot   : {}", opts.snapshot)?;
@@ -1223,11 +1389,13 @@ mod tests {
                 config,
                 dry_run,
                 verify_existing,
+                subset,
                 prune_remote,
             } => {
                 assert!(config.is_none());
                 assert!(dry_run);
                 assert!(verify_existing);
+                assert!(subset.is_none());
                 assert!(prune_remote);
             }
             _ => panic!("expected Sync"),
@@ -1345,6 +1513,7 @@ mod tests {
                 volume_timeout_secs,
                 dry_run,
                 yes,
+                ..
             } => {
                 assert_eq!(repo, "/mnt/usb/repo");
                 assert_eq!(password_file, "/root/restic.key");
@@ -1450,6 +1619,7 @@ mod tests {
                 overwrite_volumes,
                 volume_timeout_secs,
                 extra_includes,
+                ..
             } => {
                 assert_eq!(repo, "/Volumes/CloudDrive/repo");
                 assert_eq!(password_file, "/Users/admin/restic.key");
@@ -1818,5 +1988,191 @@ enabled = false
             .calls()
             .iter()
             .all(|c| !(c.program == "restic" && c.args.iter().any(|a| a == "restore"))));
+    }
+
+    #[test]
+    fn test_cli_audit_sync_subset_restore_mem_flags_and_preflight_before_yes_prompt() {
+        // 1. sync --verify-existing --subset 1/20 parses cleanly
+        let sync_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "sync",
+            "--verify-existing",
+            "--subset",
+            "1/20",
+        ])
+        .unwrap();
+        match sync_cli.command {
+            Commands::Sync {
+                verify_existing,
+                subset,
+                ..
+            } => {
+                assert!(verify_existing);
+                assert_eq!(subset.as_deref(), Some("1/20"));
+            }
+            _ => panic!("expected Sync"),
+        }
+
+        // 2. restore-alpine and restore-macos accept --gogc, --gomemlimit, --gomaxprocs
+        let ra_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-alpine",
+            "--repo",
+            "/mnt/usb/repo",
+            "--password-file",
+            "/root/restic.key",
+            "--target",
+            "/mnt/target",
+            "--gogc",
+            "20",
+            "--gomemlimit",
+            "512MiB",
+            "--gomaxprocs",
+            "2",
+        ])
+        .unwrap();
+        match ra_cli.command {
+            Commands::RestoreAlpine {
+                gogc,
+                gomemlimit,
+                gomaxprocs,
+                ..
+            } => {
+                assert_eq!(gogc, 20);
+                assert_eq!(gomemlimit.as_deref(), Some("512MiB"));
+                assert_eq!(gomaxprocs, 2);
+            }
+            _ => panic!("expected RestoreAlpine"),
+        }
+
+        let rm_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-macos",
+            "--repo",
+            "/Volumes/CD/repo",
+            "--password-file",
+            "/Users/alice/restic.key",
+            "--dest",
+            "/Users/alice/restore",
+            "--gogc",
+            "25",
+            "--gomemlimit",
+            "1GiB",
+            "--gomaxprocs",
+            "4",
+        ])
+        .unwrap();
+        match rm_cli.command {
+            Commands::RestoreMacos {
+                gogc,
+                gomemlimit,
+                gomaxprocs,
+                ..
+            } => {
+                assert_eq!(gogc, 25);
+                assert_eq!(gomemlimit.as_deref(), Some("1GiB"));
+                assert_eq!(gomaxprocs, 4);
+            }
+            _ => panic!("expected RestoreMacos"),
+        }
+
+        // 3. restore-alpine with invalid `--target /` fails BEFORE printing the YES confirmation prompt
+        let tmp = TempDir::new().unwrap();
+        let pw_file = tmp.path().join("restic.key");
+        fs::write(&pw_file, "pw\n").unwrap();
+        let mock = MockRunner::new();
+        let bad_target_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "restore-alpine",
+            "--repo",
+            "/mnt/usb/repo",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--target",
+            "/",
+        ])
+        .unwrap();
+        let mut reader = Cursor::new(b"YES\n".as_slice());
+        let mut writer = Vec::new();
+        let err = execute_with_io(bad_target_cli, &mock, TargetOs::Alpine, &mut reader, &mut writer)
+            .expect_err("invalid --target / must fail before confirmation prompt");
+        assert!(err.to_string().contains("refusing to restore onto"));
+        let printed = String::from_utf8(writer).unwrap();
+        assert!(
+            !printed.contains("Type YES"),
+            "must NOT prompt for YES when --target / is invalid; printed={printed:?}"
+        );
+
+        // 4. write_example_config creates missing parent dir with mode 0700 on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let new_dir = tmp.path().join("fresh_cfg_dir");
+            let new_cfg = new_dir.join("config.toml");
+            write_example_config(&new_cfg, TargetOs::Alpine, false).unwrap();
+            let dir_mode = fs::metadata(&new_dir).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                dir_mode, 0o700,
+                "newly created config parent directory must have mode 0700, got {:04o}",
+                dir_mode
+            );
+        }
+
+        // 5. sync --verify-existing --subset 500M (byte-size expression) must be rejected with exit code 2
+        //    instead of silently falling back to 5% in DataSample.
+        let sync_cfg_path = tmp.path().join("sync_subset.toml");
+        let sync_repo = tmp.path().join("sync_repo");
+        let sync_meta = tmp.path().join("sync_meta");
+        fs::write(
+            &sync_cfg_path,
+            format!(
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+"#,
+                sync_repo.to_string_lossy().replace('\\', "/"),
+                sync_meta.to_string_lossy().replace('\\', "/"),
+                pw_file.to_string_lossy().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&sync_cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let bad_sync_cli = Cli::try_parse_from([
+            "alpine-vault",
+            "sync",
+            "-c",
+            sync_cfg_path.to_str().unwrap(),
+            "--verify-existing",
+            "--subset",
+            "500M",
+        ])
+        .unwrap();
+        let sync_err = execute(bad_sync_cli, &mock, TargetOs::Other)
+            .expect_err("byte-size --subset 500M must be rejected for sync");
+        assert_eq!(sync_err.exit_code(), 2);
+        assert!(
+            sync_err.to_string().contains("invalid --subset"),
+            "unexpected error: {sync_err}"
+        );
+
+        // 6. L5: sync --subset without --verify-existing must be rejected by clap
+        assert!(
+            Cli::try_parse_from(["alpine-vault", "sync", "--subset", "1/20"]).is_err(),
+            "--subset without --verify-existing must be rejected"
+        );
     }
 }

@@ -232,6 +232,8 @@ pub struct CloudConfig {
     pub retry_base_delay_secs: u64,
     #[serde(default = "default_io_timeout_secs")]
     pub io_timeout_secs: u64,
+    #[serde(default)]
+    pub flush_timeout_secs: u64,
     #[serde(default = "default_true")]
     pub defer_delete: bool,
     #[serde(default)]
@@ -269,6 +271,7 @@ impl Default for CloudConfig {
             max_retries: default_max_retries(),
             retry_base_delay_secs: default_retry_base_delay_secs(),
             io_timeout_secs: default_io_timeout_secs(),
+            flush_timeout_secs: 0,
             defer_delete: default_true(),
             post_upload_settle_secs: 0,
             wait_for_mount_secs: 0,
@@ -337,6 +340,8 @@ pub struct HooksConfig {
     #[serde(default)]
     pub on_success_cmd: String,
     #[serde(default)]
+    pub on_warning_cmd: String,
+    #[serde(default)]
     pub on_failure_cmd: String,
     #[serde(default = "default_hook_timeout_secs")]
     pub timeout_secs: u64,
@@ -346,6 +351,7 @@ impl Default for HooksConfig {
     fn default() -> Self {
         Self {
             on_success_cmd: String::new(),
+            on_warning_cmd: String::new(),
             on_failure_cmd: String::new(),
             timeout_secs: default_hook_timeout_secs(),
         }
@@ -510,10 +516,110 @@ impl ValidationReport {
     }
 }
 
+const MAX_PASSWORD_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Validates a `--password-file` argument for restore subcommands:
+/// rejects missing, non-regular, oversized, unreadable, or empty/whitespace-only files, and logs a warning
+/// on Unix if group/other permission bits are set (warning rather than hard error so emergency
+/// disaster recovery from read-only FAT32 USB sticks remains possible).
+pub(crate) fn validate_restore_password_file(path_str: &str) -> Result<(), anyhow::Error> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Restic password file path must not be empty");
+    }
+    let path = Path::new(trimmed);
+    let file = std::fs::File::open(path).map_err(|err| {
+        anyhow::anyhow!("Restic password file '{trimmed}' does not exist or cannot be opened: {err}")
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        anyhow::anyhow!("failed to inspect Restic password file '{trimmed}': {err}")
+    })?;
+    if !meta.is_file() {
+        anyhow::bail!("Restic password file '{trimmed}' is not a regular file");
+    }
+    if meta.len() > MAX_PASSWORD_FILE_BYTES {
+        anyhow::bail!(
+            "Restic password file '{trimmed}' exceeds maximum allowed size ({MAX_PASSWORD_FILE_BYTES} bytes)"
+        );
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(MAX_PASSWORD_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("failed to read Restic password file '{trimmed}': {err}"))?;
+    if bytes.len() as u64 > MAX_PASSWORD_FILE_BYTES {
+        anyhow::bail!(
+            "Restic password file '{trimmed}' exceeds maximum allowed size ({MAX_PASSWORD_FILE_BYTES} bytes)"
+        );
+    }
+    if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        anyhow::bail!("Restic password file '{trimmed}' is empty");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            tracing::warn!(
+                path = %trimmed,
+                mode = format_args!("{:04o}", mode & 0o7777),
+                "Restic password file has overly permissive mode; run `chmod 600` (or copy off FAT32 media to a 0600 file)"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_unix_parent_dir_security(
+    path: &Path,
+    field: &str,
+    label: &str,
+    report: &mut ValidationReport,
+) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(parent_meta) = std::fs::metadata(parent) {
+        let pmode = parent_meta.permissions().mode();
+        if (pmode & 0o022) != 0 && (pmode & 0o1000) == 0 {
+            report.push_error(
+                field,
+                format!(
+                    "parent directory '{}' of {label} is writable by group/other without sticky bit (mode {:04o}), allowing local file replacement",
+                    parent.display(),
+                    pmode & 0o7777
+                ),
+                Some(format!("Run: chmod 700 {}", parent.display())),
+            );
+        }
+        if let Some(my_uid) = crate::platform::current_effective_uid() {
+            if parent_meta.uid() != my_uid && parent_meta.uid() != 0 {
+                report.push_error(
+                    field,
+                    format!(
+                        "parent directory '{}' of {label} is owned by untrusted UID {} (current effective UID is {}), allowing local file replacement",
+                        parent.display(),
+                        parent_meta.uid(),
+                        my_uid
+                    ),
+                    Some(format!(
+                        "Place {label} in a directory owned by UID {my_uid} (or root) with mode 0700."
+                    )),
+                );
+            }
+        }
+    }
+}
+
 /// Reads a TOML configuration file from disk and runs all 3 validation layers (including filesystem checks).
 pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, ValidationReport) {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(err) => {
             let mut report = ValidationReport::default();
             report.push_error(
@@ -527,12 +633,97 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
             return (None, report);
         }
     };
+    let open_meta = file.metadata().ok();
+    if let Some(ref meta) = open_meta {
+        if !meta.is_file() {
+            let mut report = ValidationReport::default();
+            report.push_error(
+                "config_file",
+                format!("config file '{}' is not a regular file", path.display()),
+                Some("Specify a regular TOML file for configuration.".to_string()),
+            );
+            return (None, report);
+        }
+        if meta.len() > MAX_CONFIG_FILE_BYTES {
+            let mut report = ValidationReport::default();
+            report.push_error(
+                "config_file",
+                format!(
+                    "config file '{}' exceeds maximum allowed size ({MAX_CONFIG_FILE_BYTES} bytes)",
+                    path.display()
+                ),
+                Some("Verify the config path points to an alpine-vault TOML file.".to_string()),
+            );
+            return (None, report);
+        }
+    }
+    let mut raw_bytes = Vec::new();
+    if let Err(err) = file
+        .take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+    {
+        let mut report = ValidationReport::default();
+        report.push_error(
+            "config_file",
+            format!("failed to read config file '{}': {err}", path.display()),
+            Some(
+                "Verify the config file is a valid UTF-8 regular file, or generate one with 'alpine-vault init --write-example'."
+                    .to_string(),
+            ),
+        );
+        return (None, report);
+    }
+    if raw_bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        let mut report = ValidationReport::default();
+        report.push_error(
+            "config_file",
+            format!(
+                "config file '{}' exceeds maximum allowed size ({MAX_CONFIG_FILE_BYTES} bytes)",
+                path.display()
+            ),
+            Some("Verify the config path points to an alpine-vault TOML file.".to_string()),
+        );
+        return (None, report);
+    }
+    let raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut report = ValidationReport::default();
+            report.push_error(
+                "config_file",
+                format!("config file '{}' is not valid UTF-8: {err}", path.display()),
+                Some("Save the TOML configuration file using UTF-8 encoding.".to_string()),
+            );
+            return (None, report);
+        }
+    };
     let (cfg, mut report) = parse_and_validate_str(&raw, os, true);
+    // H8: Reject `repository.state_file` pointing at the loaded config file itself (atomic overwrite).
+    if let Some(ref parsed) = cfg {
+        let raw_state = parsed.repository.state_file.trim();
+        if !raw_state.is_empty() {
+            let cfg_str = path.to_string_lossy();
+            let canon_cfg = canonicalize_best_effort(&cfg_str);
+            let canon_state = canonicalize_best_effort(raw_state);
+            if paths_overlap(raw_state, &cfg_str) || paths_overlap(&canon_state, &canon_cfg) {
+                report.push_error(
+                    "repository.state_file",
+                    format!(
+                        "'{raw_state}' must not overlap with config file '{}' (writing last-run.json would overwrite the configuration file)",
+                        path.display()
+                    ),
+                    Some("Set 'repository.state_file' to a dedicated JSON state path.".to_string()),
+                );
+            }
+        }
+    }
     #[cfg(unix)]
     if let Some(ref parsed) = cfg {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut is_symlink = false;
         if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
             if sym_meta.file_type().is_symlink() {
+                is_symlink = true;
                 report.push_warn(
                     "config_file",
                     format!(
@@ -546,26 +737,25 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
                 );
             }
         }
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(parent_meta) = std::fs::metadata(parent) {
-                let pmode = parent_meta.permissions().mode();
-                if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
-                    report.push_error(
+        check_unix_parent_dir_security(path, "config_file", "config file", &mut report);
+        if is_symlink {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                if canon.parent() != path.parent() {
+                    check_unix_parent_dir_security(
+                        &canon,
                         "config_file",
-                        format!(
-                            "parent directory '{}' of config file is world-writable without sticky bit (mode {:04o}), allowing local config replacement",
-                            parent.display(),
-                            pmode & 0o7777
-                        ),
-                        Some(format!("Run: chmod 700 {}", parent.display())),
+                        "canonical config file target",
+                        &mut report,
                     );
                 }
             }
         }
-        if let Ok(meta) = std::fs::metadata(path) {
+        // Inspect the fstat metadata from the exact open File handle that was read (no read-then-stat TOCTOU).
+        if let Some(meta) = open_meta {
             let mode = meta.permissions().mode();
             let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
                 || !parsed.hooks.on_success_cmd.trim().is_empty()
+                || !parsed.hooks.on_warning_cmd.trim().is_empty()
                 || !parsed.hooks.on_failure_cmd.trim().is_empty();
             if let Some(my_uid) = crate::platform::current_effective_uid() {
                 if meta.uid() != my_uid && meta.uid() != 0 {
@@ -595,10 +785,10 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
                     Some(format!("Run: chmod 600 {}", path.display())),
                 );
             } else if has_sensitive_cmds && (mode & 0o044) != 0 {
-                report.push_warn(
+                report.push_error(
                     "config_file",
                     format!(
-                        "config file '{}' contains db_dumps or hooks commands and has overly permissive mode {:04o}",
+                        "config file '{}' contains db_dumps or hooks commands and is readable by group/other (mode {:04o}), risking credential/token disclosure",
                         path.display(),
                         mode & 0o7777
                     ),
@@ -608,7 +798,10 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
         }
     }
     #[cfg(not(unix))]
-    let _ = &mut report;
+    {
+        let _ = open_meta;
+        let _ = &mut report;
+    }
     (cfg, report)
 }
 
@@ -642,14 +835,14 @@ pub fn parse_and_validate_str(
 pub fn validate_config(cfg: &Config, os: TargetOs, check_fs: bool) -> ValidationReport {
     let mut report = ValidationReport::default();
 
-    validate_paths_and_storage(cfg, &mut report);
+    validate_paths_and_storage(cfg, os, &mut report);
     validate_backup_and_platform(cfg, os, &mut report);
     validate_numeric_and_formats(cfg, &mut report);
     validate_quiesce_and_dumps(cfg, os, &mut report);
     validate_duplicates(cfg, &mut report);
 
     if check_fs {
-        validate_filesystem(cfg, &mut report);
+        validate_filesystem(cfg, os, &mut report);
     }
 
     report
@@ -657,6 +850,42 @@ pub fn validate_config(cfg: &Config, os: TargetOs, check_fs: bool) -> Validation
 
 fn paths_overlap(a: &str, b: &str) -> bool {
     path_is_same_or_under(a, b) || path_is_same_or_under(b, a)
+}
+
+/// Normalizes a path for macOS case-insensitive APFS & `/var` <-> `/private/var`,
+/// `/tmp` <-> `/private/tmp` firmlink/symlink equivalence when comparing against `cloud.mount_root` (M12).
+fn normalize_for_os_match(path: &str, os: TargetOs) -> String {
+    let norm = normalize_posix_path(path);
+    if os != TargetOs::MacOs {
+        return norm;
+    }
+    let lower = norm.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("/private/var/") {
+        format!("/var/{rest}")
+    } else if lower == "/private/var" {
+        "/var".to_string()
+    } else if let Some(rest) = lower.strip_prefix("/private/tmp/") {
+        format!("/tmp/{rest}")
+    } else if lower == "/private/tmp" {
+        "/tmp".to_string()
+    } else {
+        lower
+    }
+}
+
+pub(crate) fn path_under_for_os(child: &str, parent: &str, os: TargetOs) -> bool {
+    if os == TargetOs::MacOs {
+        path_is_same_or_under(
+            &normalize_for_os_match(child, os),
+            &normalize_for_os_match(parent, os),
+        )
+    } else {
+        path_is_same_or_under(child, parent)
+    }
+}
+
+pub(crate) fn paths_overlap_for_os(a: &str, b: &str, os: TargetOs) -> bool {
+    path_under_for_os(a, b, os) || path_under_for_os(b, a, os)
 }
 
 fn abs_path_suggestion(raw: &str, default_hint: &str) -> String {
@@ -667,8 +896,8 @@ fn abs_path_suggestion(raw: &str, default_hint: &str) -> String {
     }
 }
 
-/// Canonicalizes `path` or its nearest existing ancestor + remaining suffix components,
-/// returning a normalized POSIX path string for symlink-aware overlap detection.
+/// Canonicalizes `path` or its nearest existing ancestor + remaining suffix components
+/// (preserving `..` segments), returning a normalized POSIX path string for symlink-aware overlap detection.
 pub(crate) fn canonicalize_best_effort(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -682,8 +911,13 @@ pub(crate) fn canonicalize_best_effort(path: &str) -> String {
     let mut suffix = Vec::new();
     let mut cur = p;
     while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            suffix.push(name.to_os_string());
+        if let Some(comp) = cur.components().next_back() {
+            match comp {
+                std::path::Component::Normal(name) => suffix.push(name.to_os_string()),
+                std::path::Component::ParentDir => suffix.push(std::ffi::OsString::from("..")),
+                std::path::Component::CurDir => {}
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => break,
+            }
         }
         if parent.as_os_str().is_empty() {
             break;
@@ -709,7 +943,7 @@ fn is_system_virtual_path(path: &str) -> bool {
         .any(|vp| path_is_same_or_under(path, vp))
 }
 
-fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
+fn validate_paths_and_storage(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     // Required absolute paths: meta_dir & password_file
     if !is_absolute_unix_or_native(&cfg.repository.meta_dir) {
         report.push_error(
@@ -744,6 +978,15 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 &cfg.repository.password_file,
                 "Use an absolute path such as '/etc/alpine-vault/restic.key'.",
             )),
+        );
+    } else if is_system_virtual_path(&cfg.repository.password_file) {
+        report.push_error(
+            "repository.password_file",
+            format!(
+                "must not reside under system virtual filesystem '/proc', '/sys', '/dev', or '/run' (got '{}')",
+                cfg.repository.password_file
+            ),
+            Some("Place 'repository.password_file' on persistent local storage such as '/etc/alpine-vault/restic.key'.".to_string()),
         );
     }
 
@@ -819,18 +1062,29 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
 
     // Optional explicit state_file for last-run.json
     let state_file_non_empty = !cfg.repository.state_file.trim().is_empty();
-    if state_file_non_empty && !is_absolute_unix_or_native(&cfg.repository.state_file) {
-        report.push_error(
-            "repository.state_file",
-            format!(
-                "must be an absolute path when non-empty (got '{}')",
-                cfg.repository.state_file
-            ),
-            Some(abs_path_suggestion(
-                &cfg.repository.state_file,
-                "Set an absolute path such as '/var/backups/alpine-vault/last-run.json' or leave 'state_file = \"\"'.",
-            )),
-        );
+    if state_file_non_empty {
+        if !is_absolute_unix_or_native(&cfg.repository.state_file) {
+            report.push_error(
+                "repository.state_file",
+                format!(
+                    "must be an absolute path when non-empty (got '{}')",
+                    cfg.repository.state_file
+                ),
+                Some(abs_path_suggestion(
+                    &cfg.repository.state_file,
+                    "Set an absolute path such as '/var/backups/alpine-vault/last-run.json' or leave 'state_file = \"\"'.",
+                )),
+            );
+        } else if is_system_virtual_path(&cfg.repository.state_file) {
+            report.push_error(
+                "repository.state_file",
+                format!(
+                    "must not reside under system virtual filesystem '/proc', '/sys', '/dev', or '/run' (got '{}')",
+                    cfg.repository.state_file
+                ),
+                Some("Place 'repository.state_file' on persistent local storage.".to_string()),
+            );
+        }
     }
 
     // Cloud paths when enabled
@@ -885,11 +1139,11 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
         }
     }
 
-    // Path containment / overlap conflict checks
+    // Path containment / overlap conflict checks (OS-aware for macOS case-insensitive APFS — M1)
     let meta_non_empty = !cfg.repository.meta_dir.trim().is_empty();
     if meta_non_empty
         && local_repo_non_empty
-        && paths_overlap(&cfg.repository.meta_dir, &cfg.repository.local_repo)
+        && paths_overlap_for_os(&cfg.repository.meta_dir, &cfg.repository.local_repo, os)
     {
         report.push_error(
             "repository.meta_dir",
@@ -902,7 +1156,9 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
     }
 
     if cache_dir_non_empty {
-        if meta_non_empty && paths_overlap(&cfg.repository.cache_dir, &cfg.repository.meta_dir) {
+        if meta_non_empty
+            && paths_overlap_for_os(&cfg.repository.cache_dir, &cfg.repository.meta_dir, os)
+        {
             report.push_error(
                 "repository.cache_dir",
                 format!(
@@ -913,7 +1169,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
             );
         }
         if local_repo_non_empty
-            && paths_overlap(&cfg.repository.cache_dir, &cfg.repository.local_repo)
+            && paths_overlap_for_os(&cfg.repository.cache_dir, &cfg.repository.local_repo, os)
         {
             report.push_error(
                 "repository.cache_dir",
@@ -926,15 +1182,97 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
         }
     }
 
+    // H8: Guard against repository.state_file overwriting repository.password_file!
+    let pw_non_empty = !cfg.repository.password_file.trim().is_empty();
+    if pw_non_empty
+        && state_file_non_empty
+        && paths_overlap_for_os(&cfg.repository.state_file, &cfg.repository.password_file, os)
+    {
+        report.push_error(
+            "repository.state_file",
+            format!(
+                "'{}' must not overlap with repository.password_file '{}' (writing last-run.json would destroy the encryption key)",
+                cfg.repository.state_file, cfg.repository.password_file
+            ),
+            Some("Set 'repository.state_file' to a dedicated JSON state path separate from 'repository.password_file'.".to_string()),
+        );
+    }
+
+    // Guard password_file and state_file against placement inside meta_dir (wiped on every backup!),
+    // local_repo (uploaded to cloud!), cache_dir, or cloud.mount_root / cloud.target_repo.
+    for (field, raw_p, is_non_empty) in [
+        ("repository.password_file", cfg.repository.password_file.as_str(), pw_non_empty),
+        ("repository.state_file", cfg.repository.state_file.as_str(), state_file_non_empty),
+    ] {
+        if !is_non_empty {
+            continue;
+        }
+        if meta_non_empty && paths_overlap_for_os(raw_p, &cfg.repository.meta_dir, os) {
+            report.push_error(
+                field,
+                format!(
+                    "'{raw_p}' must not overlap with repository.meta_dir '{}' (meta_dir contents are wiped on every backup)",
+                    cfg.repository.meta_dir
+                ),
+                Some(format!("Move '{field}' outside 'repository.meta_dir'.")),
+            );
+        }
+        if local_repo_non_empty && paths_overlap_for_os(raw_p, &cfg.repository.local_repo, os) {
+            report.push_error(
+                field,
+                format!(
+                    "'{raw_p}' must not overlap with repository.local_repo '{}' (files inside local_repo are mirrored to cloud storage)",
+                    cfg.repository.local_repo
+                ),
+                Some(format!("Move '{field}' outside 'repository.local_repo'.")),
+            );
+        }
+        if cache_dir_non_empty && paths_overlap_for_os(raw_p, &cfg.repository.cache_dir, os) {
+            report.push_error(
+                field,
+                format!(
+                    "'{raw_p}' must not overlap with repository.cache_dir '{}'",
+                    cfg.repository.cache_dir
+                ),
+                Some(format!("Move '{field}' outside 'repository.cache_dir'.")),
+            );
+        }
+        if cfg.cloud.enabled {
+            if !cfg.cloud.mount_root.trim().is_empty()
+                && path_under_for_os(raw_p, &cfg.cloud.mount_root, os)
+            {
+                report.push_error(
+                    field,
+                    format!(
+                        "'{raw_p}' must not reside inside cloud.mount_root '{}' (must stay on local disk, never inside FUSE cloud storage)",
+                        cfg.cloud.mount_root
+                    ),
+                    Some(format!("Move '{field}' to local disk outside 'cloud.mount_root'.")),
+                );
+            } else if !cfg.cloud.target_repo.trim().is_empty()
+                && paths_overlap_for_os(raw_p, &cfg.cloud.target_repo, os)
+            {
+                report.push_error(
+                    field,
+                    format!(
+                        "'{raw_p}' must not overlap with cloud.target_repo '{}'",
+                        cfg.cloud.target_repo
+                    ),
+                    Some(format!("Move '{field}' outside 'cloud.target_repo'.")),
+                );
+            }
+        }
+    }
+
     if cfg.cloud.enabled {
         let mount_non_empty = !cfg.cloud.mount_root.trim().is_empty();
         let target_non_empty = !cfg.cloud.target_repo.trim().is_empty();
 
         if mount_non_empty && target_non_empty {
             let strictly_under =
-                path_is_same_or_under(&cfg.cloud.target_repo, &cfg.cloud.mount_root)
-                    && normalize_posix_path(&cfg.cloud.target_repo)
-                        != normalize_posix_path(&cfg.cloud.mount_root);
+                path_under_for_os(&cfg.cloud.target_repo, &cfg.cloud.mount_root, os)
+                    && normalize_for_os_match(&cfg.cloud.target_repo, os)
+                        != normalize_for_os_match(&cfg.cloud.mount_root, os);
             if !strictly_under {
                 report.push_error(
                     "cloud.target_repo",
@@ -952,7 +1290,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
 
         if mount_non_empty {
             if local_repo_non_empty
-                && path_is_same_or_under(&cfg.repository.local_repo, &cfg.cloud.mount_root)
+                && path_under_for_os(&cfg.repository.local_repo, &cfg.cloud.mount_root, os)
             {
                 report.push_error(
                     "repository.local_repo",
@@ -967,7 +1305,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 );
             }
             if meta_non_empty
-                && path_is_same_or_under(&cfg.repository.meta_dir, &cfg.cloud.mount_root)
+                && path_under_for_os(&cfg.repository.meta_dir, &cfg.cloud.mount_root, os)
             {
                 report.push_error(
                     "repository.meta_dir",
@@ -982,7 +1320,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 );
             }
             if cache_dir_non_empty
-                && path_is_same_or_under(&cfg.repository.cache_dir, &cfg.cloud.mount_root)
+                && path_under_for_os(&cfg.repository.cache_dir, &cfg.cloud.mount_root, os)
             {
                 report.push_error(
                     "repository.cache_dir",
@@ -997,7 +1335,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
                 );
             }
             for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
-                if !inc.trim().is_empty() && path_is_same_or_under(inc, &cfg.cloud.mount_root) {
+                if !inc.trim().is_empty() && path_under_for_os(inc, &cfg.cloud.mount_root, os) {
                     report.push_error(
                         format!("backup.include_paths[{idx}]"),
                         format!(
@@ -1015,7 +1353,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
 
         if target_non_empty
             && local_repo_non_empty
-            && paths_overlap(&cfg.cloud.target_repo, &cfg.repository.local_repo)
+            && paths_overlap_for_os(&cfg.cloud.target_repo, &cfg.repository.local_repo, os)
         {
             report.push_error(
                 "cloud.target_repo",
@@ -1029,7 +1367,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
 
         if target_non_empty
             && meta_non_empty
-            && paths_overlap(&cfg.cloud.target_repo, &cfg.repository.meta_dir)
+            && paths_overlap_for_os(&cfg.cloud.target_repo, &cfg.repository.meta_dir, os)
         {
             report.push_error(
                 "cloud.target_repo",
@@ -1043,7 +1381,7 @@ fn validate_paths_and_storage(cfg: &Config, report: &mut ValidationReport) {
 
         if target_non_empty
             && cache_dir_non_empty
-            && paths_overlap(&cfg.repository.cache_dir, &cfg.cloud.target_repo)
+            && paths_overlap_for_os(&cfg.repository.cache_dir, &cfg.cloud.target_repo, os)
         {
             report.push_error(
                 "repository.cache_dir",
@@ -1128,12 +1466,28 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
         );
     }
 
-    if os == TargetOs::MacOs && cfg.backup.mode == BackupMode::FullSystem {
-        report.push_error(
-            "backup.mode",
-            "backup.mode = 'full-system' is not supported on macOS due to APFS SSV/SIP protection",
-            Some("Set 'backup.mode = \"directories\"' and list target paths in 'backup.include_paths'.".to_string()),
-        );
+    if os == TargetOs::MacOs {
+        if cfg.backup.mode == BackupMode::FullSystem {
+            report.push_error(
+                "backup.mode",
+                "backup.mode = 'full-system' is not supported on macOS due to APFS SSV/SIP protection",
+                Some("Set 'backup.mode = \"directories\"' and list target paths in 'backup.include_paths'.".to_string()),
+            );
+        }
+        // H9: Reject `/` and SIP-protected `/System` in `backup.include_paths` on macOS
+        // (would bypass the full-system ban with one_file_system=false and traverse firmlinks/SSV).
+        for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
+            let norm_inc = normalize_for_os_match(inc, TargetOs::MacOs);
+            if norm_inc == "/" || path_is_same_or_under(&norm_inc, "/system") {
+                report.push_error(
+                    format!("backup.include_paths[{idx}]"),
+                    format!(
+                        "'{inc}' is not supported on macOS due to APFS SSV/SIP and firmlink duplication"
+                    ),
+                    Some("List specific user/application directories (e.g. '/Users/<name>/Documents') in 'backup.include_paths'.".to_string()),
+                );
+            }
+        }
     }
 
     // P0-1: Reject extra_excludes that match or cover any include_paths entry or meta_dir
@@ -1171,16 +1525,23 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
                     ),
                 );
             } else {
-                // Check critical metadata / DB dump / Docker volume archive artifacts under meta_dir.
+                // Check critical metadata / DB dump / Docker / Brewfile artifacts under meta_dir (M13).
                 let mut meta_artifacts: Vec<(String, &str)> = vec![
                     (format!("{norm_meta}/manifest.json"), "critical backup metadata (manifest.json)"),
                     (format!("{norm_meta}/system.json"), "critical system inventory metadata (system.json)"),
+                    (
+                        format!("{norm_meta}/docker/docker-compose.generated.yml"),
+                        "reconstructed Docker Compose metadata (meta_dir/docker/docker-compose.generated.yml)",
+                    ),
                 ];
-                if !cfg.quiesce.db_dumps.is_empty() {
+                if os == TargetOs::MacOs {
                     meta_artifacts.push((
-                        format!("{norm_meta}/db_dumps/mysql.sql"),
-                        "logical database dumps (meta_dir/db_dumps/*.sql)",
+                        format!("{norm_meta}/Brewfile"),
+                        "macOS Homebrew package inventory (meta_dir/Brewfile)",
                     ));
+                }
+                if !cfg.quiesce.db_dumps.is_empty() {
+                    let mut added_configured_dump = false;
                     for dump in &cfg.quiesce.db_dumps {
                         let fname = dump.output_filename.trim();
                         if !fname.is_empty()
@@ -1188,21 +1549,28 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
                             && !fname.contains("..")
                             && !fname.contains('/')
                             && !fname.contains('\\')
-                            && fname != "mysql.sql"
                         {
+                            added_configured_dump = true;
                             meta_artifacts.push((
                                 format!("{norm_meta}/db_dumps/{fname}"),
                                 "configured logical database dump outputs under meta_dir/db_dumps/",
                             ));
                         }
                     }
+                    if !added_configured_dump {
+                        meta_artifacts.push((
+                            format!("{norm_meta}/db_dumps/mysql.sql"),
+                            "logical database dumps (meta_dir/db_dumps/*.sql)",
+                        ));
+                    }
                 }
-                if cfg.backup.export_docker_volumes != ExportVolumesMode::Never {
+                if cfg.should_export_docker_volumes(os) {
                     meta_artifacts.push((
                         format!("{norm_meta}/docker/volume_archives/vol.tar"),
                         "Docker named volume archives (meta_dir/docker/volume_archives/*.tar)",
                     ));
                 }
+                let mut reported_error = false;
                 for (artifact_path, desc) in &meta_artifacts {
                     if exclude_matches_target(artifact_path, ex_trimmed) {
                         report.push_error(
@@ -1215,7 +1583,26 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
                                     .to_string(),
                             ),
                         );
+                        reported_error = true;
                         break;
+                    }
+                }
+                if !reported_error
+                    && !cfg.should_export_docker_volumes(os)
+                    && cfg.backup.export_docker_volumes == ExportVolumesMode::Auto
+                {
+                    let vol_tar_artifact = format!("{norm_meta}/docker/volume_archives/vol.tar");
+                    if exclude_matches_target(&vol_tar_artifact, ex_trimmed) {
+                        report.push_warn(
+                            format!("backup.extra_excludes[{ex_idx}]"),
+                            format!(
+                                "exclude pattern '{ex_trimmed}' matches '{vol_tar_artifact}'; harmless under Alpine full-system with export_docker_volumes = 'auto', but would exclude Docker volume archives if switched to 'always' or directories mode"
+                            ),
+                            Some(
+                                "Scope this pattern to a specific directory (e.g. '/path/to/*.tar') if you plan to enable export_docker_volumes = 'always'."
+                                    .to_string(),
+                            ),
+                        );
                     }
                 }
             }
@@ -1233,6 +1620,7 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
     }
 
     if cfg.backup.docker_helper_image.is_empty()
+        || cfg.backup.docker_helper_image.starts_with('-')
         || cfg
             .backup
             .docker_helper_image
@@ -1242,7 +1630,7 @@ fn validate_backup_and_platform(cfg: &Config, os: TargetOs, report: &mut Validat
         report.push_error(
             "backup.docker_helper_image",
             format!(
-                "must be a non-empty Docker image reference with no whitespace (got '{}')",
+                "must be a non-empty Docker image reference with no whitespace and no leading '-' (got '{}')",
                 cfg.backup.docker_helper_image
             ),
             Some("Set 'backup.docker_helper_image' to a valid image such as 'alpine:latest' or a local mirror image.".to_string()),
@@ -1328,6 +1716,21 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
                 cfg.cloud.io_timeout_secs
             ),
             Some("Set 'cloud.io_timeout_secs' to at least 5 (default: 60).".to_string()),
+        );
+    }
+
+    if cfg.cloud.flush_timeout_secs > 0 && cfg.cloud.flush_timeout_secs < cfg.cloud.io_timeout_secs
+    {
+        report.push_error(
+            "cloud.flush_timeout_secs",
+            format!(
+                "must be 0 (auto) or >= cloud.io_timeout_secs ({}) (got {})",
+                cfg.cloud.io_timeout_secs, cfg.cloud.flush_timeout_secs
+            ),
+            Some(format!(
+                "Set 'cloud.flush_timeout_secs = 0' for automatic scaling or >= {}.",
+                cfg.cloud.io_timeout_secs
+            )),
         );
     }
 
@@ -1484,6 +1887,102 @@ fn validate_numeric_and_formats(cfg: &Config, report: &mut ValidationReport) {
     }
 }
 
+/// Returns `true` if `command` contains a shell pipeline operator (`|`, including `|&`) outside
+/// logical OR (`||`) tokens and outside single- or double-quoted literals.
+pub(crate) fn contains_shell_pipe(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single_quote {
+            if b == b'\'' {
+                in_single_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double_quote {
+            match b {
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    in_double_quote = false;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        match b {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'\'' => {
+                in_single_quote = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double_quote = true;
+                i += 1;
+            }
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    i += 2;
+                    continue;
+                }
+                return true;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `command` invokes a nested shell (`sh -c`, `bash -c`, etc.) whose quoted
+/// payload contains a single pipe `|` (excluding `||`), where top-level `pipefail` cannot guard
+/// the inner subshell pipeline.
+pub(crate) fn contains_quoted_subshell_pipe(command: &str) -> bool {
+    let invokes_shell = command
+        .split_whitespace()
+        .any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            matches!(base, "sh" | "ash" | "dash" | "bash" | "zsh" | "ksh")
+        })
+        && command.split_whitespace().any(|tok| {
+            tok == "-c"
+                || (tok.starts_with('-')
+                    && !tok.starts_with("--")
+                    && tok.len() >= 2
+                    && tok.ends_with('c'))
+        });
+    if !invokes_shell {
+        return false;
+    }
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     for (idx, svc) in cfg.quiesce.stop_openrc_services.iter().enumerate() {
         let trimmed = svc.trim();
@@ -1556,17 +2055,58 @@ fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut Validatio
         );
     }
 
-    // Item 4a: Stopping services during direct-cloud uploads can cause multi-hour downtime
-    if cfg.repository.storage_mode == StorageMode::DirectCloud
-        && (!cfg.quiesce.stop_openrc_services.is_empty()
-            || !cfg.quiesce.stop_brew_services.is_empty()
-            || !cfg.quiesce.stop_docker_containers.is_empty())
+    if os.is_linux()
+        && cfg.should_export_docker_volumes(os)
+        && cfg
+            .quiesce
+            .stop_openrc_services
+            .iter()
+            .any(|s| s.trim() == "docker")
     {
+        report.push_warn(
+            "quiesce.stop_openrc_services",
+            "stopping OpenRC service 'docker' while backup.export_docker_volumes is enabled will fail if any quiesced Docker named volumes need to be exported while services are stopped",
+            Some(
+                "Prefer stopping individual containers in 'quiesce.stop_docker_containers' instead of stopping the 'docker' daemon, or set 'backup.export_docker_volumes = \"never\"'."
+                    .to_string(),
+            ),
+        );
+    }
+
+    // Item 4a: Stopping services during direct-cloud uploads can cause multi-hour downtime
+    let has_quiesced_services = !cfg.quiesce.stop_openrc_services.is_empty()
+        || !cfg.quiesce.stop_brew_services.is_empty()
+        || !cfg.quiesce.stop_docker_containers.is_empty();
+    if cfg.repository.storage_mode == StorageMode::DirectCloud && has_quiesced_services {
         report.push_warn(
             "quiesce",
             "stopping services or containers in storage_mode = 'direct-cloud' keeps them stopped during the entire cloud upload, which may cause multi-hour downtime",
             Some(
                 "Prefer 'before_stop' logical [[quiesce.db_dumps]] without stopping services, or switch to 'storage_mode = \"local-mirror\"'."
+                    .to_string(),
+            ),
+        );
+        if cfg.repository.restic_timeout_secs == 0 {
+            report.push_warn(
+                "repository.restic_timeout_secs",
+                "repository.restic_timeout_secs = 0 in storage_mode = 'direct-cloud' with quiesced services risks indefinite service downtime if the FUSE cloud upload stalls while mount_root stat() remains cached",
+                Some(
+                    "Set a finite 'repository.restic_timeout_secs' (e.g. 14400) or avoid stopping services in direct-cloud mode."
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    if cfg.repository.allow_partial_backup
+        && !cfg.hooks.on_success_cmd.trim().is_empty()
+        && cfg.hooks.on_warning_cmd.trim().is_empty()
+    {
+        report.push_warn(
+            "hooks.on_warning_cmd",
+            "repository.allow_partial_backup = true with hooks.on_success_cmd set and hooks.on_warning_cmd empty will invoke on_success_cmd even on partial_success backups (masked skipped files)",
+            Some(
+                "Configure a distinct 'hooks.on_warning_cmd' alert (or set 'repository.allow_partial_backup = false')."
                     .to_string(),
             ),
         );
@@ -1601,12 +2141,14 @@ fn validate_quiesce_and_dumps(cfg: &Config, os: TargetOs, report: &mut Validatio
                 "must not be empty",
                 Some("Provide the shell command that writes the database dump to stdout.".to_string()),
             );
-        } else if command.contains('|') && !command.contains("pipefail") {
+        } else if (contains_shell_pipe(command) || contains_quoted_subshell_pipe(command))
+            && !command.contains("pipefail")
+        {
             report.push_warn(
                 format!("quiesce.db_dumps[{idx}].command"),
-                "shell pipeline '|' without 'pipefail' can mask upstream database dump failures (e.g. mysqldump/pg_dump failing before gzip)",
+                "shell pipeline '|' without 'pipefail' (including inside nested `sh -c '...'`) can mask upstream database dump failures (e.g. mysqldump/pg_dump failing before gzip); alpine-vault only enforces top-level pipefail",
                 Some(
-                    "Wrap with 'bash -o pipefail -c \"...\"' or omit '| gzip' since Restic already applies Zstd compression and deduplicates uncompressed SQL much better."
+                    "Add 'set -o pipefail;' inside any nested shell command or omit '| gzip' since Restic already applies Zstd compression and deduplicates uncompressed SQL much better."
                         .to_string(),
                 ),
             );
@@ -1697,11 +2239,15 @@ fn warn_duplicates(field: &str, items: &[String], normalize_path: bool, report: 
     }
 }
 
-fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
+fn validate_filesystem(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     let pw_str = cfg.repository.password_file.trim();
-    if !pw_str.is_empty() {
+    let pw_under_cloud_mount = cfg.cloud.enabled
+        && !cfg.cloud.mount_root.trim().is_empty()
+        && !pw_str.is_empty()
+        && path_under_for_os(pw_str, &cfg.cloud.mount_root, os);
+    if !pw_str.is_empty() && !pw_under_cloud_mount {
         let pw_path = Path::new(pw_str);
-        match std::fs::metadata(pw_path) {
+        match std::fs::File::open(pw_path) {
             Err(err) => {
                 report.push_error(
                     "repository.password_file",
@@ -1711,72 +2257,122 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
                     )),
                 );
             }
-            Ok(meta) => {
-                if !meta.is_file() {
+            Ok(file) => match file.metadata() {
+                Err(err) => {
                     report.push_error(
                         "repository.password_file",
-                        format!("'{pw_str}' is not a regular file"),
-                        Some("Point 'repository.password_file' to a regular file containing the Restic password.".to_string()),
+                        format!("failed to inspect password file '{pw_str}': {err}"),
+                        Some("Verify permissions on the password file.".to_string()),
                     );
-                } else {
-                    match std::fs::read(pw_path) {
-                        Err(err) => {
-                            report.push_error(
-                                "repository.password_file",
-                                format!("failed to read password file '{pw_str}': {err}"),
-                                Some("Verify read permissions on the password file.".to_string()),
-                            );
-                        }
-                        Ok(bytes) => {
-                            if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                }
+                Ok(meta) => {
+                    if !meta.is_file() {
+                        report.push_error(
+                            "repository.password_file",
+                            format!("'{pw_str}' is not a regular file"),
+                            Some("Point 'repository.password_file' to a regular file containing the Restic password.".to_string()),
+                        );
+                    } else if meta.len() > MAX_PASSWORD_FILE_BYTES {
+                        report.push_error(
+                            "repository.password_file",
+                            format!(
+                                "password file '{pw_str}' exceeds maximum allowed size ({MAX_PASSWORD_FILE_BYTES} bytes)"
+                            ),
+                            Some("Point 'repository.password_file' to a passphrase file.".to_string()),
+                        );
+                    } else {
+                        use std::io::Read as _;
+                        let mut bytes = Vec::new();
+                        match file.take(MAX_PASSWORD_FILE_BYTES + 1).read_to_end(&mut bytes) {
+                            Err(err) => {
                                 report.push_error(
                                     "repository.password_file",
-                                    format!("password file '{pw_str}' is empty"),
-                                    Some("Write a strong non-empty passphrase into the password file.".to_string()),
+                                    format!("failed to read password file '{pw_str}': {err}"),
+                                    Some("Verify read permissions on the password file.".to_string()),
                                 );
                             }
-                        }
-                    }
-
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if let Ok(sym_meta) = std::fs::symlink_metadata(pw_path) {
-                            if sym_meta.file_type().is_symlink() {
-                                report.push_warn(
+                            Ok(_) if bytes.len() as u64 > MAX_PASSWORD_FILE_BYTES => {
+                                report.push_error(
                                     "repository.password_file",
                                     format!(
-                                        "password file '{pw_str}' is a symbolic link; prefer a regular file with mode 0600"
+                                        "password file '{pw_str}' exceeds maximum allowed size ({MAX_PASSWORD_FILE_BYTES} bytes)"
                                     ),
-                                    Some(format!("Replace symlink '{pw_str}' with a regular file (mode 0600).")),
+                                    Some("Point 'repository.password_file' to a passphrase file.".to_string()),
                                 );
                             }
+                            Ok(_) => {
+                                if bytes.is_empty() || bytes.iter().all(|b| b.is_ascii_whitespace())
+                                {
+                                    report.push_error(
+                                        "repository.password_file",
+                                        format!("password file '{pw_str}' is empty"),
+                                        Some("Write a strong non-empty passphrase into the password file.".to_string()),
+                                    );
+                                }
+                            }
                         }
-                        if crate::platform::is_current_user_root() == Some(true) && meta.uid() != 0
+
+                        #[cfg(unix)]
                         {
-                            report.push_error(
+                            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                            let mut pw_is_symlink = false;
+                            if let Ok(sym_meta) = std::fs::symlink_metadata(pw_path) {
+                                if sym_meta.file_type().is_symlink() {
+                                    pw_is_symlink = true;
+                                    report.push_warn(
+                                        "repository.password_file",
+                                        format!(
+                                            "password file '{pw_str}' is a symbolic link; prefer a regular file with mode 0600"
+                                        ),
+                                        Some(format!("Replace symlink '{pw_str}' with a regular file (mode 0600).")),
+                                    );
+                                }
+                            }
+                            if crate::platform::is_current_user_root() == Some(true)
+                                && meta.uid() != 0
+                            {
+                                report.push_error(
+                                    "repository.password_file",
+                                    format!(
+                                        "password file '{pw_str}' is owned by non-root UID {} while running as root",
+                                        meta.uid()
+                                    ),
+                                    Some(format!("Run: chown root:root {pw_str} && chmod 600 {pw_str}")),
+                                );
+                            }
+                            let mode = meta.permissions().mode();
+                            if (mode & 0o077) != 0 {
+                                report.push_error(
+                                    "repository.password_file",
+                                    format!(
+                                        "password file '{pw_str}' has overly permissive mode {:04o}",
+                                        mode & 0o7777
+                                    ),
+                                    Some(format!("Run: chmod 600 {pw_str}")),
+                                );
+                            }
+                            check_unix_parent_dir_security(
+                                pw_path,
                                 "repository.password_file",
-                                format!(
-                                    "password file '{pw_str}' is owned by non-root UID {} while running as root",
-                                    meta.uid()
-                                ),
-                                Some(format!("Run: chown root:root {pw_str} && chmod 600 {pw_str}")),
+                                "password file",
+                                report,
                             );
-                        }
-                        let mode = meta.permissions().mode();
-                        if (mode & 0o077) != 0 {
-                            report.push_error(
-                                "repository.password_file",
-                                format!(
-                                    "password file '{pw_str}' has overly permissive mode {:04o}",
-                                    mode & 0o7777
-                                ),
-                                Some(format!("Run: chmod 600 {pw_str}")),
-                            );
+                            if pw_is_symlink {
+                                if let Ok(canon) = std::fs::canonicalize(pw_path) {
+                                    if canon.parent() != pw_path.parent() {
+                                        check_unix_parent_dir_security(
+                                            &canon,
+                                            "repository.password_file",
+                                            "canonical password file target",
+                                            report,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+            },
         }
     }
 
@@ -1787,7 +2383,7 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
         }
         if cfg.cloud.enabled
             && !cfg.cloud.mount_root.trim().is_empty()
-            && path_is_same_or_under(trimmed, &cfg.cloud.mount_root)
+            && path_under_for_os(trimmed, &cfg.cloud.mount_root, os)
         {
             // Never call blocking `exists()` on FUSE cloud mount paths (already reported as Error).
             continue;
@@ -1806,27 +2402,42 @@ fn validate_filesystem(cfg: &Config, report: &mut ValidationReport) {
     // blocks `stat()`/`lstat()` indefinitely and would bypass all FUSE watchdogs before any
     // subcommand can even start. Cloud mount health is verified under a timeout watchdog in
     // `cloud_sync::verify_cloud_mount_health`.
-    validate_canonical_path_overlaps(cfg, report);
+    validate_canonical_path_overlaps(cfg, os, report);
 }
 
-fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport) {
+fn validate_canonical_path_overlaps(cfg: &Config, os: TargetOs, report: &mut ValidationReport) {
     let raw_meta = cfg.repository.meta_dir.trim();
     let raw_local = cfg.repository.local_repo.trim();
     let raw_cache = cfg.repository.cache_dir.trim();
+    let raw_pw = cfg.repository.password_file.trim();
+    let raw_state = cfg.repository.state_file.trim();
+    let raw_mount = cfg.cloud.mount_root.trim();
     let raw_target = cfg.cloud.target_repo.trim();
-
-    // Only canonicalize LOCAL paths — never touch CloudDrive2 FUSE paths (`cloud.mount_root`,
-    // `cloud.target_repo`) here; cloud path overlaps remain checked lexically in
-    // `validate_paths_and_storage`.
-    let canon_meta = canonicalize_best_effort(raw_meta);
-    let canon_local = canonicalize_best_effort(raw_local);
-    let canon_cache = canonicalize_best_effort(raw_cache);
+    let norm_mount = normalize_posix_path(raw_mount);
     let norm_target = normalize_posix_path(raw_target);
+
+    // Never canonicalize paths lexically under CloudDrive2 FUSE `cloud.mount_root` on the main thread
+    // (already reported as Error in `validate_paths_and_storage`).
+    let safe_canon = |raw: &str| -> String {
+        if raw.is_empty() {
+            return String::new();
+        }
+        if cfg.cloud.enabled && !raw_mount.is_empty() && path_under_for_os(raw, raw_mount, os) {
+            return normalize_posix_path(raw);
+        }
+        canonicalize_best_effort(raw)
+    };
+
+    let canon_meta = safe_canon(raw_meta);
+    let canon_local = safe_canon(raw_local);
+    let canon_cache = safe_canon(raw_cache);
+    let canon_pw = safe_canon(raw_pw);
+    let canon_state = safe_canon(raw_state);
 
     if !raw_meta.is_empty()
         && !raw_local.is_empty()
-        && !paths_overlap(raw_meta, raw_local)
-        && paths_overlap(&canon_meta, &canon_local)
+        && !paths_overlap_for_os(raw_meta, raw_local, os)
+        && paths_overlap_for_os(&canon_meta, &canon_local, os)
     {
         report.push_error(
             "repository.meta_dir",
@@ -1839,8 +2450,8 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
 
     if !raw_cache.is_empty() {
         if !raw_meta.is_empty()
-            && !paths_overlap(raw_cache, raw_meta)
-            && paths_overlap(&canon_cache, &canon_meta)
+            && !paths_overlap_for_os(raw_cache, raw_meta, os)
+            && paths_overlap_for_os(&canon_cache, &canon_meta, os)
         {
             report.push_error(
                 "repository.cache_dir",
@@ -1851,8 +2462,8 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
             );
         }
         if !raw_local.is_empty()
-            && !paths_overlap(raw_cache, raw_local)
-            && paths_overlap(&canon_cache, &canon_local)
+            && !paths_overlap_for_os(raw_cache, raw_local, os)
+            && paths_overlap_for_os(&canon_cache, &canon_local, os)
         {
             report.push_error(
                 "repository.cache_dir",
@@ -1864,17 +2475,79 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
         }
     }
 
-    // Check backup.include_paths against repo / cache / cloud target for symlink alias overlaps
+    // Check symlinked local paths against cloud.mount_root symmetrically (H10, L5) and password_file/state_file overlaps (C4, H8).
+    if cfg.cloud.enabled && !norm_mount.is_empty() {
+        for (field, raw_p, canon_p) in [
+            ("repository.local_repo", raw_local, canon_local.as_str()),
+            ("repository.meta_dir", raw_meta, canon_meta.as_str()),
+            ("repository.cache_dir", raw_cache, canon_cache.as_str()),
+            ("repository.password_file", raw_pw, canon_pw.as_str()),
+            ("repository.state_file", raw_state, canon_state.as_str()),
+        ] {
+            if !raw_p.is_empty()
+                && !paths_overlap_for_os(raw_p, raw_mount, os)
+                && paths_overlap_for_os(canon_p, &norm_mount, os)
+            {
+                report.push_error(
+                    field,
+                    format!(
+                        "canonicalized path '{canon_p}' overlaps with cloud.mount_root '{norm_mount}' via symlink (must stay strictly separate on local disk)"
+                    ),
+                    Some(format!("Move '{field}' to a local path outside 'cloud.mount_root'.")),
+                );
+            }
+        }
+    }
+
+    if !raw_pw.is_empty()
+        && !raw_state.is_empty()
+        && !paths_overlap_for_os(raw_state, raw_pw, os)
+        && paths_overlap_for_os(&canon_state, &canon_pw, os)
+    {
+        report.push_error(
+            "repository.state_file",
+            format!(
+                "canonicalized state_file '{canon_state}' overlaps with canonicalized password_file '{canon_pw}' via symlink"
+            ),
+            Some("Use a separate path for 'repository.state_file'.".to_string()),
+        );
+    }
+
+    for (field, raw_p, canon_p) in [
+        ("repository.password_file", raw_pw, canon_pw.as_str()),
+        ("repository.state_file", raw_state, canon_state.as_str()),
+    ] {
+        if raw_p.is_empty() {
+            continue;
+        }
+        for (target_field, raw_t, canon_t) in [
+            ("repository.meta_dir", raw_meta, canon_meta.as_str()),
+            ("repository.local_repo", raw_local, canon_local.as_str()),
+            ("repository.cache_dir", raw_cache, canon_cache.as_str()),
+        ] {
+            if !raw_t.is_empty()
+                && !paths_overlap_for_os(raw_p, raw_t, os)
+                && paths_overlap_for_os(canon_p, canon_t, os)
+            {
+                report.push_error(
+                    field,
+                    format!(
+                        "canonicalized path '{canon_p}' overlaps with canonicalized {target_field} '{canon_t}' via symlink"
+                    ),
+                    Some(format!("Move '{field}' outside '{target_field}'.")),
+                );
+            }
+        }
+    }
+
+    // Check backup.include_paths against repo / cache / cloud mount_root / cloud target for symlink alias overlaps
     // (which would bypass Restic's lexical `--exclude` rules and risk recursive backup loops).
     for (idx, inc) in cfg.backup.include_paths.iter().enumerate() {
         let raw_inc = inc.trim();
         if raw_inc.is_empty() {
             continue;
         }
-        if cfg.cloud.enabled
-            && !cfg.cloud.mount_root.trim().is_empty()
-            && path_is_same_or_under(raw_inc, &cfg.cloud.mount_root)
-        {
+        if cfg.cloud.enabled && !raw_mount.is_empty() && path_under_for_os(raw_inc, raw_mount, os) {
             // Never canonicalize paths under FUSE cloud mount_root on the main thread.
             continue;
         }
@@ -1882,6 +2555,11 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
         let check_targets = [
             ("repository.local_repo", raw_local, canon_local.as_str()),
             ("repository.cache_dir", raw_cache, canon_cache.as_str()),
+            (
+                "cloud.mount_root",
+                if cfg.cloud.enabled { raw_mount } else { "" },
+                norm_mount.as_str(),
+            ),
             (
                 "cloud.target_repo",
                 if cfg.cloud.enabled { raw_target } else { "" },
@@ -1892,14 +2570,14 @@ fn validate_canonical_path_overlaps(cfg: &Config, report: &mut ValidationReport)
             if raw_t.is_empty() {
                 continue;
             }
-            let inc_inside_target = path_is_same_or_under(&canon_inc, canon_t);
-            let symlink_alias_overlap =
-                !paths_overlap(raw_inc, raw_t) && paths_overlap(&canon_inc, canon_t);
+            let inc_inside_target = path_under_for_os(&canon_inc, canon_t, os);
+            let symlink_alias_overlap = !paths_overlap_for_os(raw_inc, raw_t, os)
+                && paths_overlap_for_os(&canon_inc, canon_t, os);
             if inc_inside_target || symlink_alias_overlap {
                 report.push_error(
                     format!("backup.include_paths[{idx}]"),
                     format!(
-                        "canonicalized include path '{canon_inc}' overlaps with {target_field} '{canon_t}' (risk of backing up repository/cache or bypassing excludes via symlink)"
+                        "canonicalized include path '{canon_inc}' overlaps with {target_field} '{canon_t}' (risk of backing up repository/cache/FUSE mount or bypassing excludes via symlink)"
                     ),
                     Some(format!(
                         "Use consistent canonical paths or move '{target_field}' outside 'backup.include_paths'."
@@ -1928,6 +2606,27 @@ pub fn is_valid_gomemlimit(s: &str) -> bool {
         }
     }
     parse_ascii_u64(s).is_some_and(|n| n >= 1)
+}
+
+/// Validates `--subset` syntax for `alpine-vault sync --verify-existing`:
+/// - `<1..=100>%` (e.g. `"10%"`)
+/// - `<N>/<M>` where `1 <= N <= M` (e.g. `"1/20"`)
+///
+/// Rejects byte-size specs (e.g. `"500M"`, `"2G"`) because `DataSample` only supports
+/// percentage and rotating bucket partitioning.
+pub fn is_valid_sync_subset(s: &str) -> bool {
+    if s.is_empty() || s != s.trim() {
+        return false;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        return parse_ascii_u64(pct).is_some_and(|n| (1..=100).contains(&n));
+    }
+    if let Some((n_str, m_str)) = s.split_once('/') {
+        if let (Some(n), Some(m)) = (parse_ascii_u64(n_str), parse_ascii_u64(m_str)) {
+            return n >= 1 && n <= m;
+        }
+    }
+    false
 }
 
 /// Validates Restic `--read-data-subset` syntax:
@@ -2044,6 +2743,7 @@ bandwidth_limit_kbps = 0                  # Fine-grained upload throttle in KiB/
 max_retries = 5
 retry_base_delay_secs = 10
 io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
+flush_timeout_secs = 0                    # Optional explicit FUSE flush/sync/close watchdog timeout in seconds (0 = auto-scaled, or >= io_timeout_secs)
 defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount to come online before failing (0 = fail immediately)
@@ -2059,6 +2759,8 @@ docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker s
 volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
+# Security: use 0600 credential files (~/.my.cnf, ~/.pgpass) instead of inline passwords in `command`
+# so secrets never appear in `/proc/<pid>/cmdline`, `ps`, or error logs.
 # [[quiesce.db_dumps]]
 # name = "mysql-all"
 # command = "mysqldump --all-databases --single-transaction"
@@ -2067,6 +2769,7 @@ volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar 
 
 [hooks]
 on_success_cmd = ""
+on_warning_cmd = ""                       # Optional hook for partial_success backups (defaults to on_success_cmd when empty)
 on_failure_cmd = ""
 timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
 "#;
@@ -2129,6 +2832,7 @@ bandwidth_limit_kbps = 0                  # Fine-grained upload throttle in KiB/
 max_retries = 5
 retry_base_delay_secs = 10
 io_timeout_secs = 60                      # Watchdog timeout for FUSE mount health probes & sync I/O (seconds)
+flush_timeout_secs = 0                    # Optional explicit FUSE flush/sync/close watchdog timeout in seconds (0 = auto-scaled, or >= io_timeout_secs)
 defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount after wake before failing (0 = fail immediately)
@@ -2144,6 +2848,8 @@ docker_stop_timeout_secs = 60             # Graceful timeout passed to `docker s
 volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar export (seconds; 0 = no timeout)
 
 # Optional logical database dumps (stored under meta_dir/db_dumps/):
+# Security: use 0600 credential files (~/.my.cnf, ~/.pgpass) instead of inline passwords in `command`
+# so secrets never appear in `ps` or error logs.
 # [[quiesce.db_dumps]]
 # name = "postgres-all"
 # command = "pg_dumpall -U postgres"
@@ -2152,6 +2858,7 @@ volume_export_timeout_secs = 1800         # Timeout for Docker named volume tar 
 
 [hooks]
 on_success_cmd = ""
+on_warning_cmd = ""                       # Optional hook for partial_success backups (defaults to on_success_cmd when empty)
 on_failure_cmd = ""
 timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
 "#;
@@ -3200,9 +3907,9 @@ on_failure_cmd = "curl -X POST https://example.com/hook?token=secret"
 
             std::fs::set_permissions(cfg_file.path(), std::fs::Permissions::from_mode(0o644))
                 .unwrap();
-            let (_, perm_warn_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
-            assert!(perm_warn_report.diagnostics.iter().any(|d| {
-                d.severity == Severity::Warn
+            let (_, perm_err_report) = load_and_validate(cfg_file.path(), TargetOs::Alpine);
+            assert!(perm_err_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Error
                     && d.field == "config_file"
                     && d.suggestion
                         .as_deref()
@@ -3264,7 +3971,7 @@ target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
         let bad_toml = r#"
 [backup]
 mode = "full-system"
-export_docker_volumes = "auto"
+export_docker_volumes = "always"
 extra_excludes = ["meta", "*.tar", "*.sql", "*.json", "*.bak"]
 
 [repository]
@@ -3288,7 +3995,7 @@ output_filename = "mysql-all.sql"
         for (idx, expected_substr) in [
             (0, "meta_dir"),
             (1, "vol.tar"),
-            (2, "mysql.sql"),
+            (2, "mysql-all.sql"),
             (3, "manifest.json"),
         ] {
             let field = format!("backup.extra_excludes[{idx}]");
@@ -3587,6 +4294,445 @@ target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
             }),
             "expected error rejecting include_paths under cloud.mount_root, got:\n{}",
             cloud_report.format_human()
+        );
+    }
+
+    #[test]
+    fn test_p0_p1_pipe_detection_helper_image_flush_timeout_and_docker_openrc_conflict() {
+        // 1. contains_shell_pipe distinguishes `|` from `||`, escaped `\|`, single-quoted `'|'`, and double-quoted `"|"`
+        assert!(contains_shell_pipe("mysqldump --all-databases | gzip"));
+        assert!(contains_shell_pipe("pg_dumpall |& zstd"));
+        assert!(contains_shell_pipe(
+            r#"pg_dump --exclude-table="tmp_.*|cache_.*" mydb | gzip"#
+        ));
+        assert!(!contains_shell_pipe("pg_dumpall || echo fallback"));
+        assert!(!contains_shell_pipe("grep 'a|b' /etc/hosts"));
+        assert!(!contains_shell_pipe(
+            r#"pg_dump --exclude-table="tmp_.*|cache_.*" mydb"#
+        ));
+        assert!(!contains_shell_pipe(r#"echo "a\"|b""#));
+        assert!(!contains_shell_pipe(r"echo a\|b"));
+
+        // 2. Leading '-' in docker_helper_image and invalid flush_timeout_secs < io_timeout_secs are ERRORs;
+        //    stopping OpenRC `docker` while export_docker_volumes != "never" is a WARN;
+        //    `||` in db_dumps does NOT trigger a false-positive pipefail WARN.
+        let bad_toml = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "always"
+docker_helper_image = "--privileged"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+io_timeout_secs = 60
+flush_timeout_secs = 30
+
+[quiesce]
+stop_openrc_services = ["nginx", "docker"]
+
+[[quiesce.db_dumps]]
+name = "fallback-or"
+command = "sqlite3 /srv/app.db .dump || sqlite3 /srv/app.db .dump"
+output_filename = "app.sql"
+
+[hooks]
+on_warning_cmd = "echo partial-warn"
+"#;
+        let (cfg, report) = parse_and_validate_str(bad_toml, TargetOs::Alpine, false);
+        let cfg = cfg.expect("should parse");
+        assert_eq!(cfg.hooks.on_warning_cmd, "echo partial-warn");
+        assert_eq!(cfg.cloud.flush_timeout_secs, 30);
+
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error && d.field == "backup.docker_helper_image"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error && d.field == "cloud.flush_timeout_secs"
+        }));
+        assert!(report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warn
+                && d.field == "quiesce.stop_openrc_services"
+                && d.message.contains("docker")
+        }));
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "quiesce.db_dumps[0].command"),
+            "logical OR `||` must not trigger false pipefail warning: {}",
+            report.format_human()
+        );
+
+        // 3. Valid flush_timeout_secs >= io_timeout_secs and export_docker_volumes = "never" pass cleanly
+        let ok_toml = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "never"
+docker_helper_image = "alpine:3.20"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+io_timeout_secs = 60
+flush_timeout_secs = 1800
+
+[quiesce]
+stop_openrc_services = ["docker"]
+"#;
+        let (_, ok_report) = parse_and_validate_str(ok_toml, TargetOs::Alpine, false);
+        assert!(
+            ok_report.is_ok(true),
+            "expected clean validation, got:\n{}",
+            ok_report.format_human()
+        );
+
+        // 4. Non-.sql db_dumps (`prod.dump`) must NOT false-positive when `extra_excludes = ["*.sql"]`,
+        //    while `*.dump` IS caught as conflicting with the configured dump artifact.
+        let non_sql_ok = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "never"
+extra_excludes = ["*.sql"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[[quiesce.db_dumps]]
+name = "pg-custom"
+command = "pg_dump -Fc mydb"
+output_filename = "prod.dump"
+"#;
+        let (_, non_sql_report) = parse_and_validate_str(non_sql_ok, TargetOs::Alpine, false);
+        assert!(
+            non_sql_report.is_ok(true),
+            "*.sql must not false-positive when db_dumps only writes prod.dump: {}",
+            non_sql_report.format_human()
+        );
+
+        let non_sql_bad = non_sql_ok.replace("*.sql", "*.dump");
+        let (_, non_sql_bad_report) = parse_and_validate_str(&non_sql_bad, TargetOs::Alpine, false);
+        assert!(non_sql_bad_report.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.field == "backup.extra_excludes[0]"
+                && d.message.contains("prod.dump")
+        }));
+    }
+
+    #[test]
+    fn test_audit_direct_cloud_zero_timeout_quoted_subshell_pipe_and_warning_hook() {
+        // 1. direct-cloud + quiesce.stop_* + restic_timeout_secs = 0 warns on repository.restic_timeout_secs
+        let dc_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+storage_mode = "direct-cloud"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+auto_prune = false
+restic_timeout_secs = 0
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+
+[quiesce]
+stop_docker_containers = ["postgres"]
+"#;
+        let (_, dc_report) = parse_and_validate_str(dc_toml, TargetOs::Alpine, false);
+        assert!(
+            dc_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Warn
+                    && d.field == "repository.restic_timeout_secs"
+                    && d.message.contains("direct-cloud")
+            }),
+            "expected direct-cloud zero-timeout warning with quiesced services, got:\n{}",
+            dc_report.format_human()
+        );
+
+        // 2. Quoted subshell pipe inside `docker exec pg sh -c 'pg_dumpall | gzip'` triggers pipefail warning
+        let subshell_pipe_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[[quiesce.db_dumps]]
+name = "pg-nested"
+command = "docker exec pg sh -c 'pg_dumpall -U postgres | gzip'"
+output_filename = "pg.sql.gz"
+"#;
+        let (_, sub_report) = parse_and_validate_str(subshell_pipe_toml, TargetOs::Alpine, false);
+        assert!(
+            sub_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Warn
+                    && d.field == "quiesce.db_dumps[0].command"
+                    && d.message.contains("pipefail")
+            }),
+            "quoted subshell pipeline must trigger pipefail warning, got:\n{}",
+            sub_report.format_human()
+        );
+
+        // Quoted pipe with explicit pipefail does NOT warn
+        let subshell_ok_toml = subshell_pipe_toml.replace(
+            "'pg_dumpall -U postgres | gzip'",
+            "'set -o pipefail; pg_dumpall -U postgres | gzip'",
+        );
+        let (_, sub_ok_report) = parse_and_validate_str(&subshell_ok_toml, TargetOs::Alpine, false);
+        assert!(
+            !sub_ok_report
+                .diagnostics
+                .iter()
+                .any(|d| d.field == "quiesce.db_dumps[0].command"),
+            "explicit pipefail inside subshell should not warn, got:\n{}",
+            sub_ok_report.format_human()
+        );
+
+        // 3. allow_partial_backup = true + on_success_cmd without on_warning_cmd warns on hooks.on_warning_cmd
+        let hook_toml = r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+allow_partial_backup = true
+
+[cloud]
+enabled = false
+
+[hooks]
+on_success_cmd = "echo backup ok"
+"#;
+        let (_, hook_report) = parse_and_validate_str(hook_toml, TargetOs::Alpine, false);
+        assert!(
+            hook_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Warn
+                    && d.field == "hooks.on_warning_cmd"
+                    && d.message.contains("partial_success")
+            }),
+            "expected warning when allow_partial_backup=true and on_success_cmd is set without on_warning_cmd, got:\n{}",
+            hook_report.format_human()
+        );
+
+        // 4. On Alpine full-system + export_docker_volumes = "auto" (no .tar export), `extra_excludes = ["*.tar"]`
+        //    must NOT be a hard Error (only a Warn), whereas on macOS or `export_docker_volumes = "always"` it IS Error.
+        let tar_auto_toml = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "auto"
+extra_excludes = ["*.tar"]
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+"#;
+        let (_, tar_auto_report) = parse_and_validate_str(tar_auto_toml, TargetOs::Alpine, false);
+        assert!(
+            !tar_auto_report.has_errors(),
+            "*.tar should not be a hard error on Alpine full-system + export_docker_volumes='auto':\n{}",
+            tar_auto_report.format_human()
+        );
+        assert!(
+            tar_auto_report.diagnostics.iter().any(|d| {
+                d.severity == Severity::Warn
+                    && d.field == "backup.extra_excludes[0]"
+                    && d.message.contains("vol.tar")
+            }),
+            "expected informational warning on Alpine full-system + auto:\n{}",
+            tar_auto_report.format_human()
+        );
+
+        // 5. C4: password_file / state_file overlapping meta_dir, local_repo, or cloud.mount_root are rejected
+        for (bad_pw, bad_state) in [
+            ("/var/backups/alpine-vault/meta/restic.key", ""),
+            ("/var/backups/alpine-vault/repo/restic.key", ""),
+            ("/mnt/clouddrive/restic.key", ""),
+            ("/etc/alpine-vault/restic.key", "/var/backups/alpine-vault/meta/last.json"),
+            ("/etc/alpine-vault/restic.key", "/var/backups/alpine-vault/repo/last.json"),
+            ("/etc/alpine-vault/restic.key", "/mnt/clouddrive/last.json"),
+        ] {
+            let c4_toml = format!(
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "{bad_pw}"
+state_file = "{bad_state}"
+
+[cloud]
+enabled = true
+mount_root = "/mnt/clouddrive"
+target_repo = "/mnt/clouddrive/BaiduNetdisk/repo"
+"#
+            );
+            let (_, c4_rep) = parse_and_validate_str(&c4_toml, TargetOs::Alpine, false);
+            assert!(
+                c4_rep.has_errors(),
+                "expected C4 overlap error for pw='{bad_pw}', state='{bad_state}', got:\n{}",
+                c4_rep.format_human()
+            );
+        }
+
+        // 6. M7: canonicalize_best_effort preserves `..` segments on nonexistent paths
+        let tmp = tempfile::tempdir().unwrap();
+        let nonexist_with_dotdot = format!(
+            "{}/nonexistent/../repo",
+            tmp.path().to_string_lossy().replace('\\', "/")
+        );
+        let resolved_dotdot = canonicalize_best_effort(&nonexist_with_dotdot);
+        let expected_repo = canonicalize_best_effort(
+            &tmp.path().join("repo").to_string_lossy().replace('\\', "/"),
+        );
+        assert_eq!(resolved_dotdot, expected_repo);
+
+        // 7. M12: load_and_validate rejects non-regular directory and validate_restore_password_file rejects >1MiB key
+        let (_, dir_rep) = load_and_validate(tmp.path(), TargetOs::Other);
+        assert!(dir_rep.has_errors());
+        let big_key = tmp.path().join("huge.key");
+        std::fs::write(&big_key, vec![b'a'; (MAX_PASSWORD_FILE_BYTES as usize) + 64]).unwrap();
+        assert!(
+            validate_restore_password_file(big_key.to_str().unwrap())
+                .unwrap_err()
+                .to_string()
+                .contains("maximum allowed size")
+        );
+
+        // 8. L6: Alpine full-system + export_docker_volumes = "auto" + stop_openrc_services = ["docker"]
+        //    produces zero warnings under --strict.
+        let docker_auto_ok = r#"
+[backup]
+mode = "full-system"
+export_docker_volumes = "auto"
+
+[repository]
+local_repo = "/var/backups/alpine-vault/repo"
+meta_dir = "/var/backups/alpine-vault/meta"
+password_file = "/etc/alpine-vault/restic.key"
+
+[cloud]
+enabled = false
+
+[quiesce]
+stop_openrc_services = ["docker"]
+"#;
+        let (_, l6_rep) = parse_and_validate_str(docker_auto_ok, TargetOs::Alpine, false);
+        assert!(
+            l6_rep.is_ok(true),
+            "Alpine full-system + auto + stop_openrc_services=['docker'] should pass --strict:\n{}",
+            l6_rep.format_human()
+        );
+
+        // 9. H8: state_file == password_file rejected; H9: macOS include_paths = ["/"] or ["/System"] rejected;
+        //    M12: macOS case-variant include_paths under cloud.mount_root rejected; M13: extra_excludes = ["docker", "Brewfile"] rejected
+        let h8_h9_toml = r#"
+[backup]
+mode = "directories"
+include_paths = ["/", "/System", "/Volumes/clouddrive/Docs"]
+extra_excludes = ["docker", "Brewfile"]
+
+[repository]
+local_repo = "/Users/alice/Backups/repo"
+meta_dir = "/Users/alice/Backups/meta"
+password_file = "/Users/alice/.config/alpine-vault/restic.key"
+state_file = "/Users/alice/.config/alpine-vault/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/Volumes/CloudDrive"
+target_repo = "/Volumes/CloudDrive/BaiduNetdisk/repo"
+"#;
+        let (_, mac_rep) = parse_and_validate_str(h8_h9_toml, TargetOs::MacOs, false);
+        for expected_field in [
+            "repository.state_file",
+            "backup.include_paths[0]",
+            "backup.include_paths[1]",
+            "backup.include_paths[2]",
+            "backup.extra_excludes[0]",
+            "backup.extra_excludes[1]",
+        ] {
+            assert!(
+                mac_rep
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error && d.field == expected_field),
+                "expected Error on {expected_field}, got:\n{}",
+                mac_rep.format_human()
+            );
+        }
+    }
+
+    #[test]
+    fn test_round6_macos_case_insensitive_overlap_checks_reject_mixed_case_collisions() {
+        let toml_str = r#"
+[backup]
+mode = "directories"
+include_paths = ["/Users/Alice/Documents"]
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "/Users/alice/backups/Meta"
+meta_dir = "/Users/Alice/Backups/meta"
+cache_dir = "/Users/ALICE/BACKUPS/META/cache"
+password_file = "/Users/alice/restic.key"
+
+[cloud]
+enabled = true
+mount_root = "/Volumes/CloudDrive"
+target_repo = "/Volumes/clouddrive/BaiduNetdisk/repo"
+"#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        let rep = validate_config(&cfg, TargetOs::MacOs, false);
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.field == "repository.meta_dir"),
+            "case-insensitive meta_dir vs local_repo collision must error on macOS:\n{}",
+            rep.format_human()
+        );
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.field == "repository.cache_dir"),
+            "case-insensitive cache_dir collision must error on macOS:\n{}",
+            rep.format_human()
+        );
+        // Mixed-case target_repo under mount_root is valid on macOS APFS
+        assert!(
+            !rep.diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.field == "cloud.target_repo"),
+            "mixed-case cloud.target_repo under cloud.mount_root should be valid on macOS:\n{}",
+            rep.format_human()
         );
     }
 }

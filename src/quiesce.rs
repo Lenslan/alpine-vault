@@ -351,16 +351,39 @@ fn parse_rc_status_started_services(stdout: &str) -> Vec<String> {
     started
 }
 
-fn query_openrc_started_services(runner: &dyn CommandRunner) -> Option<Vec<String>> {
+/// Returns `true` only for explicit OpenRC non-running status codes from `openrc-run.sh`
+/// (`3` stopped, `16` inactive, `32` crashed) when the service exists; rejects active/transitional
+/// codes (`0` started, `4` stopping, `8` starting), exit code `1` (e.g. permission denied or
+/// broken init script), and missing services so a database is never silently left running or mid-flush.
+fn is_openrc_safely_inactive_status(
+    status_code: i32,
+    stderr: &str,
+    init_script_missing: bool,
+) -> bool {
+    if init_script_missing || stderr.to_ascii_lowercase().contains("does not exist") {
+        return false;
+    }
+    matches!(status_code, 3 | 16 | 32)
+}
+
+fn query_openrc_started_services_inner(
+    runner: &dyn CommandRunner,
+    ignore_shutdown: bool,
+) -> Option<Vec<String>> {
     let cmd = CommandSpec::new("rc-status")
         .arg("--servicelist")
         .env("EINFO_COLOR", "NO")
-        .timeout_secs(15);
+        .timeout_secs(15)
+        .ignore_shutdown(ignore_shutdown);
     let out = runner.run(&cmd).ok()?;
     if !out.success() {
         return None;
     }
     Some(parse_rc_status_started_services(&out.stdout))
+}
+
+fn query_openrc_started_services(runner: &dyn CommandRunner) -> Option<Vec<String>> {
+    query_openrc_started_services_inner(runner, false)
 }
 
 /// Deduplicates entries while preserving their original order and skipping empty values.
@@ -420,6 +443,54 @@ fn parse_brew_services_entries(stdout: &str) -> HashMap<String, BrewServiceEntry
     entries
 }
 
+fn wait_for_brew_service_stopped(
+    runner: &dyn CommandRunner,
+    svc: &str,
+    timeout_secs: u64,
+) -> Result<()> {
+    // Honor full `timeout_secs` (never clamp to 60s) and ignore shutdown while waiting for an
+    // already-initiated `brew services stop` to finish flushing, preventing `ServiceGuard::drop`
+    // from racing `brew services start` while the DB is still mid-shutdown (H6).
+    let wait_secs = timeout_secs.max(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    let poll_interval = if cfg!(test) {
+        std::time::Duration::from_millis(5)
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    loop {
+        let check_cmd = CommandSpec::new("brew")
+            .args(["services", "list"])
+            .env("HOMEBREW_NO_COLOR", "1")
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .timeout_secs(timeout_secs)
+            .ignore_shutdown(true);
+        let out = runner
+            .run(&check_cmd)
+            .with_context(|| format!("failed to poll `brew services list` after stopping '{svc}'"))?;
+        if !out.success() {
+            bail!(
+                "`brew services list` failed while confirming '{svc}' stopped (exit {}): {}",
+                out.status_code,
+                out.stderr.trim()
+            );
+        }
+        let entries = parse_brew_services_entries(&out.stdout);
+        let still_active = entries
+            .get(svc)
+            .is_some_and(|e| e.status == "started" || e.status == "scheduled");
+        if !still_active {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "Homebrew service '{svc}' is still reported as active after `brew services stop` ({wait_secs}s timeout); refusing to snapshot while service may still be flushing data"
+            );
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
 /// Parses `brew services list` stdout into a map of `service_name -> status`.
 #[cfg(test)]
 fn parse_brew_services_list(stdout: &str) -> HashMap<String, String> {
@@ -456,6 +527,23 @@ impl<'a> ServiceGuard<'a> {
         os: TargetOs,
         state_file: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::quiesce_with_state_file_and_cleanup(runner, cfg, os, state_file, || {})
+    }
+
+    /// Same as [`Self::quiesce_with_state_file`], additionally invoking `on_rollback_before_restart`
+    /// if quiesce fails mid-way BEFORE `ServiceGuard::drop` restarts already-stopped services.
+    /// Allows callers to reclaim large temporary archives/dumps first to avoid an ENOSPC restart
+    /// deadlock (M2).
+    pub fn quiesce_with_state_file_and_cleanup<F>(
+        runner: &'a dyn CommandRunner,
+        cfg: &QuiesceConfig,
+        os: TargetOs,
+        state_file: Option<PathBuf>,
+        mut on_rollback_before_restart: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(),
+    {
         let timeout = cfg.command_timeout_secs;
         // Initialize guard FIRST so any mid-quiesce error automatically runs Drop
         // and restarts everything already stopped.
@@ -467,6 +555,8 @@ impl<'a> ServiceGuard<'a> {
             stopped_brew: Vec::new(),
             state_file,
         };
+
+        let quiesce_res: Result<()> = (|| {
 
         // 1. Docker containers
         let docker_stop_timeout = cfg.docker_stop_timeout_secs.to_string();
@@ -490,6 +580,9 @@ impl<'a> ServiceGuard<'a> {
                 );
             }
             if inspect_out.stdout.trim() == "true" {
+                if crate::lock::is_shutdown_requested() {
+                    bail!("quiesce interrupted by termination signal before stopping Docker container '{container}'");
+                }
                 // WAL pre-write BEFORE calling stop so SIGKILL/OOM/power-loss during the
                 // stop wait window already has the service recorded for crash recovery.
                 // If WAL persistence fails (e.g. ENOSPC), pop and fail fast BEFORE stopping.
@@ -503,11 +596,14 @@ impl<'a> ServiceGuard<'a> {
                     });
                 }
 
+                // Finish in-flight `docker stop` with ignore_shutdown(true) so SIGINT/SIGTERM mid-stop
+                // cannot race `ServiceGuard::drop` calling `docker start` on a still-shutting-down container (H6).
                 let stop_runner_timeout =
                     timeout.max(cfg.docker_stop_timeout_secs.saturating_add(30));
                 let stop = CommandSpec::new("docker")
                     .args(["stop", "-t", &docker_stop_timeout, &container])
-                    .timeout_secs(stop_runner_timeout);
+                    .timeout_secs(stop_runner_timeout)
+                    .ignore_shutdown(true);
                 let stop_out = runner.run(&stop).with_context(|| {
                     format!("failed to execute docker stop for container '{container}'")
                 })?;
@@ -517,6 +613,9 @@ impl<'a> ServiceGuard<'a> {
                         stop_out.status_code,
                         stop_out.stderr.trim()
                     );
+                }
+                if crate::lock::is_shutdown_requested() {
+                    bail!("quiesce interrupted by termination signal after stopping Docker container '{container}'");
                 }
             }
         }
@@ -536,7 +635,9 @@ impl<'a> ServiceGuard<'a> {
                     if before_started.is_empty() || guard.stopped_openrc.is_empty() {
                         return;
                     }
-                    if let Some(after_started) = query_openrc_started_services(runner) {
+                    // Always pass ignore_shutdown=true so SIGINT/SIGTERM mid-quiesce never drops
+                    // cascade-stopped OpenRC dependents from restart recovery (H7).
+                    if let Some(after_started) = query_openrc_started_services_inner(runner, true) {
                         let after_set: HashSet<String> = after_started.into_iter().collect();
                         let already: HashSet<String> =
                             guard.stopped_openrc.iter().cloned().collect();
@@ -585,14 +686,23 @@ impl<'a> ServiceGuard<'a> {
                             });
                         }
                     };
-                    // Exit 0 = started, Exit 16 = starting (treat as active so it does not finish
-                    // starting and write data mid-backup).
-                    if status_out.success() || status_out.status_code == 16 {
-                        if status_out.status_code == 16 {
+                    // OpenRC `openrc-run.sh` status exit codes:
+                    //   0  = started
+                    //   3  = stopped
+                    //   4  = stopping (mid-shutdown; refuse to snapshot while flushing)
+                    //   8  = starting (treat as active and stop so it cannot finish starting mid-backup)
+                    //   16 = inactive
+                    //   32 = crashed
+                    if status_out.success() || status_out.status_code == 8 {
+                        if status_out.status_code == 8 {
                             tracing::info!(
                                 service = %svc,
-                                "OpenRC service is currently starting (exit 16); treating as active and stopping"
+                                "OpenRC service is currently starting (exit 8); treating as active and stopping"
                             );
+                        }
+                        if crate::lock::is_shutdown_requested() {
+                            record_cascaded_openrc(&mut guard);
+                            bail!("quiesce interrupted by termination signal before stopping OpenRC service '{svc}'");
                         }
                         // WAL pre-write BEFORE calling stop; fail fast BEFORE stopping if WAL write fails.
                         guard.stopped_openrc.push(svc.clone());
@@ -608,7 +718,8 @@ impl<'a> ServiceGuard<'a> {
 
                         let stop = CommandSpec::new("rc-service")
                             .args([&svc, "stop"])
-                            .timeout_secs(timeout);
+                            .timeout_secs(timeout)
+                            .ignore_shutdown(true);
                         let stop_out = match runner.run(&stop) {
                             Ok(out) => out,
                             Err(err) => {
@@ -626,15 +737,22 @@ impl<'a> ServiceGuard<'a> {
                                 stop_out.stderr.trim()
                             );
                         }
+                        // Immediately detect and persist any cascade-stopped dependents to the WAL
+                        // after EACH service stop so SIGKILL/OOM during a subsequent stop never
+                        // loses track of dependents stopped by an earlier service.
+                        record_cascaded_openrc(&mut guard);
+                        if crate::lock::is_shutdown_requested() {
+                            bail!("quiesce interrupted by termination signal after stopping OpenRC service '{svc}'");
+                        }
                     } else {
-                        let stderr_lower = status_out.stderr.to_lowercase();
                         let init_dir = Path::new("/etc/init.d");
                         let missing_init_script =
                             init_dir.is_dir() && !init_dir.join(&svc).exists();
-                        let is_missing = stderr_lower.contains("does not exist")
-                            || missing_init_script
-                            || (status_out.status_code == 1 && !init_dir.is_dir());
-                        if is_missing {
+                        if !is_openrc_safely_inactive_status(
+                            status_out.status_code,
+                            &status_out.stderr,
+                            missing_init_script,
+                        ) {
                             record_cascaded_openrc(&mut guard);
                             bail!(
                                 "configured OpenRC service '{svc}' in quiesce.stop_openrc_services does not exist or status check failed (exit {}): {}",
@@ -647,14 +765,12 @@ impl<'a> ServiceGuard<'a> {
                                 service = %svc,
                                 status_code = status_out.status_code,
                                 stderr = %status_out.stderr.trim(),
-                                "OpenRC service is not running (e.g. crashed/inactive); skipping stop"
+                                "OpenRC service is not running (e.g. inactive/crashed); skipping stop"
                             );
                         }
-                        // OpenRC exit code 3 indicates the service exists and is stopped; skip cleanly.
+                        // OpenRC exit code 3 (stopped), 16 (inactive), or 32 (crashed) skips cleanly.
                     }
                 }
-
-                record_cascaded_openrc(&mut guard);
             }
         }
 
@@ -688,7 +804,7 @@ impl<'a> ServiceGuard<'a> {
                         );
                     }
                     match entries.get(&svc) {
-                        Some(entry) if entry.status == "started" => {
+                        Some(entry) if entry.status == "started" || entry.status == "scheduled" => {
                             if let Some(ref owner) = entry.user {
                                 let current_user = cached_current_user
                                     .get_or_insert_with(|| macos_current_username(runner))
@@ -710,6 +826,9 @@ impl<'a> ServiceGuard<'a> {
                                     }
                                 }
                             }
+                            if crate::lock::is_shutdown_requested() {
+                                bail!("quiesce interrupted by termination signal before stopping Homebrew service '{svc}'");
+                            }
                             // WAL pre-write BEFORE calling stop; fail fast BEFORE stopping if WAL write fails.
                             guard.stopped_brew.push(svc.clone());
                             if let Err(err) = guard.persist_state() {
@@ -724,7 +843,8 @@ impl<'a> ServiceGuard<'a> {
                             let stop = CommandSpec::new("brew")
                                 .args(["services", "stop", &svc])
                                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-                                .timeout_secs(timeout);
+                                .timeout_secs(timeout)
+                                .ignore_shutdown(true);
                             let stop_out = runner.run(&stop).with_context(|| {
                                 format!("failed to execute `brew services stop {svc}`")
                             })?;
@@ -735,6 +855,15 @@ impl<'a> ServiceGuard<'a> {
                                     stop_out.stderr.trim()
                                 );
                             }
+                            wait_for_brew_service_stopped(runner, &svc, timeout)?;
+                            if crate::lock::is_shutdown_requested() {
+                                bail!("quiesce interrupted by termination signal after stopping Homebrew service '{svc}'");
+                            }
+                        }
+                        Some(entry) if entry.status == "unknown" => {
+                            bail!(
+                                "Homebrew service '{svc}' reported status 'unknown' in `brew services list` (cannot confirm whether service is stopped; if running under a system LaunchDaemon without GUI domain access, switch to a user LaunchAgent)"
+                            );
                         }
                         Some(entry) => {
                             if entry.status == "error" {
@@ -754,6 +883,15 @@ impl<'a> ServiceGuard<'a> {
                     }
                 }
             }
+        }
+
+        Ok(())
+        })();
+
+        if let Err(err) = quiesce_res {
+            // M2: Free temporary disk space BEFORE `guard` drops and restarts already-stopped services.
+            on_rollback_before_restart();
+            return Err(err);
         }
 
         Ok(guard)
@@ -899,6 +1037,45 @@ fn validate_dump_filename(filename: &str) -> Result<&str> {
     Ok(trimmed)
 }
 
+fn build_db_dump_shell_spec(
+    runner: &dyn CommandRunner,
+    dump: &DbDumpConfig,
+    timeout_secs: u64,
+) -> Result<CommandSpec> {
+    if crate::config::contains_shell_pipe(&dump.command) {
+        if runner.which("bash") {
+            return Ok(CommandSpec::new("bash")
+                .args(["-o", "pipefail", "-ec", &dump.command])
+                .timeout_secs(timeout_secs));
+        }
+        let sh_supports_pipefail = runner
+            .run(
+                &CommandSpec::new("sh")
+                    .args(["-o", "pipefail", "-c", "true"])
+                    .timeout_secs(10),
+            )
+            .map(|o| o.success())
+            .unwrap_or(false);
+        if sh_supports_pipefail {
+            return Ok(CommandSpec::new("sh")
+                .args(["-o", "pipefail", "-ec", &dump.command])
+                .timeout_secs(timeout_secs));
+        }
+        if !dump.command.contains("pipefail") {
+            bail!(
+                "db dump '{}' uses a shell pipeline '|' without 'pipefail', and neither `bash` nor `sh -o pipefail` is available; \
+                 refusing to execute because upstream dump errors would silently produce truncated backups \
+                 (install bash or omit '| gzip' since Restic already compresses with Zstd)",
+                dump.name
+            );
+        }
+    }
+
+    Ok(CommandSpec::new("sh")
+        .args(["-ec", &dump.command])
+        .timeout_secs(timeout_secs))
+}
+
 /// Runs configured logical database dumps matching `timing` and streams each stdout
 /// directly to `out_dir/<output_filename>` via `CommandRunner::run_to_file`.
 pub fn run_db_dumps(
@@ -928,9 +1105,7 @@ pub fn run_db_dumps(
     for (dump, filename) in validated {
         let target = out_dir.join(filename);
         let tmp_target = out_dir.join(format!(".{filename}.tmp"));
-        let spec = CommandSpec::new("sh")
-            .args(["-ec", &dump.command])
-            .timeout_secs(timeout_secs);
+        let spec = build_db_dump_shell_spec(runner, dump, timeout_secs)?;
 
         let output = match runner.run_to_file(&spec, &tmp_target) {
             Ok(out) => out,
@@ -1071,11 +1246,12 @@ mod tests {
             }),
             "all quiesce and restore commands should carry expected timeouts"
         );
-        // All restart commands in Drop must ignore shutdown signals; stop/inspect commands must not.
+        // In-flight stop and restart commands both set ignore_shutdown(true) so SIGINT/SIGTERM
+        // cannot interrupt a mid-stop shutdown or abort service recovery; inspect/status probes do not.
         for c in &raw_calls {
-            let is_start = c.args.iter().any(|a| a == "start");
+            let is_start_or_stop = c.args.iter().any(|a| a == "start" || a == "stop");
             assert_eq!(
-                c.ignore_shutdown, is_start,
+                c.ignore_shutdown, is_start_or_stop,
                 "unexpected ignore_shutdown={} for {} {:?}",
                 c.ignore_shutdown, c.program, c.args
             );
@@ -1246,7 +1422,7 @@ mod tests {
 
         let raw_calls = mock.calls();
         let brew_calls: Vec<_> = raw_calls.iter().filter(|c| c.program == "brew").collect();
-        assert_eq!(brew_calls.len(), 5);
+        assert_eq!(brew_calls.len(), 7);
         for brew_call in &brew_calls {
             assert!(
                 brew_call
@@ -1273,7 +1449,9 @@ mod tests {
                 "brew services list",
                 "whoami",
                 "brew services stop postgresql@16",
+                "brew services list",
                 "brew services stop nginx",
+                "brew services list",
                 // Reverse restore: brew rev -> docker rev
                 "brew services start nginx",
                 "brew services start postgresql@16",
@@ -1503,6 +1681,7 @@ mod tests {
                 "brew services list",
                 "whoami",
                 "brew services stop postgresql@16",
+                "brew services list",
                 "brew services start postgresql@16",
             ]
         );
@@ -1592,6 +1771,7 @@ mod tests {
                 "brew services list",
                 "whoami",
                 "brew services stop postgresql@16",
+                "brew services list",
                 "id -u",
                 "brew services start postgresql@16",
             ]
@@ -1624,6 +1804,7 @@ mod tests {
                 "whoami",
                 "id -u",
                 "brew services stop nginx",
+                "brew services list",
                 "brew services start nginx",
             ]
         );
@@ -1880,7 +2061,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join("openrc-cascade.json");
 
-        // 1. OpenRC exit 16 (`starting`) is treated as active and stopped;
+        // 1. OpenRC exit 8 (`starting`) is treated as active and stopped;
         //    `rc-status --servicelist` before/after detects cascade-stopped `php-fpm83`,
         //    records it into guard & WAL, and restarts it in Drop.
         let mock = MockRunner::new();
@@ -1900,9 +2081,20 @@ mod tests {
         );
         mock.push_response(
             "rc-service redis status",
-            CommandOutput::err(16, " * status: starting\n"),
+            CommandOutput::err(8, " * status: starting\n"),
         );
-        // After stopping postgresql and redis, php-fpm83 was cascade-stopped by OpenRC.
+        // After stopping postgresql, php-fpm83 was cascade-stopped by OpenRC.
+        mock.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " acpid                                    [  started  ]\n\
+                 postgresql                               [  stopped  ]\n\
+                 php-fpm83                                [  stopped  ]\n\
+                 redis                                    [  starting ]\n\
+                 crond                                    [  stopped  ]\n",
+            ),
+        );
+        // After stopping redis, no additional services were cascade-stopped.
         mock.push_response(
             "rc-status --servicelist",
             CommandOutput::ok(
@@ -1944,6 +2136,7 @@ mod tests {
                 "rc-status --servicelist",
                 "rc-service postgresql status",
                 "rc-service postgresql stop",
+                "rc-status --servicelist",
                 "rc-service redis status",
                 "rc-service redis stop",
                 "rc-status --servicelist",
@@ -2000,6 +2193,7 @@ mod tests {
                 "brew services list",
                 "whoami",
                 "brew services stop redis",
+                "brew services list",
                 "id -u",
                 "brew services start redis",
             ]
@@ -2175,6 +2369,362 @@ redis         none
                 .iter()
                 .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("stop")),
             "docker stop must NOT be called when WAL pre-write fails"
+        );
+    }
+
+    #[test]
+    fn test_openrc_status_error_fails_loudly_and_cascaded_wal_persists_per_stop() {
+        use std::sync::{Arc, Mutex};
+
+        // 1. OpenRC status exit code 1 (permission denied / script error), 4 (stopping), and
+        //    8 (starting) MUST NOT be treated as safely inactive.
+        assert!(!is_openrc_safely_inactive_status(
+            1,
+            "rc-service: permission denied",
+            false
+        ));
+        assert!(!is_openrc_safely_inactive_status(4, " * status: stopping", false));
+        assert!(!is_openrc_safely_inactive_status(8, " * status: starting", false));
+        assert!(is_openrc_safely_inactive_status(3, " * status: stopped", false));
+        assert!(is_openrc_safely_inactive_status(16, " * status: inactive", false));
+        assert!(is_openrc_safely_inactive_status(32, " * status: crashed", false));
+        assert!(!is_openrc_safely_inactive_status(3, " * status: stopped", true));
+        let perm_mock = MockRunner::new();
+        perm_mock.push_response(
+            "rc-service postgresql status",
+            CommandOutput::err(1, "rc-service: permission denied"),
+        );
+        let perm_cfg = QuiesceConfig {
+            stop_openrc_services: vec!["postgresql".into()],
+            ..Default::default()
+        };
+        let err = ServiceGuard::quiesce(&perm_mock, &perm_cfg, TargetOs::Alpine)
+            .err()
+            .expect("OpenRC status exit 1 (permission denied) must fail instead of skipping stop")
+            .to_string();
+        assert!(
+            err.contains("postgresql") && err.contains("status check failed"),
+            "unexpected error: {err}"
+        );
+
+        // 1b. OpenRC exit 4 (stopping) fails safely instead of silently snapshotting mid-flush
+        let stopping_mock = MockRunner::new();
+        stopping_mock.push_response(
+            "rc-service postgresql status",
+            CommandOutput::err(4, " * status: stopping\n"),
+        );
+        assert!(ServiceGuard::quiesce(&stopping_mock, &perm_cfg, TargetOs::Alpine).is_err());
+
+        // 2. OpenRC exit 32 (crashed), exit 16 (inactive), and exit 3 (stopped) skip cleanly without error
+        let inactive_mock = MockRunner::new();
+        inactive_mock.push_response(
+            "rc-service crashed_svc status",
+            CommandOutput::err(32, " * status: crashed\n"),
+        );
+        inactive_mock.push_response(
+            "rc-service inactive_svc status",
+            CommandOutput::err(16, " * status: inactive\n"),
+        );
+        inactive_mock.push_response(
+            "rc-service stopped_svc status",
+            CommandOutput::err(3, " * status: stopped\n"),
+        );
+        let inactive_cfg = QuiesceConfig {
+            stop_openrc_services: vec![
+                "crashed_svc".into(),
+                "inactive_svc".into(),
+                "stopped_svc".into(),
+            ],
+            ..Default::default()
+        };
+        let guard = ServiceGuard::quiesce(&inactive_mock, &inactive_cfg, TargetOs::Alpine)
+            .expect("exit 32 (crashed), exit 16 (inactive), and exit 3 (stopped) should skip cleanly");
+        assert!(guard.stopped_openrc().is_empty());
+        drop(guard);
+
+        // 3. Cascaded OpenRC service (`php-fpm83`) MUST be written to WAL right after
+        //    `rc-service postgresql stop`, BEFORE `rc-service redis stop` executes!
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("openrc-per-stop-wal.json");
+        let observed_wal_before_redis_stop: Arc<Mutex<Option<QuiescedState>>> =
+            Arc::new(Mutex::new(None));
+
+        struct PerStopWalObserver {
+            inner: MockRunner,
+            state_file: PathBuf,
+            observed: Arc<Mutex<Option<QuiescedState>>>,
+        }
+        impl CommandRunner for PerStopWalObserver {
+            fn run(&self, spec: &CommandSpec) -> Result<CommandOutput> {
+                if spec.program == "rc-service" && spec.args == ["redis", "stop"] {
+                    if let Ok(raw) = std::fs::read_to_string(&self.state_file) {
+                        if let Ok(st) = serde_json::from_str::<QuiescedState>(&raw) {
+                            *self.observed.lock().unwrap() = Some(st);
+                        }
+                    }
+                }
+                self.inner.run(spec)
+            }
+        }
+
+        let inner = MockRunner::new();
+        inner.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " postgresql [ started ]\n php-fpm83 [ started ]\n redis [ started ]\n",
+            ),
+        );
+        inner.push_response(
+            "rc-service postgresql status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        // After postgresql stops, php-fpm83 was cascade-stopped
+        inner.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " postgresql [ stopped ]\n php-fpm83 [ stopped ]\n redis [ started ]\n",
+            ),
+        );
+        inner.push_response(
+            "rc-service redis status",
+            CommandOutput::ok(" * status: started\n"),
+        );
+        inner.push_response(
+            "rc-status --servicelist",
+            CommandOutput::ok(
+                " postgresql [ stopped ]\n php-fpm83 [ stopped ]\n redis [ stopped ]\n",
+            ),
+        );
+
+        let observer = PerStopWalObserver {
+            inner,
+            state_file: state_file.clone(),
+            observed: Arc::clone(&observed_wal_before_redis_stop),
+        };
+        let cfg = QuiesceConfig {
+            stop_openrc_services: vec!["postgresql".into(), "redis".into()],
+            ..Default::default()
+        };
+        let _guard = ServiceGuard::quiesce_with_state_file(
+            &observer,
+            &cfg,
+            TargetOs::Alpine,
+            Some(state_file),
+        )
+        .expect("quiesce should succeed");
+
+        let wal_snap = observed_wal_before_redis_stop
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("WAL should exist before redis stop");
+        assert!(
+            wal_snap.stopped_openrc.contains(&"php-fpm83".to_string()),
+            "cascade-stopped php-fpm83 must already be in WAL BEFORE redis stop runs: {:?}",
+            wal_snap.stopped_openrc
+        );
+    }
+
+    #[test]
+    fn test_run_db_dumps_enforces_pipefail_on_shell_pipelines() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("db_dumps");
+        let pipe_dump = vec![DbDumpConfig {
+            name: "pg-pipe".into(),
+            command: "pg_dumpall -U postgres | zstd".into(),
+            output_filename: "pg.sql.zst".into(),
+            when: DumpTiming::BeforeStop,
+        }];
+
+        // 1. When `bash` is available -> uses `bash -o pipefail -ec <cmd>`
+        let mock_bash = MockRunner::new();
+        mock_bash.allow_bin("bash");
+        mock_bash.push_response(
+            "bash -o pipefail -ec pg_dumpall -U postgres | zstd",
+            CommandOutput::ok("compressed-sql-payload"),
+        );
+        let created = run_db_dumps(&mock_bash, &pipe_dump, DumpTiming::BeforeStop, &out_dir, 90)
+            .expect("bash pipefail dump should succeed");
+        assert_eq!(created, vec!["pg.sql.zst".to_string()]);
+        let bash_calls = mock_bash.calls();
+        assert_eq!(bash_calls.len(), 1);
+        assert_eq!(bash_calls[0].program, "bash");
+        assert_eq!(
+            bash_calls[0].args,
+            vec!["-o", "pipefail", "-ec", "pg_dumpall -U postgres | zstd"]
+        );
+
+        // 2. When `bash` is NOT available, probes `sh -o pipefail -c true` and uses `sh -o pipefail -ec <cmd>`
+        let mock_sh_pf = MockRunner::new();
+        mock_sh_pf.allow_bin("sh");
+        mock_sh_pf.push_response("sh -o pipefail -c true", CommandOutput::ok(""));
+        mock_sh_pf.push_response(
+            "sh -o pipefail -ec pg_dumpall -U postgres | zstd",
+            CommandOutput::ok("compressed-sql-payload-2"),
+        );
+        run_db_dumps(&mock_sh_pf, &pipe_dump, DumpTiming::BeforeStop, &out_dir, 90)
+            .expect("sh -o pipefail dump should succeed");
+        let sh_calls = mock_sh_pf.calls();
+        assert_eq!(sh_calls.len(), 2);
+        assert_eq!(sh_calls[0].args, vec!["-o", "pipefail", "-c", "true"]);
+        assert_eq!(
+            sh_calls[1].args,
+            vec!["-o", "pipefail", "-ec", "pg_dumpall -U postgres | zstd"]
+        );
+
+        // 3. When neither `bash` nor `sh -o pipefail` is available -> refuses to run piped dump
+        let mock_no_pf = MockRunner::new();
+        mock_no_pf.allow_bin("sh");
+        mock_no_pf.push_response(
+            "sh -o pipefail -c true",
+            CommandOutput::err(2, "sh: illegal option -o pipefail"),
+        );
+        let err = run_db_dumps(&mock_no_pf, &pipe_dump, DumpTiming::BeforeStop, &out_dir, 90)
+            .expect_err("piped dump without pipefail support must fail")
+            .to_string();
+        assert!(err.contains("pipefail"), "unexpected error: {err}");
+
+        // 4. Logical OR (`||`) is NOT a pipeline -> uses plain `sh -ec` without probing pipefail
+        let or_dump = vec![DbDumpConfig {
+            name: "sqlite-or".into(),
+            command: "sqlite3 a.db .dump || sqlite3 b.db .dump".into(),
+            output_filename: "or.sql".into(),
+            when: DumpTiming::BeforeStop,
+        }];
+        let mock_or = MockRunner::new();
+        mock_or.allow_bin("sh");
+        mock_or.push_response(
+            "sh -ec sqlite3 a.db .dump || sqlite3 b.db .dump",
+            CommandOutput::ok("BEGIN TRANSACTION;\n"),
+        );
+        run_db_dumps(&mock_or, &or_dump, DumpTiming::BeforeStop, &out_dir, 90)
+            .expect("logical OR command should run with sh -ec");
+        assert_eq!(mock_or.calls().len(), 1);
+        assert_eq!(mock_or.calls()[0].program, "sh");
+        assert_eq!(mock_or.calls()[0].args[0], "-ec");
+    }
+
+    #[test]
+    fn test_brew_services_stop_waits_for_exit_and_rejects_unknown_status() {
+        // 1. After `brew services stop postgresql@16`, polls `brew services list` until no longer `started`
+        let mock = MockRunner::new();
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 started alice ~/Library/LaunchAgents/pg.plist\n",
+            ),
+        );
+        mock.push_response("whoami", CommandOutput::ok("alice\n"));
+        // First post-stop poll: still shutting down (`started`)
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 started alice ~/Library/LaunchAgents/pg.plist\n",
+            ),
+        );
+        // Second post-stop poll: stopped (`none`)
+        mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 none\n",
+            ),
+        );
+
+        let cfg = QuiesceConfig {
+            stop_brew_services: vec!["postgresql@16".into()],
+            ..Default::default()
+        };
+        {
+            let guard = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
+                .expect("should wait until postgresql@16 finishes stopping");
+            assert_eq!(guard.stopped_brew(), &["postgresql@16"]);
+        }
+        let list_calls = mock
+            .calls()
+            .into_iter()
+            .filter(|c| c.program == "brew" && c.args == ["services", "list"])
+            .count();
+        assert_eq!(
+            list_calls, 3,
+            "expected initial list + 2 post-stop polls until stopped, got {list_calls}"
+        );
+
+        // 2. `status == "unknown"` must fail loudly instead of silently skipping stop
+        let unknown_mock = MockRunner::new();
+        unknown_mock.push_response(
+            "brew services list",
+            CommandOutput::ok(
+                "Name          Status  User  File\n\
+                 postgresql@16 unknown alice ~/Library/LaunchAgents/pg.plist\n",
+            ),
+        );
+        let err = ServiceGuard::quiesce(&unknown_mock, &cfg, TargetOs::MacOs)
+            .err()
+            .expect("brew service with 'unknown' status must fail loudly")
+            .to_string();
+        assert!(
+            err.contains("unknown") && err.contains("postgresql@16"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_round5_quiesce_runs_pre_rollback_cleanup_before_restarting_stopped_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_archive = dir.path().join("huge.tar");
+        std::fs::write(&temp_archive, b"archive-bytes").unwrap();
+
+        let mock = MockRunner::new();
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} db1",
+            CommandOutput::ok("true\n"),
+        );
+        mock.push_response("docker stop -t 30 db1", CommandOutput::ok("db1\n"));
+        mock.push_response(
+            "docker inspect -f {{.State.Running}} db2",
+            CommandOutput::err(1, "Error: No such object: db2"),
+        );
+
+        let cfg = QuiesceConfig {
+            stop_docker_containers: vec!["db1".into(), "db2".into()],
+            ..Default::default()
+        };
+        let archive_clone = temp_archive.clone();
+        let saw_cleanup_before_start = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_c = std::sync::Arc::clone(&saw_cleanup_before_start);
+        let mock_ref = &mock;
+        let err = ServiceGuard::quiesce_with_state_file_and_cleanup(
+            mock_ref,
+            &cfg,
+            TargetOs::Other,
+            None,
+            move || {
+                // At cleanup time, `docker start db1` must NOT have been invoked yet!
+                let started_already = mock_ref
+                    .calls()
+                    .iter()
+                    .any(|c| c.program == "docker" && c.args.first().map(String::as_str) == Some("start"));
+                assert!(
+                    !started_already,
+                    "pre-rollback cleanup must execute BEFORE ServiceGuard restarts stopped services"
+                );
+                let _ = std::fs::remove_file(&archive_clone);
+                saw_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .err()
+        .expect("missing db2 must fail quiesce");
+        assert!(err.to_string().contains("db2"));
+        assert!(saw_cleanup_before_start.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!temp_archive.exists(), "temporary archive must be cleaned before restart");
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| c.program == "docker" && c.args == ["start", "db1"]),
+            "db1 must still be restarted after pre-rollback cleanup"
         );
     }
 }

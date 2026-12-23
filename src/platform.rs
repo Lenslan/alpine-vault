@@ -75,6 +75,8 @@ impl TargetOs {
                 "**/Library/Developer/Xcode/DerivedData".to_string(),
                 "**/Library/Developer/CoreSimulator".to_string(),
                 "/Volumes".to_string(),
+                "/dev".to_string(),
+                "/System/Volumes/Data".to_string(),
                 "/private/tmp".to_string(),
                 "/private/var/vm".to_string(),
             ],
@@ -587,9 +589,12 @@ pub fn discover_local_linux_mounts_from_mountinfo_with_docker_root(
             continue;
         }
 
-        // Skip internal Docker runtime mounts under `{docker_root}/...` while keeping
-        // `{docker_root}` itself if it is a dedicated partition.
-        if mp.starts_with(&docker_prefix) {
+        // H2: Skip internal Docker runtime mounts under `{docker_root}/...` (e.g. `overlay2`,
+        // `containers`, `netns`) while keeping BOTH `{docker_root}` itself AND an exact dedicated
+        // `{docker_root}/volumes` partition so Alpine `full-system` backups under
+        // `--one-file-system` never silently omit Docker named volume data.
+        let docker_volumes_mp = format!("{docker_prefix}volumes");
+        if mp.starts_with(&docker_prefix) && mp != docker_volumes_mp {
             continue;
         }
 
@@ -902,5 +907,21 @@ cgroup2 /sys/fs/cgroup cgroup2 rw 0 0
                 "/var".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn test_round6_mountinfo_keeps_dedicated_docker_volumes_partition_while_skipping_runtime_submounts() {
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw
+23 22 8:17 / /var/lib/docker/volumes rw,relatime - ext4 /dev/sdb1 rw
+24 22 0:45 / /var/lib/docker/overlay2/abc/merged rw,relatime - overlay overlay rw
+25 22 8:18 / /var/lib/docker/containers/xyz/mounts rw,relatime - ext4 /dev/sdc1 rw
+";
+        let discovered = discover_local_linux_mounts_from_mountinfo_with_docker_root(
+            mountinfo,
+            &[],
+            "/var/lib/docker",
+        );
+        assert_eq!(discovered, vec!["/var/lib/docker/volumes".to_string()]);
     }
 }

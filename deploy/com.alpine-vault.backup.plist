@@ -18,14 +18,17 @@
     2. Headless Mac mini servers (LaunchDaemon vs `brew services` GUI domain): a user LaunchAgent only
        fires while a GUI session is logged in. For headless Mac mini servers without auto-login, install
        this plist into /Library/LaunchDaemons/com.alpine-vault.backup.plist with
-       <key>UserName</key><string>YOUR_USERNAME</string> and bootstrap it via
+       <key>UserName</key><string>YOUR_USERNAME</string>, add
+       <key>HOME</key><string>/Users/YOUR_USERNAME</string> inside EnvironmentVariables (otherwise
+       launchd leaves HOME unset or pointing to /var/root, breaking Docker contexts & Restic cache),
+       and bootstrap it via
        `sudo launchctl bootstrap system /Library/LaunchDaemons/com.alpine-vault.backup.plist`.
        Caveat: `brew services` normally manages user-domain services inside `gui/$(id -u)` which are
        unreachable from a system `LaunchDaemon` when no GUI session is active; if you rely on
        `quiesce.stop_brew_services` for user-domain Homebrew services, keep using a `LaunchAgent`
        (or run headless server daemons as system LaunchDaemons / Docker containers instead).
-    3. Sleep & CloudDrive2 reconnect: alpine-vault spawns `/usr/bin/caffeinate -i -w <pid>`
-       internally during backups to prevent idle sleep (note: closing a MacBook lid on battery
+    3. Sleep & CloudDrive2 reconnect: alpine-vault spawns `/usr/bin/caffeinate -is -w <pid>`
+       internally during backups to prevent idle/AC sleep (note: closing a MacBook lid on battery
        still sleeps the system). If the Mac wakes right at backup time before CloudDrive2 reconnects,
        local-mirror mode still completes the local snapshot safely and you can push later via
        `alpine-vault sync` (which automatically updates last-run.json).
@@ -48,10 +51,13 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:/Users/YOUR_USERNAME/.orbstack/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:/Users/YOUR_USERNAME/.orbstack/bin:/Users/YOUR_USERNAME/.rd/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HOMEBREW_NO_AUTO_UPDATE</key>
         <string>1</string>
     </dict>
+
+    <key>Umask</key>
+    <integer>63</integer>
 
     <key>StartCalendarInterval</key>
     <dict>
