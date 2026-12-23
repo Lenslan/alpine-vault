@@ -61,7 +61,7 @@ fn is_swap_fs(fstype: &str) -> bool {
 fn is_real_disk_fs(fstype: &str) -> bool {
     matches!(
         fstype.to_ascii_lowercase().as_str(),
-        "ext4" | "ext3" | "ext2" | "xfs" | "btrfs" | "vfat" | "fat32" | "f2fs"
+        "ext4" | "ext3" | "ext2" | "xfs" | "btrfs" | "vfat" | "fat32" | "f2fs" | "auto"
     )
 }
 
@@ -119,15 +119,47 @@ fn token_spans(line: &str, max_tokens: usize) -> Vec<(usize, usize)> {
 }
 
 /// Rewrites `/etc/fstab` block device specs to `UUID=<new>` for all mountpoints present in
-/// `mount_uuids` and consumes active swap UUIDs from `swap_uuids` sequentially for each block-device
-/// `swap` entry, synchronizes the 3rd (`fstype`) column (and resets column 4 mount options to
-/// safe defaults) when `mount_fstypes` reports a different filesystem type on the restored target,
-/// and optionally comments out unmatched real disk / swap block-device lines when
-/// `comment_unmatched == true`, preserving blank lines, comments, and column formatting verbatim.
+/// `mount_uuids`, consumes active swap UUIDs from `swap_uuids` sequentially, synchronizes column 3
+/// (`fstype`), and preserves/injects active Btrfs `subvol=<name>` mount options from `mount_subvols` (C2).
 pub fn rewrite_fstab_with_swaps(
     original_fstab: &str,
     mount_uuids: &HashMap<String, String>,
     mount_fstypes: &HashMap<String, String>,
+    swap_uuids: &[String],
+    comment_unmatched: bool,
+) -> (String, Vec<String>) {
+    rewrite_fstab_with_swaps_and_subvols(
+        original_fstab,
+        mount_uuids,
+        mount_fstypes,
+        &HashMap::new(),
+        swap_uuids,
+        comment_unmatched,
+    )
+}
+
+fn upsert_btrfs_subvol_opt(opts: &str, subvol: &str) -> String {
+    let mut kept: Vec<&str> = opts
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| {
+            !tok.is_empty() && !tok.starts_with("subvol=") && !tok.starts_with("subvolid=")
+        })
+        .collect();
+    if kept.is_empty() {
+        kept.push("defaults");
+    }
+    let mut out = kept.join(",");
+    out.push_str(",subvol=");
+    out.push_str(subvol);
+    out
+}
+
+pub fn rewrite_fstab_with_swaps_and_subvols(
+    original_fstab: &str,
+    mount_uuids: &HashMap<String, String>,
+    mount_fstypes: &HashMap<String, String>,
+    mount_subvols: &HashMap<String, String>,
     swap_uuids: &[String],
     comment_unmatched: bool,
 ) -> (String, Vec<String>) {
@@ -182,6 +214,15 @@ pub fn rewrite_fstab_with_swaps(
 
         let new_fstype =
             matched_fstype.filter(|&fs| spans.len() >= 3 && !fs.eq_ignore_ascii_case(fstype));
+        let effective_fstype = new_fstype.unwrap_or(fstype);
+        let active_btrfs_subvol = if effective_fstype.eq_ignore_ascii_case("btrfs") {
+            mount_subvols
+                .get(&norm_mp)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && *s != "/")
+        } else {
+            None
+        };
 
         if is_virtual_pseudo_fs(fstype) && matched_uuid.is_none() && new_fstype.is_none() {
             output.push_str(raw_line);
@@ -206,16 +247,31 @@ pub fn rewrite_fstab_with_swaps(
                 if spans.len() >= 4 {
                     let old_opts = &line[spans[3].0..spans[3].1];
                     let safe_opts = if new_fs.eq_ignore_ascii_case("vfat") {
-                        "defaults"
+                        "defaults".to_string()
+                    } else if let Some(subvol) = active_btrfs_subvol {
+                        format!("defaults,relatime,subvol={subvol}")
                     } else {
-                        "defaults,relatime"
+                        "defaults,relatime".to_string()
                     };
                     output.push_str(&line[cursor..spans[3].0]);
-                    output.push_str(safe_opts);
+                    output.push_str(&safe_opts);
                     cursor = spans[3].1;
                     notes.push(format!(
                         "reset {norm_mp} mount options ({old_opts} -> {safe_opts}) after fstype change ({fstype} -> {new_fs}); review advanced options (e.g. btrfs subvol=) manually"
                     ));
+                }
+            } else if let Some(subvol) = active_btrfs_subvol {
+                if spans.len() >= 4 {
+                    let old_opts = &line[spans[3].0..spans[3].1];
+                    let updated_opts = upsert_btrfs_subvol_opt(old_opts, subvol);
+                    if updated_opts != old_opts {
+                        output.push_str(&line[cursor..spans[3].0]);
+                        output.push_str(&updated_opts);
+                        cursor = spans[3].1;
+                        notes.push(format!(
+                            "updated {norm_mp} btrfs mount options ({old_opts} -> {updated_opts})"
+                        ));
+                    }
                 }
             }
             output.push_str(&line[cursor..]);
@@ -945,16 +1001,26 @@ fn replace_key_device_spec_tokens_in_line(
         }
 
         let rest = &line[val_start..];
-        let val_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
-            .map(|off| val_start + off)
-            .unwrap_or(line.len());
-        let val = &line[val_start..val_end];
+        let quote_char = rest.chars().next().filter(|&c| c == '"' || c == '\'');
+        let inner_start = val_start + quote_char.map_or(0, char::len_utf8);
+        let inner_rest = &line[inner_start..];
+        let val_end = if let Some(q) = quote_char {
+            inner_rest
+                .find(|c: char| c == q || c.is_whitespace())
+                .map(|off| inner_start + off)
+                .unwrap_or(line.len())
+        } else {
+            inner_rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .map(|off| inner_start + off)
+                .unwrap_or(line.len())
+        };
+        let val = &line[inner_start..val_end];
 
         if !val.is_empty() && is_block_device_spec(val) {
             found = true;
             if let Some(replacement) = new_uuid {
-                rewritten.push_str(&line[cursor..val_start]);
+                rewritten.push_str(&line[cursor..inner_start]);
                 rewritten.push_str("UUID=");
                 rewritten.push_str(replacement);
                 cursor = val_end;
@@ -1119,6 +1185,14 @@ pub fn parse_busybox_blkid_uuid_for_device(output: &str, target_dev: &str) -> Op
         .then(|| fs::canonicalize(target_dev).ok())
         .flatten()
         .map(|p| path_for_mount_match(&p));
+    #[cfg(unix)]
+    let target_block_rdev: Option<u64> = {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        fs::metadata(target_dev)
+            .ok()
+            .filter(|m| m.file_type().is_block_device() && m.rdev() != 0)
+            .map(|m| m.rdev())
+    };
 
     let mut saw_prefixed_line = false;
     let mut bare_fallback: Option<String> = None;
@@ -1133,7 +1207,8 @@ pub fn parse_busybox_blkid_uuid_for_device(output: &str, target_dev: &str) -> Op
             if dev_col.starts_with('/') && !dev_col.contains(char::is_whitespace) {
                 saw_prefixed_line = true;
                 let norm_col = normalize_posix_path(dev_col);
-                let matches_target = norm_col == norm_target
+                #[allow(unused_mut)]
+                let mut matches_target = norm_col == norm_target
                     || canon_target.as_deref() == Some(norm_col.as_str())
                     || (Path::new(dev_col).exists()
                         && fs::canonicalize(dev_col)
@@ -1142,6 +1217,19 @@ pub fn parse_busybox_blkid_uuid_for_device(output: &str, target_dev: &str) -> Op
                             .is_some_and(|c| {
                                 c == norm_target || canon_target.as_deref() == Some(c.as_str())
                             }));
+                // C13: On Alpine Live ISO with `mdev`, `/dev/mapper/vg0-root` is often a real
+                // block device node (not a symlink to `/dev/dm-0`), so compare `st_rdev` too.
+                #[cfg(unix)]
+                if !matches_target {
+                    if let Some(trdev) = target_block_rdev {
+                        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                        if fs::metadata(dev_col).ok().is_some_and(|m| {
+                            m.file_type().is_block_device() && m.rdev() == trdev
+                        }) {
+                            matches_target = true;
+                        }
+                    }
+                }
                 if matches_target {
                     if let Some(uuid) = extract_uuid_from_blkid_line(rest) {
                         return Some(uuid);
@@ -1422,6 +1510,18 @@ fn resolve_physical_parent_disks(dev: &str) -> Vec<String> {
             if !from_slaves.is_empty() {
                 return from_slaves;
             }
+        }
+    }
+    // C1: Whole-disk unpartitioned block devices (e.g. `/dev/vda`, `/dev/sda` formatted directly)
+    // have no partition suffix and no `/sys/block/*/slaves`; return the disk itself rather than
+    // empty so `--boot-disk` ownership verification is never silently skipped.
+    if let Some(base) = resolved.strip_prefix("/dev/") {
+        if !base.is_empty()
+            && !base.contains('/')
+            && !base.starts_with("dm-")
+            && !base.starts_with("md")
+        {
+            return vec![resolved];
         }
     }
     Vec::new()
@@ -1989,15 +2089,34 @@ fn resolve_and_load_system_info_with_tag(
         }
     }
 
-    // 4. Single multi-pattern `restic find` for manifest.json + system.json (L3), iterating ALL
-    //    candidate intersection directories if an unrelated project dir happens to contain both files.
-    let mut found_paths = Vec::new();
-    match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
-        Ok(matches) => found_paths.extend(matches),
+    // 4. Prefer `restic find` on `system.json` first (far rarer than `manifest.json`, which
+    //    appears in every PWA/Node/Chrome directory and can overflow the 16 MiB JSON cap — C14),
+    //    falling back to multi-pattern `manifest.json` + `system.json`.
+    let mut find_candidates: Vec<String> = Vec::new();
+    match repo.find_paths_multi(snapshot, &["system.json"]) {
+        Ok(matches) => {
+            for p in &matches {
+                let norm = normalize_posix_path(p);
+                if let Some(dir) = norm.strip_suffix("/system.json") {
+                    if !dir.is_empty() && !find_candidates.iter().any(|d| d == dir) {
+                        find_candidates.push(dir.to_string());
+                    }
+                }
+            }
+        }
         Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
         Err(_) => {}
     }
-    for candidate in find_all_meta_dirs_with_markers(&found_paths) {
+    if find_candidates.is_empty() {
+        let mut found_paths = Vec::new();
+        match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
+            Ok(matches) => found_paths.extend(matches),
+            Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+        find_candidates = find_all_meta_dirs_with_markers(&found_paths);
+    }
+    for candidate in find_candidates {
         let norm = normalize_posix_path(&candidate);
         if tried.insert(norm.clone()) {
             if let Some(found) = try_restore_and_load_system_info(repo, snapshot, &norm, staging)? {
@@ -2128,10 +2247,193 @@ fn parse_proc_mounts_fstypes_under(proc_mounts: &str, target_root: &str) -> Hash
     map
 }
 
+/// Extracts a non-root Btrfs subvolume name from a `findmnt -no SOURCE` bracket suffix
+/// (e.g. `"/dev/sda2[/@]"` -> `Some("@")`, `"/dev/sda2[/@home]"` -> `Some("@home")`).
+fn extract_findmnt_btrfs_subvol(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if !trimmed.ends_with(']') {
+        return None;
+    }
+    let idx = trimmed.rfind('[')?;
+    let inner = trimmed[idx + 1..trimmed.len() - 1].trim();
+    let cleaned = inner.trim_start_matches('/');
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Parses active Btrfs `subvol=<val>` mount options under `target_root` from `/proc/mounts`.
+fn parse_proc_mounts_btrfs_subvols_under(
+    proc_mounts: &str,
+    target_root: &str,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let norm_root = normalize_posix_path(target_root);
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(_dev), Some(raw_mp), Some(fstype), Some(opts)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !fstype.eq_ignore_ascii_case("btrfs") {
+            continue;
+        }
+        let mp = crate::platform::unescape_proc_mount_field(raw_mp);
+        let rel = if mp == norm_root {
+            "/".to_string()
+        } else if let Some(suffix) = mp.strip_prefix(&format!("{norm_root}/")) {
+            format!("/{suffix}")
+        } else {
+            continue;
+        };
+        for tok in opts.split(',') {
+            if let Some(sv) = tok.trim().strip_prefix("subvol=") {
+                let cleaned = sv.trim().trim_start_matches('/');
+                if !cleaned.is_empty() {
+                    map.insert(rel.clone(), cleaned.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Detects stale chroot virtual bind mounts left under `target_root` (e.g. from a prior SIGKILL/OOM
+/// crash during bootloader repair) so `restic restore` can never extract into the Live ISO's live
+/// `/dev`, `/proc`, `/sys`, or `/run` (C6).
+fn find_stale_chroot_mounts(proc_mounts: &str, target_root: &str) -> Vec<String> {
+    let norm_root = normalize_posix_path(target_root);
+    if norm_root.is_empty() || norm_root == "/" {
+        return Vec::new();
+    }
+    let chroot_suffixes = [
+        "/dev",
+        "/dev/pts",
+        "/proc",
+        "/sys",
+        "/sys/firmware/efi/efivars",
+        "/run",
+    ];
+    let mut found = Vec::new();
+    for line in proc_mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(_dev), Some(raw_mp)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let mp = normalize_posix_path(&crate::platform::unescape_proc_mount_field(raw_mp));
+        for suf in chroot_suffixes {
+            let expected = format!("{norm_root}{suf}");
+            if mp == expected && !found.contains(&mp) {
+                found.push(mp.clone());
+            }
+        }
+    }
+    found
+}
+
+fn line_contains_exact_token(line: &str, token: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(off) = line[start..].find(token) {
+        let abs = start + off;
+        let end = abs + token.len();
+        let before_ok = abs == 0
+            || bytes[abs - 1].is_ascii_whitespace()
+            || matches!(bytes[abs - 1], b'"' | b'\'' | b',' | b'=');
+        let after_ok = end == bytes.len()
+            || bytes[end].is_ascii_whitespace()
+            || matches!(bytes[end], b'"' | b'\'' | b',');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Ensures `rootflags=subvol=<subvol>` is present on non-comment boot cmdline lines
+/// (`GRUB_CMDLINE_LINUX*`, `default_kernel_opts`, or `APPEND`) when restoring `/` onto a Btrfs
+/// subvolume (C2).
+fn ensure_btrfs_rootflags_subvol(conf: &str, subvol: &str) -> String {
+    let sv = subvol.trim().trim_start_matches('/');
+    if sv.is_empty() {
+        return conf.to_string();
+    }
+    let target_token = format!("rootflags=subvol={sv}");
+    let mut output = String::with_capacity(conf.len() + 32);
+    for raw_line in conf.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            output.push_str(raw_line);
+            continue;
+        }
+        let is_grub = trimmed.split_once('=').is_some_and(|(k, _)| {
+            let key = k.trim();
+            key == "GRUB_CMDLINE_LINUX_DEFAULT" || key == "GRUB_CMDLINE_LINUX"
+        });
+        let is_update_ext = trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == "default_kernel_opts");
+        let is_append = trimmed.len() > 6
+            && trimmed[..6].eq_ignore_ascii_case("APPEND")
+            && trimmed.as_bytes()[6].is_ascii_whitespace();
+        if !is_grub && !is_update_ext && !is_append {
+            output.push_str(raw_line);
+            continue;
+        }
+        if line_contains_exact_token(line, &target_token) {
+            output.push_str(raw_line);
+            continue;
+        }
+        // Strip any stale btrfs rootflags first, then inject `rootflags=subvol=<sv>`.
+        let cleaned = if line.contains("rootflags=") {
+            strip_btrfs_rootflags_in_line(line)
+        } else {
+            line.to_string()
+        };
+        let injected = if is_append {
+            format!("{cleaned} {target_token}")
+        } else if let Some(eq_idx) = cleaned.find('=') {
+            let lhs = &cleaned[..=eq_idx];
+            let rhs = cleaned[eq_idx + 1..].trim_end();
+            let rhs_trim = rhs.trim_start();
+            if let Some(quote) = rhs_trim.chars().next().filter(|&c| c == '"' || c == '\'') {
+                if let Some(close_rel) = rhs_trim[1..].rfind(quote) {
+                    let inner = &rhs_trim[1..1 + close_rel];
+                    let trailing = &rhs_trim[1 + close_rel + 1..];
+                    let sep = if inner.trim().is_empty() || inner.ends_with(' ') {
+                        ""
+                    } else {
+                        " "
+                    };
+                    format!("{lhs}{quote}{inner}{sep}{target_token}{quote}{trailing}")
+                } else {
+                    format!("{cleaned} {target_token}")
+                }
+            } else if rhs_trim.is_empty() {
+                format!("{lhs}\"{target_token}\"")
+            } else {
+                format!("{lhs}\"{rhs_trim} {target_token}\"")
+            }
+        } else {
+            format!("{cleaned} {target_token}")
+        };
+        output.push_str(&injected);
+        output.push_str(ending);
+    }
+    output
+}
+
 struct TargetMounts {
     uuids: HashMap<String, String>,
     fstypes: HashMap<String, String>,
     sources: HashMap<String, String>,
+    subvols: HashMap<String, String>,
     pub swap_uuids: Vec<String>,
 }
 
@@ -2140,6 +2442,7 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
     let mut uuids = HashMap::new();
     let mut fstypes = HashMap::new();
     let mut sources = HashMap::new();
+    let mut subvols = HashMap::new();
     let mut findmnt_worked = false;
 
     if let Ok(out) = runner.run(
@@ -2160,7 +2463,13 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
     ) {
         if out.success() {
             findmnt_worked = true;
-            sources.extend(parse_findmnt_pairs(&out.stdout, &target_match));
+            let parsed_sources = parse_findmnt_pairs(&out.stdout, &target_match);
+            for (mp, src) in &parsed_sources {
+                if let Some(sv) = extract_findmnt_btrfs_subvol(src) {
+                    subvols.insert(mp.clone(), sv);
+                }
+            }
+            sources.extend(parsed_sources);
             resolve_missing_uuids_via_blkid(runner, &sources, &mut uuids);
         }
     }
@@ -2176,8 +2485,10 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
         }
     }
 
-    // Fallback for minimal Alpine Live ISOs where `findmnt` is not installed.
-    if !findmnt_worked || uuids.is_empty() || fstypes.is_empty() || sources.is_empty() {
+    // Fallback for minimal Alpine Live ISOs where `findmnt` is not installed, and also capture
+    // active Btrfs `subvol=` options from `/proc/mounts` if `findmnt` omitted bracket suffixes.
+    let need_proc_subvols = fstypes.values().any(|f| f.eq_ignore_ascii_case("btrfs")) && subvols.is_empty();
+    if !findmnt_worked || uuids.is_empty() || fstypes.is_empty() || sources.is_empty() || need_proc_subvols {
         if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
             let proc_sources = parse_proc_mounts_under(&proc_mounts, &target_match);
             for (k, v) in proc_sources {
@@ -2186,6 +2497,9 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
             let proc_fstypes = parse_proc_mounts_fstypes_under(&proc_mounts, &target_match);
             for (k, v) in proc_fstypes {
                 fstypes.entry(k).or_insert(v);
+            }
+            for (k, v) in parse_proc_mounts_btrfs_subvols_under(&proc_mounts, &target_match) {
+                subvols.entry(k).or_insert(v);
             }
             resolve_missing_uuids_via_blkid(runner, &sources, &mut uuids);
         }
@@ -2213,6 +2527,7 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
         uuids,
         fstypes,
         sources,
+        subvols,
         swap_uuids,
     }
 }
@@ -2364,17 +2679,8 @@ fn detect_bootloader_choice(
         .map(|b| b.kind.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // M6: Reject BIOS-only extlinux whenever UEFI firmware is active (whether detected via
-    // `--efi-dir`, mounted `/boot/efi`, snapshot metadata, or `/sys/firmware/efi`).
-    if is_uefi && kind_hint == "extlinux" {
-        bail!(
-            "UEFI firmware or EFI System Partition was detected, but snapshot metadata indicates BIOS-only 'extlinux' bootloader; \
-             extlinux cannot be installed onto a UEFI EFI System Partition (boot in BIOS mode, omit --efi-dir and unmount /boot/efi, \
-             or use --skip-bootloader to migrate to UEFI GRUB manually)"
-        );
-    }
-
     let has_extlinux = target.join("boot/extlinux.conf").exists()
+        || target.join("boot/syslinux/extlinux.conf").exists()
         || target.join("etc/update-extlinux.conf").exists();
     let has_grub = target.join("boot/grub/grub.cfg").exists()
         || target.join("etc/default/grub").exists()
@@ -2410,6 +2716,16 @@ fn detect_bootloader_choice(
         }
     };
 
+    // M6 / C8: Reject BIOS-only extlinux whenever UEFI firmware is active, including legacy
+    // snapshots whose metadata had unknown/missing bootloader kind and fell back to file detection.
+    if is_uefi && choice == BootloaderChoice::Extlinux {
+        bail!(
+            "UEFI firmware or EFI System Partition was detected, but BIOS-only 'extlinux' bootloader was resolved; \
+             extlinux cannot be installed onto a UEFI EFI System Partition (boot in BIOS mode, omit --efi-dir and unmount /boot/efi, \
+             or use --skip-bootloader to migrate to UEFI GRUB manually)"
+        );
+    }
+
     Ok((choice, is_uefi))
 }
 
@@ -2444,6 +2760,10 @@ fn detect_bus_features_for_block_name(raw: &str) -> &'static [&'static str] {
         &["nvme"]
     } else if name.starts_with("vd") {
         &["virtio"]
+    } else if name.starts_with("xvd") {
+        &["scsi", "virtio"]
+    } else if name.starts_with("hd") {
+        &["ata"]
     } else if name.starts_with("mmcblk") {
         &["mmc"]
     } else if name.starts_with("sd") {
@@ -2685,6 +3005,7 @@ fn update_default_grub_for_target(
     target: &Path,
     mount_uuids: &HashMap<String, String>,
     mount_fstypes: &HashMap<String, String>,
+    mount_subvols: &HashMap<String, String>,
     cryptroot_uuid: Option<&str>,
     resume_uuid: Option<&str>,
     fstab_notes: &mut Vec<String>,
@@ -2716,6 +3037,17 @@ fn update_default_grub_for_target(
                     "updated /etc/default/grub for root filesystem '{fs}'"
                 )),
                 (None, None) => {}
+            }
+        }
+    }
+    if root_fs.is_some_and(|fs| fs.eq_ignore_ascii_case("btrfs")) {
+        if let Some(subvol) = mount_subvols.get("/") {
+            let after_subvol = ensure_btrfs_rootflags_subvol(&updated, subvol);
+            if after_subvol != updated {
+                updated = after_subvol;
+                fstab_notes.push(format!(
+                    "updated /etc/default/grub with rootflags=subvol={subvol}"
+                ));
             }
         }
     }
@@ -2892,6 +3224,332 @@ fn is_tar_numeric_owner_unsupported(stderr: &str) -> bool {
     mentions_flag && mentions_option_error
 }
 
+/// Streams 512-byte tar headers (using `Seek` to skip file payloads in O(entries) time) and
+/// rejects tar-slip hazards before extracting with host `tar` as root (C5):
+/// - leading `/` or `..` path traversal components in any archive member path,
+/// - char/block device nodes (`typeflag` `'3'` / `'4'`),
+/// - hardlinks (`'1'`) whose target starts with `/` or escapes the archive root via `..`,
+/// - any archive member whose parent path traverses through an earlier symlink (`'2'`) entry.
+fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
+    use std::collections::HashSet;
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+        if field.first() == Some(&0x80) {
+            // GNU base-256 big-endian integer (reject values exceeding u64::MAX).
+            let rest = &field[1..];
+            if rest.len() > 8 && rest[..rest.len() - 8].iter().any(|&b| b != 0) {
+                return None;
+            }
+            let mut val = 0u64;
+            for &b in rest {
+                val = (val << 8) | u64::from(b);
+            }
+            return Some(val);
+        }
+        let s = std::str::from_utf8(field)
+            .ok()?
+            .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+        if s.is_empty() {
+            return Some(0);
+        }
+        u64::from_str_radix(s, 8).ok()
+    }
+
+    fn tar_header_checksum_valid(hdr: &[u8; 512]) -> bool {
+        let Some(expected) = parse_tar_octal(&hdr[148..156]) else {
+            return false;
+        };
+        let mut unsigned_sum: u64 = 0;
+        let mut signed_sum: i64 = 0;
+        for (i, &b) in hdr.iter().enumerate() {
+            let eff = if (148..156).contains(&i) { b' ' } else { b };
+            unsigned_sum += u64::from(eff);
+            signed_sum += i64::from(eff as i8);
+        }
+        expected == unsigned_sum || (signed_sum >= 0 && expected == signed_sum as u64)
+    }
+
+    fn cstr_from_field(field: &[u8]) -> String {
+        let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+        String::from_utf8_lossy(&field[..end]).into_owned()
+    }
+
+    fn parse_pax_records(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
+        let mut path = None;
+        let mut linkpath = None;
+        let mut size = None;
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let Some(sp_off) = data[pos..].iter().position(|&b| b == b' ') else {
+                break;
+            };
+            let len_str = std::str::from_utf8(&data[pos..pos + sp_off]).unwrap_or("");
+            let Ok(rec_len) = len_str.parse::<usize>() else {
+                break;
+            };
+            if rec_len == 0 || pos + rec_len > data.len() {
+                break;
+            }
+            let record = &data[pos + sp_off + 1..pos + rec_len];
+            let trimmed = record.strip_suffix(b"\n").unwrap_or(record);
+            if let Some(eq_off) = trimmed.iter().position(|&b| b == b'=') {
+                let key = &trimmed[..eq_off];
+                let val = String::from_utf8_lossy(&trimmed[eq_off + 1..]).into_owned();
+                if key == b"path" {
+                    path = Some(val);
+                } else if key == b"linkpath" {
+                    linkpath = Some(val);
+                } else if key == b"size" {
+                    if let Ok(parsed_size) = val.trim().parse::<u64>() {
+                        size = Some(parsed_size);
+                    }
+                }
+            }
+            pos += rec_len;
+        }
+        (path, linkpath, size)
+    }
+
+    fn normalize_tar_member_path(raw: &str) -> Result<String> {
+        if raw.starts_with('/') {
+            bail!("tar archive member '{raw}' uses an absolute path");
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                bail!("tar archive member '{raw}' contains parent directory traversal ('..')");
+            }
+            parts.push(seg);
+        }
+        Ok(parts.join("/"))
+    }
+
+    fn path_traverses_symlink(
+        norm_path: &str,
+        seen_symlinks: &HashSet<String>,
+        allow_exact_leaf: bool,
+    ) -> Option<String> {
+        if seen_symlinks.is_empty() || norm_path.is_empty() {
+            return None;
+        }
+        let mut prefix = String::new();
+        let segs: Vec<&str> = norm_path.split('/').collect();
+        for (idx, seg) in segs.iter().enumerate() {
+            if idx > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let is_leaf = idx + 1 == segs.len();
+            if (!is_leaf || !allow_exact_leaf) && seen_symlinks.contains(&prefix) {
+                return Some(prefix);
+            }
+        }
+        None
+    }
+
+    let mut file = fs::File::open(tar_path)
+        .with_context(|| format!("failed to open tar archive '{}'", tar_path.display()))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < 512 {
+        bail!(
+            "refusing Docker volume archive '{}': file is smaller than a 512-byte uncompressed tar header ({file_len} bytes)",
+            tar_path.display()
+        );
+    }
+
+    let mut hdr = [0u8; 512];
+    let mut pending_pax_path: Option<String> = None;
+    let mut pending_pax_link: Option<String> = None;
+    let mut pending_pax_size: Option<u64> = None;
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut pending_gnu_longlink: Option<String> = None;
+    let mut seen_symlinks: HashSet<String> = HashSet::new();
+    let mut first_block = true;
+
+    loop {
+        match file.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to read tar header in '{}'",
+                    tar_path.display()
+                )));
+            }
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !tar_header_checksum_valid(&hdr) {
+            if first_block {
+                let is_compressed = hdr.starts_with(&[0x1f, 0x8b])
+                    || hdr.starts_with(b"BZh")
+                    || hdr.starts_with(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])
+                    || hdr.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]);
+                if is_compressed {
+                    bail!(
+                        "refusing compressed Docker volume archive '{}': alpine-vault expects uncompressed tar archives so all headers can be safety-verified before root extraction",
+                        tar_path.display()
+                    );
+                }
+            }
+            bail!(
+                "corrupted or non-tar header checksum while pre-validating '{}'",
+                tar_path.display()
+            );
+        }
+        first_block = false;
+
+        let hdr_size = parse_tar_octal(&hdr[124..136]).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid tar entry size field while pre-validating '{}'",
+                tar_path.display()
+            )
+        })?;
+        let typeflag = hdr[156];
+
+        if matches!(typeflag, b'x' | b'L' | b'K') {
+            let padded_ext = hdr_size
+                .checked_add(511)
+                .map(|v| (v / 512) * 512)
+                .ok_or_else(|| anyhow::anyhow!("tar extended header size overflow"))?;
+            if hdr_size > 1024 * 1024 {
+                bail!(
+                    "tar extended header in '{}' exceeds 1 MiB safety limit",
+                    tar_path.display()
+                );
+            }
+            let mut ext_buf = vec![0u8; hdr_size as usize];
+            file.read_exact(&mut ext_buf).with_context(|| {
+                format!("failed to read tar extended header in '{}'", tar_path.display())
+            })?;
+            let rem = padded_ext.saturating_sub(hdr_size);
+            if rem > 0 {
+                let rem_i64 = i64::try_from(rem).context("tar extended header seek overflow")?;
+                file.seek(SeekFrom::Current(rem_i64))?;
+            }
+            match typeflag {
+                b'x' => {
+                    let (p, lp, sz) = parse_pax_records(&ext_buf);
+                    if p.is_some() {
+                        pending_pax_path = p;
+                    }
+                    if lp.is_some() {
+                        pending_pax_link = lp;
+                    }
+                    if sz.is_some() {
+                        pending_pax_size = sz;
+                    }
+                }
+                b'L' => {
+                    pending_gnu_longname = Some(cstr_from_field(&ext_buf));
+                }
+                b'K' => {
+                    pending_gnu_longlink = Some(cstr_from_field(&ext_buf));
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Honor PAX `size` override for files >= 8 GiB where the 12-byte octal header stores 0.
+        let size = pending_pax_size.take().unwrap_or(hdr_size);
+        let padded_size = size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "tar entry size overflow while pre-validating '{}'",
+                    tar_path.display()
+                )
+            })?;
+        let cur_pos = file.stream_position()?;
+        if cur_pos.checked_add(padded_size).is_none_or(|end| end > file_len) {
+            bail!(
+                "tar entry payload size ({padded_size} bytes) exceeds archive length while pre-validating '{}'",
+                tar_path.display()
+            );
+        }
+
+        if typeflag == b'g' {
+            if padded_size > 0 {
+                let skip = i64::try_from(padded_size).context("tar global header seek overflow")?;
+                file.seek(SeekFrom::Current(skip))?;
+            }
+            continue;
+        }
+
+        let name = pending_pax_path
+            .take()
+            .or_else(|| pending_gnu_longname.take())
+            .unwrap_or_else(|| {
+                let raw_name = cstr_from_field(&hdr[0..100]);
+                let prefix = cstr_from_field(&hdr[345..500]);
+                if prefix.is_empty() {
+                    raw_name
+                } else {
+                    format!("{prefix}/{raw_name}")
+                }
+            });
+        let linkname = pending_pax_link
+            .take()
+            .or_else(|| pending_gnu_longlink.take())
+            .unwrap_or_else(|| cstr_from_field(&hdr[157..257]));
+
+        let norm_member = normalize_tar_member_path(&name).with_context(|| {
+            format!(
+                "refusing unsafe Docker volume archive '{}'",
+                tar_path.display()
+            )
+        })?;
+
+        if matches!(typeflag, b'3' | b'4') {
+            bail!(
+                "refusing Docker volume archive '{}': member '{name}' is a character/block device node",
+                tar_path.display()
+            );
+        }
+
+        // Reject any member whose ancestor prefix was an earlier symlink in the archive (blocks
+        // symlink-then-write tar-slip attacks even when extracting as root on Live ISO).
+        if let Some(sym_prefix) = path_traverses_symlink(&norm_member, &seen_symlinks, true) {
+            bail!(
+                "refusing Docker volume archive '{}': member '{name}' traverses through symlink '{sym_prefix}'",
+                tar_path.display()
+            );
+        }
+
+        if typeflag == b'1' {
+            // Hardlink target must stay inside the archive root AND must not traverse or alias a symlink.
+            let norm_link = normalize_tar_member_path(&linkname).with_context(|| {
+                format!(
+                    "refusing unsafe hardlink '{name}' -> '{linkname}' in Docker volume archive '{}'",
+                    tar_path.display()
+                )
+            })?;
+            if let Some(sym_prefix) = path_traverses_symlink(&norm_link, &seen_symlinks, false) {
+                bail!(
+                    "refusing Docker volume archive '{}': hardlink '{name}' -> '{linkname}' traverses symlink '{sym_prefix}'",
+                    tar_path.display()
+                );
+            }
+        } else if typeflag == b'2' && !norm_member.is_empty() {
+            seen_symlinks.insert(norm_member);
+        }
+
+        if padded_size > 0 {
+            let skip = i64::try_from(padded_size).context("tar payload seek overflow")?;
+            file.seek(SeekFrom::Current(skip))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Restores Docker named volume `.tar` archives from `<target>/<meta_dir>/docker/volume_archives/`
 /// into `<target>/<docker_root>/volumes/<vol>/_data` whenever the restored `_data` directory is
 /// missing or empty (e.g. when `export_docker_volumes = "always"` excluded raw volume `_data` from
@@ -2975,9 +3633,26 @@ fn restore_docker_volume_archives(
         validate_docker_volume_name(vol)?;
         let safe_vol = sanitize_archive_stem(vol);
         let tar_path = archives_dir.join(format!("{safe_vol}.tar"));
-        if !tar_path.is_file() {
-            continue;
+        // C5: Check `symlink_metadata` (never follow symlinks) and pre-validate archive headers
+        // against tar-slip path traversal / device nodes before extracting with host `tar` as root.
+        match fs::symlink_metadata(&tar_path) {
+            Ok(sym) if sym.file_type().is_symlink() => {
+                bail!(
+                    "refusing to restore Docker volume '{vol}' from symbolic link archive '{}'",
+                    tar_path.display()
+                );
+            }
+            Ok(sym) if !sym.is_file() => continue,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to inspect Docker volume archive '{}' for volume '{vol}'",
+                    tar_path.display()
+                )));
+            }
         }
+        validate_tar_archive_safety(&tar_path)?;
 
         // C1: Resolve the FULL `{docker_root}/volumes/{vol}` path confined inside
         // `canonical_target` so a symlink at `volumes` or `volumes/<vol>` (or `_data`) cannot
@@ -3221,6 +3896,18 @@ pub fn run_restore_alpine_with_tuning(
     opts: &AlpineRestoreOptions,
     tuning: &ResticRuntimeTuning,
 ) -> Result<AlpineRestoreSummary> {
+    run_restore_alpine_with_tuning_and_tag(runner, opts, tuning, None, false)
+}
+
+/// Same as [`run_restore_alpine_with_tuning`], optionally reusing an already-resolved `meta_dir:`
+/// snapshot tag from interactive confirmation so slow FUSE mounts avoid a redundant `restic snapshots` call (C16).
+pub(crate) fn run_restore_alpine_with_tuning_and_tag(
+    runner: &dyn CommandRunner,
+    opts: &AlpineRestoreOptions,
+    tuning: &ResticRuntimeTuning,
+    pre_resolved_meta_dir_tag: Option<&str>,
+    pre_resolved_tag_known: bool,
+) -> Result<AlpineRestoreSummary> {
     let _ = crate::lock::ShutdownFlag::install_signal_handler();
 
     if !opts.dry_run && crate::platform::is_current_user_root() == Some(false) {
@@ -3330,14 +4017,33 @@ pub fn run_restore_alpine_with_tuning(
     let mount_uuids = target_mounts.uuids;
     let mount_fstypes = target_mounts.fstypes;
     let mount_sources = target_mounts.sources;
+    let mount_subvols = target_mounts.subvols;
     let swap_uuids = target_mounts.swap_uuids;
+
+    // C6: Refuse to proceed if stale chroot virtual mounts (`/dev`, `/proc`, `/sys`, `/run`)
+    // remain mounted under `--target` from a prior crashed/SIGKILLed restore, so `restic restore`
+    // can never extract snapshot files into the Live ISO's live `/dev` or `/run`.
+    if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
+        let stale_chroot = find_stale_chroot_mounts(&proc_mounts, &path_for_mount_match(&canonical_target));
+        if !stale_chroot.is_empty() {
+            bail!(
+                "stale chroot virtual mount(s) detected under target '{}' ([{}]); \
+                 unmount them first (e.g. `umount {}`) so `restic restore` cannot write into the Live ISO's live /dev or /run",
+                canonical_target.display(),
+                stale_chroot.join(", "),
+                stale_chroot.iter().rev().cloned().collect::<Vec<_>>().join(" ")
+            );
+        }
+    }
 
     if !opts.dry_run {
         if let Some(ref canon_boot) = canonical_boot_disk {
             let boot_disk_raw = opts.boot_disk.as_deref().unwrap_or(canon_boot).trim();
             let mut target_parent_disks: Vec<String> = Vec::new();
+            let mut saw_target_source = false;
             for mp in ["/", "/boot"] {
                 if let Some(dev) = mount_sources.get(mp) {
+                    saw_target_source = true;
                     for parent in resolve_physical_parent_disks(dev) {
                         if !target_parent_disks.contains(&parent) {
                             target_parent_disks.push(parent);
@@ -3361,6 +4067,16 @@ pub fn run_restore_alpine_with_tuning(
                         target_parent_disks.join(", ")
                     );
                 }
+            } else if saw_target_source {
+                // C1: Target `/` or `/boot` had a mount source, yet we could not map it to any
+                // physical parent disk (e.g. unreadable `/sys/block/<dm>/slaves`); refuse rather
+                // than silently skipping `--boot-disk` ownership verification.
+                bail!(
+                    "could not verify physical parent disk(s) for target '/' or '/boot' (sources: {:?}); \
+                     refusing to write bootloader MBR onto '--boot-disk {boot_disk_raw}' without verifying disk ownership \
+                     (use `--skip-bootloader` and install the bootloader manually if using an unsupported stacked storage layout)",
+                    mount_sources
+                );
             }
         }
     }
@@ -3418,15 +4134,20 @@ pub fn run_restore_alpine_with_tuning(
         (Some(guard), repo)
     };
 
-    // L4: When resolving `"latest"`, capture the matched SnapshotInfo in one `restic snapshots`
-    // call so `meta_dir:` tag discovery reuses it without a second `restic snapshots --json` call.
+    // L4 / C16: When resolving `"latest"`, capture the matched SnapshotInfo in one `restic snapshots`
+    // call (or reuse the tag already resolved during interactive confirmation) so `meta_dir:` tag
+    // discovery never triggers a redundant `restic snapshots --json` call over FUSE.
     let (effective_snapshot, cached_meta_dir_tag, tag_already_resolved) =
         if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
             let (id, info) = repo.resolve_snapshot_info(&opts.snapshot, opts.host.as_deref())?;
             let tag = info.as_ref().and_then(snapshot_info_meta_dir_tag);
             (id, tag, true)
         } else {
-            (opts.snapshot.trim().to_string(), None, false)
+            (
+                opts.snapshot.trim().to_string(),
+                pre_resolved_meta_dir_tag.map(ToString::to_string),
+                pre_resolved_tag_known,
+            )
         };
 
     let meta_staging =
@@ -3441,6 +4162,67 @@ pub fn run_restore_alpine_with_tuning(
             cached_meta_dir_tag.as_deref(),
             tag_already_resolved,
         )?;
+
+    // C3: Verify `manifest.backup_mode == BackupMode::FullSystem` before `--dry-run` return or
+    // multi-hour extraction so a `directories`-mode Alpine snapshot can never overwrite the target
+    // root disk and fail later in chroot.
+    let staged_manifest_path = extracted_meta_dir.join("manifest.json");
+    if staged_manifest_path.is_file() {
+        let manifest_raw = fs::read_to_string(&staged_manifest_path).with_context(|| {
+            format!(
+                "failed to read staged manifest '{}'",
+                staged_manifest_path.display()
+            )
+        })?;
+        let manifest: Manifest = serde_json::from_str(&manifest_raw).with_context(|| {
+            format!(
+                "failed to parse staged manifest '{}'",
+                staged_manifest_path.display()
+            )
+        })?;
+        if manifest.backup_mode != crate::config::BackupMode::FullSystem {
+            bail!(
+                "snapshot '{}' was created with backup.mode = 'directories'; \
+                 `restore-alpine` requires a 'full-system' Alpine Linux snapshot (extract selective directories directly with `restic restore` instead)",
+                effective_snapshot
+            );
+        }
+    }
+
+    // C7: Inspect staged `disks.json` fstab for a dedicated `/boot` block-device partition when
+    // `/boot` is not currently mounted under `--target`, surfacing an actionable warning early.
+    let mut preflight_warnings: Vec<String> = Vec::new();
+    let staged_disks_path = extracted_meta_dir.join("disks.json");
+    if !mount_uuids.contains_key("/boot") && !mount_fstypes.contains_key("/boot") {
+        if let Ok(disks_raw) = fs::read_to_string(&staged_disks_path) {
+            if let Ok(disks_val) = serde_json::from_str::<serde_json::Value>(&disks_raw) {
+                if let Some(orig_fstab) = disks_val.get("fstab").and_then(|v| v.as_str()) {
+                    let had_separate_boot = orig_fstab.lines().any(|line| {
+                        let trimmed = line.trim_start();
+                        if trimmed.is_empty() || trimmed.starts_with('#') {
+                            return false;
+                        }
+                        let mut parts = trimmed.split_whitespace();
+                        let (Some(spec), Some(mp), Some(fs_col)) =
+                            (parts.next(), parts.next(), parts.next())
+                        else {
+                            return false;
+                        };
+                        normalize_fstab_mountpoint(&crate::platform::unescape_proc_mount_field(mp)) == "/boot"
+                            && is_block_device_spec(spec)
+                            && !is_virtual_pseudo_fs(fs_col)
+                    });
+                    if had_separate_boot {
+                        let msg = "warning: source /etc/fstab had a separate '/boot' partition, but '/boot' is NOT currently mounted under --target; \
+                                   if your target disk uses a separate /boot partition, mount it at <target>/boot before restoring"
+                            .to_string();
+                        warn!("{msg}");
+                        preflight_warnings.push(msg);
+                    }
+                }
+            }
+        }
+    }
 
     if system_info.source_os != TargetOs::Alpine {
         bail!(
@@ -3511,19 +4293,20 @@ pub fn run_restore_alpine_with_tuning(
     }
 
     if opts.dry_run {
-        let mut preview_notes = Vec::new();
+        let mut preview_notes = preflight_warnings.clone();
         let disks_json_path = extracted_meta_dir.join("disks.json");
         if let Ok(disks_raw) = fs::read_to_string(&disks_json_path) {
             if let Ok(disks_val) = serde_json::from_str::<serde_json::Value>(&disks_raw) {
                 if let Some(orig_fstab) = disks_val.get("fstab").and_then(|v| v.as_str()) {
-                    let (_, notes) = rewrite_fstab_with_swaps(
+                    let (_, notes) = rewrite_fstab_with_swaps_and_subvols(
                         orig_fstab,
                         &mount_uuids,
                         &mount_fstypes,
+                        &mount_subvols,
                         &swap_uuids,
                         opts.comment_unmatched_fstab,
                     );
-                    preview_notes = notes;
+                    preview_notes.extend(notes);
                 }
             }
         }
@@ -3636,22 +4419,43 @@ pub fn run_restore_alpine_with_tuning(
         })?;
         let original = fs::read_to_string(&fstab_path)
             .with_context(|| format!("failed to read '{}'", fstab_path.display()))?;
-        let (rewritten, notes) = rewrite_fstab_with_swaps(
+        let (rewritten, notes) = rewrite_fstab_with_swaps_and_subvols(
             &original,
             &mount_uuids,
             &mount_fstypes,
+            &mount_subvols,
             &swap_uuids,
             opts.comment_unmatched_fstab,
         );
         fs::write(&fstab_path, rewritten)
             .with_context(|| format!("failed to write updated '{}'", fstab_path.display()))?;
-        notes
+        let mut all_notes = preflight_warnings;
+        all_notes.extend(notes);
+        all_notes
     } else {
-        vec![format!(
+        let mut all_notes = preflight_warnings;
+        all_notes.push(format!(
             "warning: '{}' not found after restore; verify partition mounts manually",
             fstab_path.display()
-        )]
+        ));
+        all_notes
     };
+
+    // C17: Remind operator to verify `/etc/crypttab` UUIDs when active entries exist.
+    if let Ok(crypttab_path) = resolve_path_confined_under_root(&canonical_target, "/etc/crypttab") {
+        if let Ok(raw) = fs::read_to_string(&crypttab_path) {
+            let has_active_entry = raw.lines().any(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with('#')
+            });
+            if has_active_entry {
+                fstab_notes.push(
+                    "reminder: /etc/crypttab contains active LUKS entries; verify target device UUIDs in /etc/crypttab before rebooting"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     // Auto-restore Docker named volume `.tar` archives when `_data` is missing or empty.
     let vol_timeout = (opts.volume_timeout_secs > 0).then_some(opts.volume_timeout_secs);
@@ -3767,6 +4571,7 @@ pub fn run_restore_alpine_with_tuning(
                 "/etc/default/grub",
                 "/etc/update-extlinux.conf",
                 "/boot/extlinux.conf",
+                "/boot/syslinux/extlinux.conf",
             ]
             .into_iter()
             .filter_map(|rel| resolve_path_confined_under_root(&canonical_target, rel).ok())
@@ -3780,14 +4585,20 @@ pub fn run_restore_alpine_with_tuning(
                 #[cfg(target_os = "linux")]
                 {
                     let mut feats = Vec::new();
-                    if let Some(root_dev_raw) = mount_sources.get("/") {
-                        let clean_root = strip_findmnt_subvol_suffix(root_dev_raw);
-                        // H4: Resolve via `/sys/dev/block/<major>:<minor>` first so Alpine `mdev`
-                        // `/dev/mapper/*` device nodes (non-symlinks) map to `dm-N`/`mdN`.
-                        if let Some(base) = resolve_sysfs_block_name(clean_root) {
-                            if base.starts_with("dm-") || base.starts_with("md") {
-                                feats =
-                                    infer_dm_features_from_sys_block(Path::new("/sys/block"), &base);
+                    for mp in ["/", "/boot"] {
+                        if let Some(dev_raw) = mount_sources.get(mp) {
+                            let clean_dev = strip_findmnt_subvol_suffix(dev_raw);
+                            // H4 / C7: Resolve via `/sys/dev/block/<major>:<minor>` for both `/`
+                            // and `/boot` so Alpine `mdev` `/dev/mapper/*` nodes map to `dm-N`/`mdN`.
+                            if let Some(base) = resolve_sysfs_block_name(clean_dev) {
+                                if base.starts_with("dm-") || base.starts_with("md") {
+                                    for f in infer_dm_features_from_sys_block(
+                                        Path::new("/sys/block"),
+                                        &base,
+                                    ) {
+                                        push_unique_feature(&mut feats, f);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3838,6 +4649,13 @@ pub fn run_restore_alpine_with_tuning(
 
         let kernel_versions = enumerate_installed_kernel_versions(&canonical_target);
         if kernel_versions.is_empty() {
+            let lib_modules = canonical_target.join("lib").join("modules");
+            if lib_modules.is_dir() {
+                bail!(
+                    "no installed kernel releases found under '{}'; refusing to run bare `mkinitfs` against the Live ISO's kernel version (verify the snapshot contains /lib/modules or re-run with `--skip-bootloader`)",
+                    lib_modules.display()
+                );
+            }
             run_checked_chroot(runner, &canonical_target, &["mkinitfs"])?;
         } else {
             for kver in &kernel_versions {
@@ -3908,6 +4726,7 @@ pub fn run_restore_alpine_with_tuning(
                     &canonical_target,
                     &mount_uuids,
                     &mount_fstypes,
+                    &mount_subvols,
                     opts.cryptroot_uuid.as_deref(),
                     opts.resume_uuid.as_deref(),
                     &mut fstab_notes,
@@ -3958,6 +4777,7 @@ pub fn run_restore_alpine_with_tuning(
                     &canonical_target,
                     &mount_uuids,
                     &mount_fstypes,
+                    &mount_subvols,
                     opts.cryptroot_uuid.as_deref(),
                     opts.resume_uuid.as_deref(),
                     &mut fstab_notes,
@@ -3982,9 +4802,23 @@ pub fn run_restore_alpine_with_tuning(
                     &canonical_target,
                     "/etc/update-extlinux.conf",
                 )?;
-                let extlinux_conf =
+                let primary_extlinux_conf =
                     resolve_path_confined_under_root(&canonical_target, "/boot/extlinux.conf")?;
+                let syslinux_extlinux_conf = resolve_path_confined_under_root(
+                    &canonical_target,
+                    "/boot/syslinux/extlinux.conf",
+                )?;
+                let (extlinux_conf, extlinux_install_dir) =
+                    if primary_extlinux_conf.is_file() || !syslinux_extlinux_conf.is_file() {
+                        (primary_extlinux_conf, "/boot")
+                    } else {
+                        (syslinux_extlinux_conf, "/boot/syslinux")
+                    };
                 let root_fstype = mount_fstypes.get("/").map(String::as_str);
+                let root_btrfs_subvol = root_fstype
+                    .is_some_and(|fs| fs.eq_ignore_ascii_case("btrfs"))
+                    .then(|| mount_subvols.get("/").map(String::as_str))
+                    .flatten();
 
                 if let Some(root_uuid) = mount_uuids.get("/") {
                     if update_extlinux_conf.is_file() {
@@ -3992,11 +4826,14 @@ pub fn run_restore_alpine_with_tuning(
                             fs::read_to_string(&update_extlinux_conf).with_context(|| {
                                 format!("failed to read '{}'", update_extlinux_conf.display())
                             })?;
-                        let after_root = rewrite_update_extlinux_conf_root_and_fstype(
+                        let mut after_root = rewrite_update_extlinux_conf_root_and_fstype(
                             &original,
                             root_uuid,
                             root_fstype,
                         );
+                        if let Some(sv) = root_btrfs_subvol {
+                            after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
                             opts.cryptroot_uuid.as_deref(),
@@ -4011,8 +4848,11 @@ pub fn run_restore_alpine_with_tuning(
                         let original = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let after_root =
+                        let mut after_root =
                             rewrite_extlinux_root_and_fstype(&original, root_uuid, root_fstype);
+                        if let Some(sv) = root_btrfs_subvol {
+                            after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
                             opts.cryptroot_uuid.as_deref(),
@@ -4030,15 +4870,18 @@ pub fn run_restore_alpine_with_tuning(
                 }
 
                 // Defense-in-depth: `update-extlinux` inside chroot may inspect the Live ISO's
-                // `/proc/mounts` and emit an incorrect root device. Re-apply `root=UUID=<new>`
-                // and any `cryptroot=UUID=` / `resume=UUID=` overrides.
+                // `/proc/mounts` and emit an incorrect root device. Re-apply `root=UUID=<new>`,
+                // Btrfs `rootflags=subvol=...`, and any `cryptroot=UUID=` / `resume=UUID=` overrides.
                 if let Some(root_uuid) = mount_uuids.get("/") {
                     if extlinux_conf.is_file() {
                         let regenerated = fs::read_to_string(&extlinux_conf).with_context(|| {
                             format!("failed to read '{}'", extlinux_conf.display())
                         })?;
-                        let after_root =
+                        let mut after_root =
                             rewrite_extlinux_root_and_fstype(&regenerated, root_uuid, root_fstype);
+                        if let Some(sv) = root_btrfs_subvol {
+                            after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
                             opts.cryptroot_uuid.as_deref(),
@@ -4051,7 +4894,11 @@ pub fn run_restore_alpine_with_tuning(
                     }
                 }
 
-                run_checked_chroot(runner, &canonical_target, &["extlinux", "--install", "/boot"])?;
+                run_checked_chroot(
+                    runner,
+                    &canonical_target,
+                    &["extlinux", "--install", extlinux_install_dir],
+                )?;
 
                 let boot_disk_opt = canonical_boot_disk
                     .as_deref()
@@ -5878,8 +6725,8 @@ UUID=old-swap  none             swap   sw                 0 0
         let existing_redis_data = target.join("var/lib/docker/volumes/redis_data/_data");
         fs::create_dir_all(&existing_redis_data).unwrap();
         fs::write(existing_redis_data.join("dump.rdb"), b"existing").unwrap();
-        fs::write(archives_dir.join("pg_data.tar"), b"fake-pg-tar").unwrap();
-        fs::write(archives_dir.join("redis_data.tar"), b"fake-redis-tar").unwrap();
+        fs::write(archives_dir.join("pg_data.tar"), [0u8; 1024]).unwrap();
+        fs::write(archives_dir.join("redis_data.tar"), [0u8; 1024]).unwrap();
 
         let manifest = Manifest {
             schema_version: 1,
@@ -6009,7 +6856,7 @@ UUID=old-swap  none             swap   sw                 0 0
         let fail_target = dir.path().join("alpine_vol_fail");
         let fail_archives = fail_target.join(meta_rel).join("docker/volume_archives");
         fs::create_dir_all(&fail_archives).unwrap();
-        fs::write(fail_archives.join("pg_data.tar"), b"corrupt-tar").unwrap();
+        fs::write(fail_archives.join("pg_data.tar"), [0u8; 1024]).unwrap();
         fs::write(
             fail_target.join(meta_rel).join("manifest.json"),
             serde_json::to_string_pretty(&manifest).unwrap(),
@@ -6177,7 +7024,7 @@ UUID=old-swap-c  none  swap  sw           0 0
         fs::create_dir_all(&archives_dir).unwrap();
         fs::create_dir_all(target.join("etc")).unwrap();
         fs::write(target.join("etc/fstab"), "UUID=old-root / ext4 defaults 0 1\n").unwrap();
-        fs::write(archives_dir.join("app_db.tar"), b"fake-tar").unwrap();
+        fs::write(archives_dir.join("app_db.tar"), [0u8; 1024]).unwrap();
 
         let manifest = Manifest {
             schema_version: 1,
@@ -6367,7 +7214,7 @@ UUID=old-swap-c  none  swap  sw           0 0
         let meta_dir = target_tmp.path().join("var/backups/alpine-vault/meta");
         let archives_dir = meta_dir.join("docker/volume_archives");
         fs::create_dir_all(&archives_dir).unwrap();
-        fs::write(archives_dir.join("pg_data.tar"), b"fake-tar-bytes").unwrap();
+        fs::write(archives_dir.join("pg_data.tar"), [0u8; 1024]).unwrap();
         let manifest = Manifest {
             schema_version: 1,
             created_at: "2026-12-22T00:00:00Z".into(),
@@ -6857,6 +7704,7 @@ GRUB_CMDLINE_LINUX_DEFAULT=\"rootflags=subvol=@,compress=zstd\"
                 &target_canon,
                 &uuids,
                 &fstypes,
+                &HashMap::new(),
                 None,
                 None,
                 &mut notes,
@@ -6865,5 +7713,174 @@ GRUB_CMDLINE_LINUX_DEFAULT=\"rootflags=subvol=@,compress=zstd\"
             let updated = fs::read_to_string(&real_grub).unwrap();
             assert!(updated.contains("root=UUID=new-root-uuid"));
         }
+    }
+
+    #[test]
+    fn test_round1_alpine_restore_fixes_whole_disk_btrfs_subvol_tar_slip_chroot_and_uefi() {
+        // C1: Whole-disk unpartitioned block device resolves to itself (not empty)
+        assert_eq!(
+            resolve_physical_parent_disks("/dev/vda"),
+            vec!["/dev/vda".to_string()]
+        );
+
+        // C2: Btrfs subvol extraction + fstab injection + boot cmdline rootflags + fstype="auto"
+        assert_eq!(
+            extract_findmnt_btrfs_subvol("/dev/sda2[/@]").as_deref(),
+            Some("@")
+        );
+        let mut uuids = HashMap::new();
+        uuids.insert("/".into(), "new-btrfs-uuid".into());
+        let mut fstypes = HashMap::new();
+        fstypes.insert("/".into(), "btrfs".into());
+        let mut subvols = HashMap::new();
+        subvols.insert("/".into(), "@".into());
+        let (rewritten_fstab, notes) = rewrite_fstab_with_swaps_and_subvols(
+            "UUID=old-root / ext4 rw,relatime 0 1\nUUID=old-data /mnt/data auto defaults 0 2\n",
+            &uuids,
+            &fstypes,
+            &subvols,
+            &[],
+            true,
+        );
+        assert!(
+            rewritten_fstab.contains("UUID=new-btrfs-uuid / btrfs defaults,relatime,subvol=@ 0 1"),
+            "fstab must inject btrfs subvol=@ on ext4->btrfs change: {rewritten_fstab}"
+        );
+        assert!(
+            rewritten_fstab.contains("# commented by alpine-vault (unmatched on target): UUID=old-data /mnt/data auto"),
+            "unmatched fstype=auto entry must be commented out when comment_unmatched=true: {rewritten_fstab}"
+        );
+        assert!(!notes.is_empty());
+
+        let grub_with_subvol = ensure_btrfs_rootflags_subvol(
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet rootfstype=btrfs\"\nGRUB_CMDLINE_LINUX='quiet rootflags=subvol=@home'\ndefault_kernel_opts=quiet\n",
+            "@",
+        );
+        assert!(grub_with_subvol.contains("GRUB_CMDLINE_LINUX_DEFAULT=\"quiet rootfstype=btrfs rootflags=subvol=@\""));
+        assert!(
+            grub_with_subvol.contains("GRUB_CMDLINE_LINUX='quiet rootflags=subvol=@'"),
+            "prefix collision (@home vs @) and single quotes must be handled: {grub_with_subvol}"
+        );
+        assert!(
+            grub_with_subvol.contains("default_kernel_opts=\"quiet rootflags=subvol=@\""),
+            "unquoted assignment must be quoted when adding rootflags: {grub_with_subvol}"
+        );
+
+        // C6: Stale chroot bind mounts detected under target
+        let stale = find_stale_chroot_mounts(
+            "/dev/sda2 /mnt/target ext4 rw 0 0\ndevtmpfs /mnt/target/dev devtmpfs rw 0 0\nproc /mnt/target/proc proc rw 0 0\n",
+            "/mnt/target",
+        );
+        assert_eq!(stale, vec!["/mnt/target/dev", "/mnt/target/proc"]);
+
+        // C7: hd* and xvd* bus feature detection
+        assert_eq!(detect_bus_features_for_block_name("/dev/hda1"), &["ata"]);
+        assert_eq!(
+            detect_bus_features_for_block_name("/dev/xvda2"),
+            &["scsi", "virtio"]
+        );
+
+        // C8: Unknown bootloader kind_hint with extlinux files still rejected under UEFI
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("boot/syslinux")).unwrap();
+        fs::write(tmp.path().join("boot/syslinux/extlinux.conf"), "LABEL lts\n").unwrap();
+        let unknown_sys = SystemInfo {
+            source_os: TargetOs::Alpine,
+            hostname: "h".into(),
+            arch: "x86_64".into(),
+            kernel: "6.6".into(),
+            os_release: "3.20".into(),
+            bootloader: None,
+        };
+        let mut efi_uuids = HashMap::new();
+        efi_uuids.insert("/".into(), "r".into());
+        efi_uuids.insert("/boot/efi".into(), "e".into());
+        let uefi_opts = AlpineRestoreOptions {
+            repo: "/repo".into(),
+            password_file: "/key".into(),
+            target: tmp.path().to_path_buf(),
+            snapshot: "latest".into(),
+            host: None,
+            meta_dir: DEFAULT_META_DIR.into(),
+            boot_disk: None,
+            efi_dir: None,
+            cryptroot_uuid: None,
+            resume_uuid: None,
+            comment_unmatched_fstab: false,
+            skip_bootloader: false,
+            dry_run: false,
+            yes: false,
+            cleanup_archives: false,
+            volume_timeout_secs: 0,
+        };
+        assert!(
+            detect_bootloader_choice(&unknown_sys, &uefi_opts, tmp.path(), &efi_uuids).is_err(),
+            "UEFI + file-detected extlinux with unknown metadata must be rejected"
+        );
+
+        // C17: Quoted cryptroot="UUID=..." and resume="UUID=..." are rewritten
+        let (quoted_rw, q_notes) = rewrite_boot_cmdline_extra_uuids(
+            "cryptroot=\"UUID=old-luks\"\nresume='UUID=old-swap'\n",
+            Some("new-luks"),
+            Some("new-swap"),
+        );
+        assert!(quoted_rw.contains("cryptroot=\"UUID=new-luks\""));
+        assert!(quoted_rw.contains("resume='UUID=new-swap'"));
+        assert_eq!(q_notes.len(), 2);
+
+        // C5: validate_tar_archive_safety rejects `..` traversal and symlink-escape tar-slip
+        fn make_tar_header(name: &str, typeflag: u8, linkname: &str) -> [u8; 512] {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..107].copy_from_slice(b"0000644");
+            hdr[124..135].copy_from_slice(b"00000000000");
+            hdr[136..147].copy_from_slice(b"00000000000");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = typeflag;
+            hdr[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            let cksum = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cksum.as_bytes());
+            hdr
+        }
+        let traversal_tar = tmp.path().join("evil_traversal.tar");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&make_tar_header("../../etc/shadow", b'0', ""));
+        bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&traversal_tar, &bytes).unwrap();
+        assert!(validate_tar_archive_safety(&traversal_tar).is_err());
+
+        let symlink_slip_tar = tmp.path().join("evil_symlink_slip.tar");
+        let mut slip_bytes = Vec::new();
+        slip_bytes.extend_from_slice(&make_tar_header("escape", b'2', "/etc"));
+        slip_bytes.extend_from_slice(&make_tar_header("escape/passwd", b'0', ""));
+        slip_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&symlink_slip_tar, &slip_bytes).unwrap();
+        assert!(validate_tar_archive_safety(&symlink_slip_tar).is_err());
+
+        let hardlink_slip_tar = tmp.path().join("evil_hardlink_slip.tar");
+        let mut hl_bytes = Vec::new();
+        hl_bytes.extend_from_slice(&make_tar_header("escape", b'2', "/etc"));
+        hl_bytes.extend_from_slice(&make_tar_header("pwn", b'1', "escape/passwd"));
+        hl_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&hardlink_slip_tar, &hl_bytes).unwrap();
+        assert!(validate_tar_archive_safety(&hardlink_slip_tar).is_err());
+
+        let gzip_disguised_tar = tmp.path().join("gzip_disguised.tar");
+        let mut gz_bytes = vec![0u8; 512];
+        gz_bytes[0] = 0x1f;
+        gz_bytes[1] = 0x8b;
+        fs::write(&gzip_disguised_tar, &gz_bytes).unwrap();
+        let gz_err = validate_tar_archive_safety(&gzip_disguised_tar).unwrap_err();
+        assert!(gz_err.to_string().contains("compressed"));
+
+        let safe_tar = tmp.path().join("safe.tar");
+        let mut safe_bytes = Vec::new();
+        safe_bytes.extend_from_slice(&make_tar_header("./data/db.sqlite", b'0', ""));
+        safe_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&safe_tar, &safe_bytes).unwrap();
+        assert!(validate_tar_archive_safety(&safe_tar).is_ok());
     }
 }

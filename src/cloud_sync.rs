@@ -1012,6 +1012,21 @@ fn probe_cloud_mount_io(
         })?;
     }
 
+    // B11: Verify `dir_to_read` still resides on the expected FUSE `dev_id` even for read-only
+    // probes (`require_writable == false`), closing unmount/symlink races between mount_root stat
+    // and target_repo read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let read_meta = fs::metadata(dir_to_read).with_context(|| {
+            format!(
+                "failed to verify device ID on cloud directory '{}'",
+                dir_to_read.display()
+            )
+        })?;
+        verify_expected_dev_id(read_meta.dev(), Some(dev_id), dir_to_read)?;
+    }
+
     let token = MountToken {
         mount_root: mount_root.to_path_buf(),
         matched_mount_root: matched_mount_root.to_path_buf(),
@@ -1103,26 +1118,44 @@ fn probe_cloud_mount_io(
         {
             return Err(first_err);
         }
-        // Some FUSE mounts disallow O_TRUNC on existing files; retry once after unlink.
-        if probe_path.exists() {
-            for attempt in 1..=3u32 {
-                match fs::remove_file(&probe_path) {
-                    Ok(()) => break,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-                    Err(_) if attempt < 3 => {
-                        std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
-                    }
-                    Err(err) => {
-                        return Err(anyhow::Error::new(err).context(format!(
-                            "failed to replace existing cloud mount health probe '{}' after write error ({first_err})",
-                            probe_path.display()
-                        )));
+        // Some FUSE mounts disallow O_TRUNC on existing files; retry once after unlink,
+        // verifying via symlink_metadata that probe_path is a non-symlink on the expected FUSE device (B11).
+        match fs::symlink_metadata(&probe_path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink() {
+                    bail!(
+                        "cloud mount health probe '{}' is a symbolic link; refusing to unlink",
+                        probe_path.display()
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    verify_expected_dev_id(sym.dev(), Some(probe_dev_id), &probe_path)?;
+                }
+                for attempt in 1..=3u32 {
+                    match fs::remove_file(&probe_path) {
+                        Ok(()) => break,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) if attempt < 3 => {
+                            std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                        }
+                        Err(err) => {
+                            return Err(anyhow::Error::new(err).context(format!(
+                                "failed to replace existing cloud mount health probe '{}' after write error ({first_err})",
+                                probe_path.display()
+                            )));
+                        }
                     }
                 }
+                write_probe_with_dev_check(&probe_path, payload.as_bytes(), probe_dev_id)?;
             }
-            write_probe_with_dev_check(&probe_path, payload.as_bytes(), probe_dev_id)?;
-        } else {
-            return Err(first_err);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(first_err);
+            }
+            Err(_) => {
+                return Err(first_err);
+            }
         }
     }
 
@@ -1488,6 +1521,10 @@ fn is_protected_repo_file(rel: &str) -> bool {
     rel == "config" || rel.starts_with("keys/")
 }
 
+fn is_critical_metadata_repo_file(rel: &str) -> bool {
+    is_protected_repo_file(rel) || rel.starts_with("snapshots/")
+}
+
 fn scan_retry_delay(retry_base_delay_secs: u64, attempt: usize) -> Duration {
     let shift = attempt.saturating_sub(1).min(6) as u32;
     if retry_base_delay_secs == 0 {
@@ -1637,9 +1674,12 @@ fn scan_repo_files_recursive_with_progress(
     progress: &AtomicU64,
     started: Instant,
     data_shard_filter: Option<&HashSet<String>>,
+    expected_dev: Option<u64>,
     max_retries: u32,
     retry_base_delay_secs: u64,
 ) -> Result<BTreeMap<String, u64>> {
+    #[cfg(not(unix))]
+    let _ = expected_dev;
     let mut files = BTreeMap::new();
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
 
@@ -1671,15 +1711,24 @@ fn scan_repo_files_recursive_with_progress(
                 continue;
             }
             let path = entry.path();
-            let ft = retry_fuse_entry_op(
+            // B9: Call `entry.metadata()` (lstat on Unix, does not follow symlinks) ONCE per entry
+            // instead of `file_type()` + `metadata()`, halving FUSE_GETATTR RTTs on DT_UNKNOWN mounts
+            // while verifying `st_dev` continuously at zero extra syscall cost.
+            let meta = retry_fuse_entry_op(
                 &path,
-                "inspect file type",
+                "read metadata",
                 progress,
                 started,
                 max_retries,
                 retry_base_delay_secs,
-                || entry.file_type(),
+                || entry.metadata(),
             )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                verify_expected_dev_id(meta.dev(), expected_dev, &path)?;
+            }
+            let ft = meta.file_type();
             if ft.is_dir() {
                 stack.push((path, depth + 1, depth == 0 && name == "data"));
             } else if ft.is_file() {
@@ -1687,15 +1736,6 @@ fn scan_repo_files_recursive_with_progress(
                 if is_ignored_rel_path(&rel) {
                     continue;
                 }
-                let meta = retry_fuse_entry_op(
-                    &path,
-                    "read metadata",
-                    progress,
-                    started,
-                    max_retries,
-                    retry_base_delay_secs,
-                    || entry.metadata(),
-                )?;
                 files.insert(rel, meta.len());
             }
         }
@@ -1783,6 +1823,7 @@ fn scan_repo_files_with_heartbeat_opts(
                     &progress_worker,
                     start,
                     effective_shard_filter,
+                    expected_dev,
                     max_retries,
                     retry_base_delay_secs,
                 )
@@ -2249,7 +2290,6 @@ fn retry_backoff(base_delay_secs: u64, attempt: u32) -> Duration {
 struct StreamCopyResult {
     total_written: u64,
     local_hash: Option<String>,
-    fsync_supported: bool,
     head_bytes: Vec<u8>,
     tail_bytes: Vec<u8>,
 }
@@ -2467,7 +2507,6 @@ where
         );
     }
 
-    let mut fsync_supported = true;
     match dst_file.sync_all() {
         Ok(()) => {}
         Err(err)
@@ -2484,7 +2523,6 @@ where
                         io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
                     ) =>
                 {
-                    fsync_supported = false;
                     static FSYNC_UNSUPPORTED_WARNED: AtomicBool = AtomicBool::new(false);
                     if !FSYNC_UNSUPPORTED_WARNED.swap(true, Ordering::Relaxed) {
                         warn!(
@@ -2533,7 +2571,6 @@ where
     Ok(StreamCopyResult {
         total_written,
         local_hash: hasher.map(finalize_sha256_hex),
-        fsync_supported,
         head_bytes,
         tail_bytes,
     })
@@ -2742,7 +2779,7 @@ where
             src,
             dst_file,
             &write_target,
-            verify_mode == VerifyMode::Sha256,
+            verify_mode == VerifyMode::Sha256 || is_protected,
             bandwidth_bytes_per_sec,
             progress,
             cancelled,
@@ -2769,14 +2806,18 @@ where
                 );
             }
             let verify_res: Result<()> = (|| {
-                let remote_len = fs::metadata(&write_target)
-                    .with_context(|| {
-                        format!(
-                            "failed to stat remote file '{}' after upload",
-                            write_target.display()
-                        )
-                    })?
-                    .len();
+                let remote_meta = fs::metadata(&write_target).with_context(|| {
+                    format!(
+                        "failed to stat remote file '{}' after upload",
+                        write_target.display()
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    verify_expected_dev_id(remote_meta.dev(), expected_dev, &write_target)?;
+                }
+                let remote_len = remote_meta.len();
                 if remote_len != expected_len {
                     bail!(
                         "remote file size mismatch for '{}': expected {} bytes, got {} bytes",
@@ -2796,7 +2837,10 @@ where
                             remote_hash
                         );
                     }
-                } else if !copy_res.fsync_supported && expected_len > 0 {
+                } else if expected_len > 0 {
+                    // B1: Always verify head+tail 4 KiB boundaries under VerifyMode::Size even when
+                    // `sync_all()` returned Ok(()), because FUSE backends often no-op FUSE_FSYNC and
+                    // defer actual flush/quota errors to close(2) whose return value `drop(File)` discards.
                     verify_post_close_boundary(
                         &write_target,
                         expected_len,
@@ -2811,8 +2855,9 @@ where
                 Ok(()) => break,
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    let is_content_mismatch = msg.contains("mismatch");
-                    if is_content_mismatch || verify_attempt >= max_verify_attempts {
+                    let is_non_retryable = msg.contains("mismatch")
+                        || msg.contains("unexpected filesystem device id");
+                    if is_non_retryable || verify_attempt >= max_verify_attempts {
                         return Err(err);
                     }
                     warn!(
@@ -2834,30 +2879,74 @@ where
         }
 
         if stage_protected {
-            if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                bail!(
-                    "aborted atomic rename of protected file '{}' because upload worker was cancelled",
-                    dst.display()
-                );
-            }
-            if let Err(err) = fs::rename(&write_target, dst) {
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::AlreadyExists
-                ) {
-                    warn!(
-                        tmp = %write_target.display(),
-                        dst = %dst.display(),
-                        error = %err,
-                        "FUSE backend refused atomic rename over existing protected file; preserving original file intact"
+            // B6: Retry transient FUSE `rename(2)` errors (e.g. EBUSY/EIO while CloudDrive2's
+            // async upload queue commits the staging file), while failing immediately on
+            // Unsupported/AlreadyExists so existing protected files are never clobbered.
+            let max_rename_attempts = verify_max_retries.max(3);
+            let mut rename_attempt = 0u32;
+            loop {
+                rename_attempt += 1;
+                if crate::lock::is_shutdown_requested()
+                    || cancelled.is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    bail!(
+                        "aborted atomic rename of protected file '{}' because upload worker was cancelled",
+                        dst.display()
                     );
                 }
-                return Err(anyhow::Error::new(err).context(format!(
-                    "failed to atomically replace protected file '{}' from verified staging file '{}'; original '{}' was preserved intact",
-                    dst.display(),
-                    write_target.display(),
-                    dst.display()
-                )));
+                if let Some((hb, started)) = progress {
+                    hb.store(
+                        pack_progress(started.elapsed().as_millis() as u64, false),
+                        Ordering::Relaxed,
+                    );
+                }
+                match fs::rename(&write_target, dst) {
+                    Ok(()) => break,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::Unsupported | io::ErrorKind::AlreadyExists
+                        ) =>
+                    {
+                        warn!(
+                            tmp = %write_target.display(),
+                            dst = %dst.display(),
+                            error = %err,
+                            "FUSE backend refused atomic rename over existing protected file; preserving original file intact"
+                        );
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to atomically replace protected file '{}' from verified staging file '{}'; original '{}' was preserved intact",
+                            dst.display(),
+                            write_target.display(),
+                            dst.display()
+                        )));
+                    }
+                    Err(err) if rename_attempt < max_rename_attempts => {
+                        warn!(
+                            tmp = %write_target.display(),
+                            dst = %dst.display(),
+                            attempt = rename_attempt,
+                            max_attempts = max_rename_attempts,
+                            error = %err,
+                            "transient FUSE error during atomic rename of protected file; retrying"
+                        );
+                        let delay = if verify_retry_base_delay_secs == 0 {
+                            Duration::from_millis(500 * u64::from(rename_attempt))
+                        } else {
+                            retry_backoff(verify_retry_base_delay_secs, rename_attempt)
+                                .min(Duration::from_secs(30))
+                        };
+                        sleep_fn(delay);
+                    }
+                    Err(err) => {
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "failed to atomically replace protected file '{}' from verified staging file '{}'; original '{}' was preserved intact",
+                            dst.display(),
+                            write_target.display(),
+                            dst.display()
+                        )));
+                    }
+                }
             }
         }
 
@@ -3309,6 +3398,13 @@ where
         let src = join_rel_posix(local_repo, rel);
         let dst = join_rel_posix(remote_repo, rel);
         let is_protected = is_protected_repo_file(rel);
+        // B1: Always enforce full SHA-256 verification on tiny crown-jewel metadata files
+        // (`config`, `keys/*`, `snapshots/*`) regardless of `verify_mode` (<10 KiB per sync).
+        let effective_verify_mode = if is_critical_metadata_repo_file(rel) {
+            VerifyMode::Sha256
+        } else {
+            cfg.verify_mode
+        };
 
         let mut succeeded = false;
         let mut last_err = None;
@@ -3326,7 +3422,7 @@ where
             match copy_and_verify_file_with_watchdog(
                 &src,
                 &dst,
-                cfg.verify_mode,
+                effective_verify_mode,
                 bandwidth_bytes_per_sec,
                 is_protected,
                 expected_dev,
@@ -5830,6 +5926,7 @@ CloudDrive on Mac@macfuse0 on /Volumes/CloudDrive (macfuse, nodev, nosuid)
             &progress,
             Instant::now(),
             Some(&shard_filter),
+            None,
             1,
             0,
         )

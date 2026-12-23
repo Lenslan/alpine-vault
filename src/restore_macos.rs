@@ -109,6 +109,7 @@ fn join_fs_root_and_bind(fs_root_posix: &str, bind_src: &str) -> String {
 fn has_linux_incompatible_compose_warnings(warnings: &[String]) -> bool {
     warnings.iter().any(|w| {
         w.contains("mounts Linux host devices")
+            || w.contains("bind-mounts Linux device path")
             || w.contains("Linux physical-NIC driver")
             || w.contains("macvlan")
             || w.contains("ipvlan")
@@ -122,20 +123,44 @@ fn is_linux_bind_propagation_opt(opt: &str) -> bool {
     )
 }
 
+fn is_known_docker_bind_mount_opt(opt: &str) -> bool {
+    matches!(
+        opt.trim().to_ascii_lowercase().as_str(),
+        "ro" | "rw"
+            | "z"
+            | "cached"
+            | "delegated"
+            | "consistent"
+            | "nocopy"
+            | "shared"
+            | "rshared"
+            | "slave"
+            | "rslave"
+            | "private"
+            | "rprivate"
+    )
+}
+
 /// Strips Linux bind-mount propagation tokens (`shared`, `rshared`, `slave`, `rslave`, `private`,
 /// `rprivate`) from the `<dst>[:<opts>]` tail of a short-syntax volume string so macOS Docker
 /// Desktop (VirtioFS / gRPC-FUSE) does not reject `docker compose up -d`.
+/// Uses `rsplit_once(':')` and verifies all trailing tokens are known Docker bind options so
+/// container destination paths containing `:` are never corrupted (C4).
 fn strip_short_syntax_bind_propagation(rest: &str) -> (String, Vec<String>) {
-    let Some((dst, raw_opts)) = rest.split_once(':') else {
+    let Some((dst, raw_opts)) = rest.rsplit_once(':') else {
         return (rest.to_string(), Vec::new());
     };
+    let tokens: Vec<&str> = raw_opts
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || !tokens.iter().all(|t| is_known_docker_bind_mount_opt(t)) {
+        return (rest.to_string(), Vec::new());
+    }
     let mut kept = Vec::new();
     let mut stripped = Vec::new();
-    for tok in raw_opts.split(',') {
-        let t = tok.trim();
-        if t.is_empty() {
-            continue;
-        }
+    for t in tokens {
         if is_linux_bind_propagation_opt(t) {
             stripped.push(t.to_string());
         } else {
@@ -1209,15 +1234,34 @@ fn stage_small_metadata_with_tag(
         return Ok(found);
     }
 
-    // 4. Single multi-pattern `restic find` for manifest.json + system.json (L3), trying all
-    //    candidate intersection directories on schema mismatch.
-    let mut found_paths = Vec::new();
-    match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
-        Ok(matches) => found_paths.extend(matches),
+    // 4. Prefer `restic find` on `system.json` first (far rarer than `manifest.json` which appears
+    //    in every PWA/Node/Chrome directory and can overflow the 16 MiB JSON cap — C14), falling
+    //    back to multi-pattern `manifest.json` + `system.json`.
+    let mut find_candidates: Vec<String> = Vec::new();
+    match repo.find_paths_multi(snapshot, &["system.json"]) {
+        Ok(matches) => {
+            for p in &matches {
+                let norm = normalize_posix_path(p);
+                if let Some(dir) = norm.strip_suffix("/system.json") {
+                    if !dir.is_empty() && !find_candidates.iter().any(|d| d == dir) {
+                        find_candidates.push(dir.to_string());
+                    }
+                }
+            }
+        }
         Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
         Err(_) => {}
     }
-    for candidate in find_all_meta_dirs_from_paths(&found_paths) {
+    if find_candidates.is_empty() {
+        let mut found_paths = Vec::new();
+        match repo.find_paths_multi(snapshot, &["manifest.json", "system.json"]) {
+            Ok(matches) => found_paths.extend(matches),
+            Err(err) if is_fatal_restic_repo_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+        find_candidates = find_all_meta_dirs_from_paths(&found_paths);
+    }
+    for candidate in find_candidates {
         if let Some(found) =
             try_stage_small_metadata_candidate(repo, snapshot, &candidate, stage, &mut tried)?
         {
@@ -1467,6 +1511,100 @@ fn validate_meta_dest_eligible(dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates that `<dest>` and `<dest>/fs` are not symlinks or non-directories, and refuses to
+/// silently merge restored files into a pre-existing non-empty `<dest>/fs` belonging to an
+/// unrelated directory tree (C9).
+fn validate_restore_dest_and_fs_eligible(dest: &Path, fs_root: &Path, meta_dest: &Path) -> Result<()> {
+    for (path, label) in [(dest, "--dest"), (fs_root, "<dest>/fs")] {
+        match fs::symlink_metadata(path) {
+            Ok(sym) if sym.file_type().is_symlink() => {
+                bail!(
+                    "refusing to restore into symbolic link '{}' ({label})",
+                    path.display()
+                );
+            }
+            Ok(sym) if !sym.is_dir() => {
+                bail!(
+                    "refusing to restore into non-directory path '{}' ({label})",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("failed to inspect {label} path '{}'", path.display())));
+            }
+        }
+    }
+
+    if fs_root.is_dir() {
+        let fs_non_empty = fs::read_dir(fs_root)
+            .with_context(|| format!("failed to inspect existing directory '{}'", fs_root.display()))?
+            .next()
+            .is_some();
+        let is_prior_restore = crate::inventory::system::is_verified_alpine_vault_meta_dir(meta_dest)
+            || dest.join("MIGRATION_REPORT.md").is_file();
+        if fs_non_empty && !is_prior_restore {
+            bail!(
+                "refusing to extract into existing non-empty directory '{}' that does not belong to a prior alpine-vault restore; \
+                 choose an empty --dest directory or remove '{}' manually",
+                fs_root.display(),
+                fs_root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Recursively tightens permissions on restored sensitive metadata subtrees (`db_dumps/`,
+/// `docker/`) to `0700` (dirs) and `0600` (files), skipping symlinks so the O(1) `fs::rename`
+/// fast path in `move_dir_into_place` never leaves plaintext secrets readable by group/other (C12).
+#[cfg(unix)]
+fn tighten_restored_meta_permissions(meta_dest: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for rel in ["db_dumps", "docker"] {
+        let root = meta_dest.join(rel);
+        let Ok(root_sym) = fs::symlink_metadata(&root) else {
+            continue;
+        };
+        if root_sym.file_type().is_symlink() || !root_sym.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(sym) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if sym.file_type().is_symlink() {
+                    continue;
+                }
+                if sym.is_dir() {
+                    stack.push(path);
+                } else if sym.is_file() {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+}
+
+fn is_under_macos_docker_default_share_root(dest: &Path) -> bool {
+    let norm = path_to_posix_clean(dest).to_ascii_lowercase();
+    for root in ["/users", "/volumes", "/tmp", "/private", "/var/folders"] {
+        if norm == root || norm.starts_with(&format!("{root}/")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn move_dir_into_place(src: &Path, dst: &Path) -> Result<()> {
     validate_meta_dest_eligible(dst)?;
     if dst.exists() {
@@ -1544,6 +1682,7 @@ struct VolumeImportResult {
     docker_ready: bool,
     imported: Vec<String>,
     fs_fallback_volumes: Vec<String>,
+    empty_volumes: Vec<String>,
 }
 
 const LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
@@ -1560,42 +1699,74 @@ fn should_use_direct_overwrite_for_space(vm_avail_bytes: Option<u64>, tar_len: u
     avail < required
 }
 
+/// Returns `true` when even after wiping `/dst` (reclaiming `existing_vol_bytes`), Docker VM free
+/// space is still below `required_bytes * 1.05`, so wiping `/dst` would destroy existing data
+/// before hitting `ENOSPC` mid-extraction (C11).
+fn direct_overwrite_would_exceed_vm_space(
+    vm_avail_bytes: Option<u64>,
+    existing_vol_bytes: Option<u64>,
+    required_bytes: u64,
+) -> bool {
+    let (Some(avail), Some(existing)) = (vm_avail_bytes, existing_vol_bytes) else {
+        return false;
+    };
+    let effective_avail = avail.saturating_add(existing);
+    let min_needed = required_bytes.saturating_add(required_bytes.saturating_mul(5) / 100);
+    effective_avail < min_needed
+}
+
 fn parse_df_pk_avail_bytes(stdout: &str) -> Option<u64> {
     let data_line = stdout.lines().skip(1).find(|l| !l.trim().is_empty())?;
     let avail_kib = data_line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
     Some(avail_kib.saturating_mul(1024))
 }
 
-fn probe_docker_volume_avail_bytes(
+fn parse_du_sk_bytes(line: &str) -> Option<u64> {
+    let kib = line.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+/// Probes both Docker VM free space (`df -Pk /dst`) and the existing volume's current size
+/// (`du -sk /dst`) in a single lightweight helper container so direct overwrite can verify
+/// `vm_avail + existing_vol_bytes >= required * 1.05` BEFORE wiping `/dst` (C11).
+fn probe_docker_volume_space(
     runner: &dyn CommandRunner,
     vol: &str,
     helper: &str,
-) -> Option<u64> {
+) -> (Option<u64>, Option<u64>) {
     let dst_mount = format!("{vol}:/dst:ro");
-    let out = runner
-        .run(
-            &CommandSpec::new("docker")
-                .args([
-                    "run",
-                    "--rm",
-                    "--user",
-                    "0:0",
-                    "--entrypoint",
-                    "",
-                    "-v",
-                    &dst_mount,
-                    helper,
-                    "df",
-                    "-Pk",
-                    "/dst",
-                ])
-                .timeout_secs(15),
-        )
-        .ok()?;
+    let Ok(out) = runner.run(
+        &CommandSpec::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "--entrypoint",
+                "",
+                "-v",
+                &dst_mount,
+                helper,
+                "sh",
+                "-c",
+                "df -Pk /dst; echo __AV_DU__; du -sk /dst 2>/dev/null || true",
+            ])
+            .timeout_secs(20),
+    ) else {
+        return (None, None);
+    };
     if !out.success() {
-        return None;
+        return (None, None);
     }
-    parse_df_pk_avail_bytes(&out.stdout)
+    let (df_part, du_part) = match out.stdout.split_once("__AV_DU__") {
+        Some((df_s, du_s)) => (df_s, Some(du_s)),
+        None => (out.stdout.as_str(), None),
+    };
+    let avail = parse_df_pk_avail_bytes(df_part);
+    let used = du_part
+        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+        .and_then(parse_du_sk_bytes);
+    (avail, used)
 }
 
 fn cleanup_import_container(runner: &dyn CommandRunner, container_name: &str) {
@@ -1976,9 +2147,22 @@ fn import_named_volumes_with_preflight(
                 && overwrite_volumes
                 && tar_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
             {
-                let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper);
+                let (vm_avail, existing_vol_bytes) = probe_docker_volume_space(runner, vol, helper);
                 let tight = should_use_direct_overwrite_for_space(vm_avail, tar_len);
                 if tight {
+                    if direct_overwrite_would_exceed_vm_space(
+                        vm_avail,
+                        existing_vol_bytes,
+                        tar_len,
+                    ) {
+                        bail!(
+                            "insufficient Docker VM disk space to overwrite volume '{vol}' \
+                             (archive={tar_len} bytes, vm_avail={} bytes, existing_vol={} bytes); \
+                             refusing to wipe existing volume before guaranteed ENOSPC (free space in Docker Desktop/OrbStack VM and retry)",
+                            vm_avail.unwrap_or(0),
+                            existing_vol_bytes.unwrap_or(0)
+                        );
+                    }
                     warn!(
                         volume = %vol,
                         tar_bytes = tar_len,
@@ -2058,21 +2242,24 @@ fn import_named_volumes_with_preflight(
                     cmd_str,
                 ])
             } else if volume_exists && overwrite_volumes {
-                // Single-pass staged extraction into `/dst/.alpine-vault-import-stage` (no redundant
-                // `tar -tf -` pass): if `tar -xpf -` fails (corrupted archive or ENOSPC), `$STAGE`
-                // is removed and original `/dst` data remains completely untouched.
-                let cmd_str = "set -eu; STAGE=/dst/.alpine-vault-import-stage; \
+                // Single-pass staged extraction into a unique per-invocation stage directory (C11)
+                // so archive contents can never collide with `$STAGE`: if `tar -xpf -` fails
+                // (corrupted archive or ENOSPC), `$STAGE` is removed and `/dst` stays untouched.
+                let stage_dir = format!("/dst/.alpine-vault-import-stage-{pid}-{idx}");
+                let cmd_str = format!(
+                    "set -eu; STAGE={stage_dir}; \
                     rm -rf -- \"$STAGE\"; mkdir -p -- \"$STAGE\"; \
                     TAR_OWNER=\"\"; if tar --help 2>&1 | grep -q -- --numeric-owner; then TAR_OWNER=\"--numeric-owner\"; fi; \
                     if ! tar $TAR_OWNER -xpf - -C \"$STAGE\"; then rm -rf -- \"$STAGE\"; exit 1; fi; \
                     ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"; \
                     ORIG_MODE=\"$(stat -c '%a' \"$STAGE\")\"; \
                     chmod u+rwx -- \"$STAGE\"; \
-                    find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {} +; \
-                    find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {} /dst/ \\;; \
+                    find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {{}} +; \
+                    find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {{}} /dst/ \\;; \
                     chown \"$ORIG_UID_GID\" /dst; \
                     chmod \"$ORIG_MODE\" /dst; \
-                    rmdir -- \"$STAGE\"";
+                    rmdir -- \"$STAGE\""
+                );
                 CommandSpec::new("docker").args([
                     "run",
                     "-i",
@@ -2088,7 +2275,7 @@ fn import_named_volumes_with_preflight(
                     helper,
                     "sh",
                     "-c",
-                    cmd_str,
+                    &cmd_str,
                 ])
             } else {
                 let cmd_str = "set -eu; \
@@ -2156,9 +2343,22 @@ fn import_named_volumes_with_preflight(
                 && overwrite_volumes
                 && dir_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
             {
-                let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper);
+                let (vm_avail, existing_vol_bytes) = probe_docker_volume_space(runner, vol, helper);
                 let tight = should_use_direct_overwrite_for_space(vm_avail, dir_len);
                 if tight {
+                    if direct_overwrite_would_exceed_vm_space(
+                        vm_avail,
+                        existing_vol_bytes,
+                        dir_len,
+                    ) {
+                        bail!(
+                            "insufficient Docker VM disk space to overwrite volume '{vol}' \
+                             (data={dir_len} bytes, vm_avail={} bytes, existing_vol={} bytes); \
+                             refusing to wipe existing volume before guaranteed ENOSPC (free space in Docker Desktop/OrbStack VM and retry)",
+                            vm_avail.unwrap_or(0),
+                            existing_vol_bytes.unwrap_or(0)
+                        );
+                    }
                     warn!(
                         volume = %vol,
                         data_bytes = dir_len,
@@ -2175,20 +2375,24 @@ fn import_named_volumes_with_preflight(
                 "set -eu; \
                  find /dst -maxdepth 1 ! -path /dst -exec rm -rf -- {} +; \
                  cp -a /src/. /dst/"
+                    .to_string()
             } else if volume_exists && overwrite_volumes {
-                "set -eu; STAGE=/dst/.alpine-vault-import-stage; \
-                 rm -rf -- \"$STAGE\"; mkdir -p -- \"$STAGE\"; \
-                 if ! cp -a /src/. \"$STAGE\"/; then rm -rf -- \"$STAGE\"; exit 1; fi; \
-                 ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"; \
-                 ORIG_MODE=\"$(stat -c '%a' \"$STAGE\")\"; \
-                 chmod u+rwx -- \"$STAGE\"; \
-                 find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {} +; \
-                 find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {} /dst/ \\;; \
-                 chown \"$ORIG_UID_GID\" /dst; \
-                 chmod \"$ORIG_MODE\" /dst; \
-                 rmdir -- \"$STAGE\""
+                let stage_dir = format!("/dst/.alpine-vault-import-stage-{pid}-{idx}");
+                format!(
+                    "set -eu; STAGE={stage_dir}; \
+                     rm -rf -- \"$STAGE\"; mkdir -p -- \"$STAGE\"; \
+                     if ! cp -a /src/. \"$STAGE\"/; then rm -rf -- \"$STAGE\"; exit 1; fi; \
+                     ORIG_UID_GID=\"$(stat -c '%u:%g' \"$STAGE\")\"; \
+                     ORIG_MODE=\"$(stat -c '%a' \"$STAGE\")\"; \
+                     chmod u+rwx -- \"$STAGE\"; \
+                     find /dst -maxdepth 1 ! -path /dst ! -path \"$STAGE\" -exec rm -rf -- {{}} +; \
+                     find \"$STAGE\" -maxdepth 1 ! -path \"$STAGE\" -exec mv -- {{}} /dst/ \\;; \
+                     chown \"$ORIG_UID_GID\" /dst; \
+                     chmod \"$ORIG_MODE\" /dst; \
+                     rmdir -- \"$STAGE\""
+                )
             } else {
-                "cp -a /src/. /dst/"
+                "cp -a /src/. /dst/".to_string()
             };
             let mut spec = CommandSpec::new("docker").args([
                 "run",
@@ -2206,7 +2410,7 @@ fn import_named_volumes_with_preflight(
                 helper,
                 "sh",
                 "-c",
-                copy_cmd,
+                &copy_cmd,
             ]);
             if let Some(secs) = volume_timeout_secs.filter(|&s| s > 0) {
                 spec = spec.timeout_secs(secs);
@@ -2243,6 +2447,7 @@ fn import_named_volumes_with_preflight(
                 fallback_dir = %host_vol_data.display(),
                 "created empty Docker volume; neither tar archive nor restored _data directory was found"
             );
+            result.empty_volumes.push(vol.to_string());
         }
     }
 
@@ -2374,7 +2579,7 @@ pub fn run_restore_macos_with_tuning(
     let current_home = std::env::var("HOME").ok();
     validate_macos_restore_dest_path(&dest, current_home.as_deref())?;
 
-    let repo = ResticRepo::new(
+    let mut repo = ResticRepo::new(
         runner,
         &opts.repo,
         &opts.password_file,
@@ -2382,6 +2587,10 @@ pub fn run_restore_macos_with_tuning(
     )
     .with_no_lock(true)
     .with_tuning(tuning);
+    // C14: Avoid populating `~/Library/Caches/restic` during `--dry-run` when `--cache-dir` is unset.
+    if opts.dry_run && opts.cache_dir.is_none() {
+        repo = repo.with_no_cache(true);
+    }
     // L4: When resolving `"latest"`, capture the matched SnapshotInfo in one `restic snapshots`
     // call so `meta_dir:` tag discovery reuses it without a second `restic snapshots --json` call.
     let (effective_snapshot, cached_meta_dir_tag, tag_already_resolved) =
@@ -2503,8 +2712,22 @@ pub fn run_restore_macos_with_tuning(
         .as_ref()
         .map(|_| dest.join("docker-compose.macos.yml"));
 
-    // M10: Validate `<dest>/meta` eligibility BEFORE `--dry-run` returns or multi-GB downloads start.
+    // M10 / C9: Validate `<dest>`, `<dest>/fs`, and `<dest>/meta` eligibility BEFORE `--dry-run`
+    // returns or multi-GB downloads start.
+    validate_restore_dest_and_fs_eligible(&dest, &fs_root, &meta_dest)?;
     validate_meta_dest_eligible(&meta_dest)?;
+
+    // C4: Warn when `--dest` is outside macOS Docker Desktop's default File Sharing roots if
+    // Docker compose services with bind mounts will be generated.
+    if planned_compose_path.is_some()
+        && cfg!(target_os = "macos")
+        && !is_under_macos_docker_default_share_root(&dest)
+    {
+        compose_warnings.push(format!(
+            "--dest '{}' is outside macOS Docker Desktop default File Sharing roots (/Users, /Volumes, /tmp, /private, /var/folders); add it in Docker Desktop -> Settings -> Resources -> File Sharing before running `docker compose up -d`",
+            dest.display()
+        ));
+    }
 
     if opts.dry_run {
         info!(
@@ -2553,6 +2776,33 @@ pub fn run_restore_macos_with_tuning(
         }
     }
 
+    // C14: Check available disk space on `--dest` BEFORE extracting multi-GB `meta/` (including
+    // `docker/volume_archives/*.tar`) rather than after.
+    match crate::lock::available_space_gib(&dest) {
+        Ok(avail_gib) => {
+            if avail_gib < 2 {
+                warn!(
+                    dest = %dest.display(),
+                    available_gib = avail_gib,
+                    "low free disk space on macOS restore destination (< 2 GiB)"
+                );
+            } else {
+                info!(
+                    dest = %dest.display(),
+                    available_gib = avail_gib,
+                    "verified available disk space on macOS restore destination"
+                );
+            }
+        }
+        Err(err) => {
+            warn!(
+                dest = %dest.display(),
+                error = %err,
+                "could not determine available disk space on macOS restore destination"
+            );
+        }
+    }
+
     // Extract full meta_dir (including Brewfile, db_dumps, volume_archives) into a staging
     // directory inside `dest` (same filesystem) and move into `<dest>/meta` via O(1) rename.
     let full_meta_stage = tempfile::tempdir_in(&dest).with_context(|| {
@@ -2590,6 +2840,9 @@ pub fn run_restore_macos_with_tuning(
                 "failed to set 0700 permissions on restored metadata directory"
             );
         }
+        // C12: Recursively tighten permissions on `db_dumps/` and `docker/` even when
+        // `move_dir_into_place` took the O(1) `fs::rename` fast path.
+        tighten_restored_meta_permissions(&meta_dest);
     }
     drop(full_meta_stage);
 
@@ -2659,31 +2912,6 @@ pub fn run_restore_macos_with_tuning(
                     "narrowed Docker volumes extraction to only named volume(s) missing `.tar` archives"
                 );
             }
-        }
-    }
-
-    match crate::lock::available_space_gib(&dest) {
-        Ok(avail_gib) => {
-            if avail_gib < 2 {
-                warn!(
-                    dest = %dest.display(),
-                    available_gib = avail_gib,
-                    "low free disk space on macOS restore destination (< 2 GiB)"
-                );
-            } else {
-                info!(
-                    dest = %dest.display(),
-                    available_gib = avail_gib,
-                    "verified available disk space on macOS restore destination"
-                );
-            }
-        }
-        Err(err) => {
-            warn!(
-                dest = %dest.display(),
-                error = %err,
-                "could not determine available disk space on macOS restore destination"
-            );
         }
     }
 
@@ -2775,7 +3003,7 @@ pub fn run_restore_macos_with_tuning(
     }
 
     let vol_timeout = (opts.volume_timeout_secs > 0).then_some(opts.volume_timeout_secs);
-    let vol_import = import_named_volumes_with_preflight(
+    let vol_import = match import_named_volumes_with_preflight(
         runner,
         vol_preflight,
         &meta_dest,
@@ -2785,7 +3013,39 @@ pub fn run_restore_macos_with_tuning(
         opts.overwrite_volumes,
         opts.cleanup_archives,
         vol_timeout,
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(vol_err) => {
+            // C10: Write best-effort compose file & MIGRATION_REPORT.md even when volume import
+            // fails partway so operators have full diagnostics and db_dumps instructions.
+            compose_warnings.push(format!(
+                "Docker named volume import failed before startup: {vol_err:#}"
+            ));
+            if let (Some(ref compose_path), Some(ref yaml)) =
+                (&planned_compose_path, &remapped_compose)
+            {
+                let _ = write_file_mode_0600(compose_path, yaml);
+            }
+            let report_md = generate_migration_report(
+                &manifest,
+                &dest,
+                &compose_warnings,
+                &[],
+                apk_world.as_deref(),
+                host_services_json.as_deref(),
+                (!host_arch.is_empty()).then_some(host_arch.as_str()),
+                &local_build_images,
+            );
+            if let Err(write_err) = write_file_mode_0600(&report_path, &report_md) {
+                warn!(
+                    path = %report_path.display(),
+                    error = %write_err,
+                    "failed to write best-effort MIGRATION_REPORT.md after volume import failure"
+                );
+            }
+            return Err(vol_err);
+        }
+    };
     let docker_ready = if !manifest.named_volumes.is_empty() {
         vol_import.docker_ready
     } else if planned_compose_path.is_some()
@@ -2802,6 +3062,17 @@ pub fn run_restore_macos_with_tuning(
     };
 
     let imported_volumes = vol_import.imported;
+    let has_empty_volumes = !vol_import.empty_volumes.is_empty();
+    if has_empty_volumes {
+        // C10: Surface volumes that had neither a `.tar` archive nor restored `_data` dir in
+        // MIGRATION_REPORT.md and skip automatic `docker compose up -d` so databases do not
+        // initialize blank data into empty volumes.
+        compose_warnings.push(format!(
+            "Docker named volume(s) {} were created EMPTY because neither a `.tar` archive nor a restored `_data` directory was found in the snapshot; \
+             skipping automatic `docker compose up -d` so containers do not initialize blank databases (restore data or SQL dumps from meta/db_dumps/ before starting)",
+            vol_import.empty_volumes.join(", ")
+        ));
+    }
     // H4: Only delete `archive_dir` when it is a real non-symlink directory confined under `meta_dest`.
     if opts.cleanup_archives
         && docker_ready
@@ -2864,6 +3135,7 @@ pub fn run_restore_macos_with_tuning(
         if !opts.no_start
             && !skip_start_for_cross_arch
             && !skip_start_for_linux_incompat
+            && !has_empty_volumes
             && docker_ready
         {
             let compose_str = compose_path.to_string_lossy().into_owned();
@@ -3287,7 +3559,7 @@ services:
         let rel_dest = PathBuf::from("relative_dry_restore_dir");
         let dry_inner = MockRunner::new();
         dry_inner.push_response(
-            "restic --no-lock ls -- latest",
+            "restic --no-cache --no-lock ls -- latest",
             CommandOutput::ok(
                 "/srv/node_modules/x/manifest.json\n/custom/meta/manifest.json\n/custom/meta/system.json\n/etc/hosts\n",
             ),
@@ -5683,5 +5955,47 @@ services:
             );
             assert!(outside_file.exists());
         }
+    }
+
+    #[test]
+    fn test_round1_macos_restore_colon_dest_dev_warning_space_check_and_non_empty_fs_guard() {
+        // C4: Container destination path containing `:` is preserved intact when stripping propagation
+        let (clean, stripped) =
+            strip_short_syntax_bind_propagation("/data/foo:bar:ro,rprivate");
+        assert_eq!(clean, "/data/foo:bar:ro");
+        assert_eq!(stripped, vec!["rprivate".to_string()]);
+
+        let (untouched, stripped_none) =
+            strip_short_syntax_bind_propagation("/data/2026:backup");
+        assert_eq!(untouched, "/data/2026:backup");
+        assert!(stripped_none.is_empty());
+
+        // C15: `/dev/...` bind-mount warning is recognized as Linux-incompatible
+        assert!(has_linux_incompatible_compose_warnings(&[
+            "service 'vpn' bind-mounts Linux device path '/dev/net/tun' in volumes, which may not exist on macOS Docker VM".to_string()
+        ]));
+
+        // C11: direct overwrite space guard refuses to wipe volume when vm_avail + existing < required * 1.05
+        assert!(direct_overwrite_would_exceed_vm_space(
+            Some(500),
+            Some(400),
+            1000
+        ));
+        assert!(!direct_overwrite_would_exceed_vm_space(
+            Some(700),
+            Some(500),
+            1000
+        ));
+
+        // C9: Non-empty unrelated `<dest>/fs` is rejected before extraction
+        let dir = tempfile::tempdir().unwrap();
+        let fs_root = dir.path().join("fs");
+        let meta_dest = dir.path().join("meta");
+        fs::create_dir_all(&fs_root).unwrap();
+        fs::write(fs_root.join("unrelated.txt"), b"user data").unwrap();
+        assert!(
+            validate_restore_dest_and_fs_eligible(dir.path(), &fs_root, &meta_dest).is_err(),
+            "non-empty unrelated <dest>/fs must be refused"
+        );
     }
 }

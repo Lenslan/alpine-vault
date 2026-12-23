@@ -366,6 +366,16 @@ impl BoundedStdoutState {
         }
     }
 
+    fn take(&mut self) -> Vec<u8> {
+        let out = self.snapshot();
+        self.tail.clear();
+        self.tail_bytes = 0;
+        self.errors.clear();
+        self.pinned_errors.clear();
+        self.summary.clear();
+        out
+    }
+
     fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             self.tail_bytes
@@ -521,6 +531,19 @@ fn read_filtered_stdout<R: Read>(
 }
 
 const MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of stderr lines emitted to tracing logs per subprocess invocation when
+/// `stream_stderr(true)` is enabled, preventing error storms (e.g. macOS TCC revocation or FUSE
+/// outages) from filling `/var/log/alpine-vault.log` or `~/Library/Logs/alpine-vault.log`.
+const MAX_STREAMED_STDERR_LINES: usize = 4096;
+/// Maximum total stderr bytes emitted to tracing logs per subprocess invocation.
+const MAX_STREAMED_STDERR_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes logged per individual streamed stderr line.
+const MAX_STREAMED_STDERR_LINE_BYTES: usize = 4096;
+
+fn bytes_into_utf8_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
 
 fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
     if limit == 0 || data.is_empty() {
@@ -558,6 +581,13 @@ struct BoundedStderrState {
 }
 
 impl BoundedStderrState {
+    fn take(&mut self) -> Vec<u8> {
+        let out = self.snapshot();
+        self.tail.clear();
+        self.pinned_errors.clear();
+        out
+    }
+
     fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tail.len() + self.pinned_errors.len() + 1);
         out.extend(self.tail.iter().copied());
@@ -614,6 +644,9 @@ fn read_bounded_stderr_into<R: Read>(
         } else {
             limit.max(64 * 1024)
         };
+        let mut streamed_lines: usize = 0;
+        let mut streamed_bytes: usize = 0;
+        let mut stream_suppressed = false;
         loop {
             let n = read_line_capped(&mut reader, &mut line_buf, max_line)?;
             if n == 0 {
@@ -632,10 +665,41 @@ fn read_bounded_stderr_into<R: Read>(
                 }
             }
             if let Some(program) = stream_program {
-                let line_lossy = String::from_utf8_lossy(&line_buf);
-                let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
-                if !trimmed.is_empty() {
-                    tracing::info!(cmd = %program, "{trimmed}");
+                if !stream_suppressed {
+                    let line_lossy = String::from_utf8_lossy(&line_buf);
+                    let trimmed = line_lossy.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        let log_slice = if trimmed.len() > MAX_STREAMED_STDERR_LINE_BYTES {
+                            let mut cut = MAX_STREAMED_STDERR_LINE_BYTES;
+                            while cut > 0 && !trimmed.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            &trimmed[..cut]
+                        } else {
+                            trimmed
+                        };
+                        let next_lines = streamed_lines.saturating_add(1);
+                        let next_bytes = streamed_bytes.saturating_add(log_slice.len());
+                        if next_lines > MAX_STREAMED_STDERR_LINES
+                            || next_bytes > MAX_STREAMED_STDERR_BYTES
+                        {
+                            stream_suppressed = true;
+                            tracing::warn!(
+                                cmd = %program,
+                                streamed_lines,
+                                streamed_bytes,
+                                "suppressing further streamed stderr log lines for this command to protect local disk space (pipe continues draining to EOF and rolling tail remains retained)"
+                            );
+                        } else {
+                            streamed_lines = next_lines;
+                            streamed_bytes = next_bytes;
+                            if log_slice.len() < trimmed.len() {
+                                tracing::info!(cmd = %program, "{log_slice}...(truncated)");
+                            } else {
+                                tracing::info!(cmd = %program, "{log_slice}");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -684,6 +748,18 @@ enum SharedPipeBuffer {
 }
 
 impl SharedPipeBuffer {
+    fn take(&self) -> Vec<u8> {
+        match self {
+            Self::Raw(buf) => std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::BoundedStdout(state) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).take()
+            }
+            Self::BoundedStderr(state) => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).take()
+            }
+        }
+    }
+
     fn snapshot(&self) -> Vec<u8> {
         match self {
             Self::Raw(buf) => buf.lock().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -827,8 +903,8 @@ fn join_pipe_reader_with_timeout(
         return Vec::new();
     };
     match handle.done_rx.recv_timeout(timeout) {
-        Ok(Ok(())) => handle.buffer.snapshot(),
-        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => handle.buffer.snapshot(),
+        Ok(Ok(())) => handle.buffer.take(),
+        Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => handle.buffer.take(),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             let partial = handle.buffer.snapshot();
             tracing::warn!(
@@ -1150,12 +1226,38 @@ impl CommandRunner for RealRunner {
 
         Ok(CommandOutput {
             status_code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: bytes_into_utf8_lossy(stdout),
+            stderr: bytes_into_utf8_lossy(stderr),
         })
     }
 
     fn run_to_file(&self, spec: &CommandSpec, stdout_path: &Path) -> Result<CommandOutput> {
+        // Refuse to write through a symlink or over a non-regular file (e.g. FIFO/device/dir).
+        match std::fs::symlink_metadata(stdout_path) {
+            Ok(sym) if sym.file_type().is_symlink() => {
+                bail!(
+                    "refusing to write command `{}` output to symbolic link '{}'",
+                    spec.program,
+                    stdout_path.display()
+                );
+            }
+            Ok(sym) if !sym.file_type().is_file() => {
+                bail!(
+                    "refusing to write command `{}` output to non-regular path '{}'",
+                    spec.program,
+                    stdout_path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err).context(format!(
+                    "failed to inspect output path '{}' for command `{}`",
+                    stdout_path.display(),
+                    spec.program
+                )));
+            }
+        }
         let file = {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
@@ -1173,6 +1275,18 @@ impl CommandRunner for RealRunner {
                 spec.program
             )
         })?;
+        // Unconditionally tighten permissions to 0600 on Unix even when truncating a pre-existing file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "failed to enforce 0600 permissions on output file '{}'",
+                        stdout_path.display()
+                    )
+                })?;
+        }
 
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args);
@@ -1254,7 +1368,7 @@ impl CommandRunner for RealRunner {
         Ok(CommandOutput {
             status_code,
             stdout: String::new(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stderr: bytes_into_utf8_lossy(stderr),
         })
     }
 
@@ -1330,8 +1444,8 @@ impl CommandRunner for RealRunner {
 
         Ok(CommandOutput {
             status_code: status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            stdout: bytes_into_utf8_lossy(stdout),
+            stderr: bytes_into_utf8_lossy(stderr),
         })
     }
 }
@@ -2299,6 +2413,28 @@ mod tests {
         assert!(
             pinned_str.contains(critical_err),
             "priority error on stderr must be pinned behind trailing error storms: {pinned_str}"
+        );
+    }
+
+    #[test]
+    fn test_round1_runner_bytes_into_utf8_lossy_and_stream_cap_drains_eof() {
+        // A6: zero-copy valid UTF-8 conversion + lossy invalid UTF-8 fallback
+        assert_eq!(bytes_into_utf8_lossy(b"hello-utf8".to_vec()), "hello-utf8");
+        assert!(bytes_into_utf8_lossy(vec![b'a', 0xff, b'b']).contains('\u{FFFD}'));
+
+        // A2: huge stderr storm (> MAX_STREAMED_STDERR_LINES) still drains to EOF and retains tail
+        let mut storm = String::new();
+        for i in 0..(MAX_STREAMED_STDERR_LINES + 50) {
+            storm.push_str(&format!("noise-line-{i:05}\n"));
+        }
+        storm.push_str("final-tail-marker\n");
+        let captured =
+            read_bounded_stderr(std::io::Cursor::new(storm.as_bytes()), 2048, Some("restic"))
+                .expect("streamed stderr must drain to EOF even after log suppression");
+        let tail = String::from_utf8_lossy(&captured);
+        assert!(
+            tail.contains("final-tail-marker"),
+            "rolling tail must remain intact after streaming suppression: {tail}"
         );
     }
 }

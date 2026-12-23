@@ -579,39 +579,77 @@ fn check_unix_parent_dir_security(
     report: &mut ValidationReport,
 ) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+    let abs_path = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
     };
-    if let Ok(parent_meta) = std::fs::metadata(parent) {
-        let pmode = parent_meta.permissions().mode();
-        if (pmode & 0o022) != 0 && (pmode & 0o1000) == 0 {
-            report.push_error(
-                field,
-                format!(
-                    "parent directory '{}' of {label} is writable by group/other without sticky bit (mode {:04o}), allowing local file replacement",
-                    parent.display(),
-                    pmode & 0o7777
-                ),
-                Some(format!("Run: chmod 700 {}", parent.display())),
-            );
+    let my_uid = crate::platform::current_effective_uid();
+    let mut cur_opt = abs_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut is_immediate_parent = true;
+    while let Some(cur) = cur_opt {
+        let dir_desc = if is_immediate_parent {
+            "parent directory"
+        } else {
+            "ancestor directory"
+        };
+        if let Ok(sym_meta) = std::fs::symlink_metadata(cur) {
+            if sym_meta.file_type().is_symlink() {
+                if let Some(uid) = my_uid {
+                    if sym_meta.uid() != uid && sym_meta.uid() != 0 {
+                        report.push_error(
+                            field,
+                            format!(
+                                "{dir_desc} '{}' of {label} is a symbolic link owned by untrusted UID {} (current effective UID is {}), allowing path redirection",
+                                cur.display(),
+                                sym_meta.uid(),
+                                uid
+                            ),
+                            Some(format!(
+                                "Place {label} under a trusted directory path owned by UID {uid} (or root)."
+                            )),
+                        );
+                    }
+                }
+            }
         }
-        if let Some(my_uid) = crate::platform::current_effective_uid() {
-            if parent_meta.uid() != my_uid && parent_meta.uid() != 0 {
+        if let Ok(dir_meta) = std::fs::metadata(cur) {
+            let pmode = dir_meta.permissions().mode();
+            if (pmode & 0o022) != 0 && (pmode & 0o1000) == 0 {
                 report.push_error(
                     field,
                     format!(
-                        "parent directory '{}' of {label} is owned by untrusted UID {} (current effective UID is {}), allowing local file replacement",
-                        parent.display(),
-                        parent_meta.uid(),
-                        my_uid
+                        "{dir_desc} '{}' of {label} is writable by group/other without sticky bit (mode {:04o}), allowing local file replacement",
+                        cur.display(),
+                        pmode & 0o7777
                     ),
-                    Some(format!(
-                        "Place {label} in a directory owned by UID {my_uid} (or root) with mode 0700."
-                    )),
+                    Some(format!("Run: chmod 700 {}", cur.display())),
                 );
             }
+            if let Some(uid) = my_uid {
+                if dir_meta.uid() != uid && dir_meta.uid() != 0 {
+                    report.push_error(
+                        field,
+                        format!(
+                            "{dir_desc} '{}' of {label} is owned by untrusted UID {} (current effective UID is {}), allowing local file replacement",
+                            cur.display(),
+                            dir_meta.uid(),
+                            uid
+                        ),
+                        Some(format!(
+                            "Place {label} in a directory owned by UID {uid} (or root) with mode 0700."
+                        )),
+                    );
+                }
+            }
         }
+        if cur == Path::new("/") {
+            break;
+        }
+        is_immediate_parent = false;
+        cur_opt = cur.parent().filter(|p| !p.as_os_str().is_empty());
     }
 }
 
@@ -724,6 +762,23 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
         if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
             if sym_meta.file_type().is_symlink() {
                 is_symlink = true;
+                if let Some(my_uid) = crate::platform::current_effective_uid() {
+                    if sym_meta.uid() != my_uid && sym_meta.uid() != 0 {
+                        report.push_error(
+                            "config_file",
+                            format!(
+                                "config file symbolic link '{}' is owned by untrusted UID {} (current effective UID is {}), allowing link retargeting",
+                                path.display(),
+                                sym_meta.uid(),
+                                my_uid
+                            ),
+                            Some(format!(
+                                "Replace symlink '{}' with a regular file owned by UID {my_uid} (mode 0600).",
+                                path.display()
+                            )),
+                        );
+                    }
+                }
                 report.push_warn(
                     "config_file",
                     format!(
@@ -2319,6 +2374,21 @@ fn validate_filesystem(cfg: &Config, os: TargetOs, report: &mut ValidationReport
                             if let Ok(sym_meta) = std::fs::symlink_metadata(pw_path) {
                                 if sym_meta.file_type().is_symlink() {
                                     pw_is_symlink = true;
+                                    if let Some(my_uid) = crate::platform::current_effective_uid() {
+                                        if sym_meta.uid() != my_uid && sym_meta.uid() != 0 {
+                                            report.push_error(
+                                                "repository.password_file",
+                                                format!(
+                                                    "password file symbolic link '{pw_str}' is owned by untrusted UID {} (current effective UID is {}), allowing link retargeting",
+                                                    sym_meta.uid(),
+                                                    my_uid
+                                                ),
+                                                Some(format!(
+                                                    "Replace symlink '{pw_str}' with a regular file owned by UID {my_uid} (mode 0600)."
+                                                )),
+                                            );
+                                        }
+                                    }
                                     report.push_warn(
                                         "repository.password_file",
                                         format!(

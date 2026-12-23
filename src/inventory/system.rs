@@ -226,6 +226,24 @@ fn is_docker_missing_container_error(stderr: &str) -> bool {
         || lower.contains("not found")
 }
 
+/// Returns true iff `stderr` has at least one non-empty line and EVERY non-empty line indicates a
+/// missing/vanished container (preventing a real daemon/permission error in the same batch from
+/// being swallowed alongside a vanished container — B5).
+fn all_docker_stderr_lines_are_missing_container(stderr: &str) -> bool {
+    let mut saw_line = false;
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if !is_docker_missing_container_error(trimmed) {
+            return false;
+        }
+    }
+    saw_line
+}
+
 fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -> Result<Vec<Value>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -239,7 +257,7 @@ fn inspect_docker_containers_batch(runner: &dyn CommandRunner, ids: &[String]) -
             .context("failed to parse `docker inspect` JSON array output"),
         Ok(out) => {
             if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
-                if !arr.is_empty() && is_docker_missing_container_error(&out.stderr) {
+                if !arr.is_empty() && all_docker_stderr_lines_are_missing_container(&out.stderr) {
                     tracing::warn!(
                         exit_code = out.status_code,
                         surviving = arr.len(),
@@ -315,7 +333,8 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Resu
             Ok(out) if out.success() => return Ok(Some(out.stdout)),
             Ok(out) => {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(out.stdout.trim()) {
-                    if !arr.is_empty() && is_docker_missing_container_error(&out.stderr) {
+                    if !arr.is_empty() && all_docker_stderr_lines_are_missing_container(&out.stderr)
+                    {
                         tracing::warn!(
                             exit_code = out.status_code,
                             surviving = arr.len(),
@@ -383,7 +402,8 @@ fn inspect_docker_containers(runner: &dyn CommandRunner, ids: &[String]) -> Resu
     if all_entries.is_empty() {
         Ok(None)
     } else {
-        Ok(serde_json::to_string_pretty(&all_entries).ok())
+        // Use compact JSON for multi-batch (>100 containers) inspect output to reduce peak RAM and disk usage.
+        Ok(serde_json::to_string(&all_entries).ok())
     }
 }
 
@@ -2104,5 +2124,44 @@ enabled = false
             !d5.path().join("db_dumps").exists(),
             "empty db_dumps dir must also be cleaned on mid-Stage 2 failure to avoid doctor false-positive"
         );
+    }
+
+    #[test]
+    fn test_round1_batch_docker_inspect_rejects_mixed_vanished_and_daemon_error() {
+        // B5: If stderr has both a vanished container AND a real daemon/permission error,
+        // batch inspect must NOT accept partial stdout; it must fall back per-container and bail.
+        assert!(all_docker_stderr_lines_are_missing_container(
+            "Error: No such object: tmp1\nError: No such container: tmp2\n"
+        ));
+        assert!(!all_docker_stderr_lines_are_missing_container(
+            "Error: No such object: tmp1\nError response from daemon: overlay2 I/O error\n"
+        ));
+
+        let mock = MockRunner::new();
+        mock.push_response(
+            "docker inspect c1 c2 c3",
+            CommandOutput {
+                status_code: 1,
+                stdout: sample_inspect_json().to_string(),
+                stderr: "Error: No such object: c2\nError response from daemon: storage driver error\n"
+                    .to_string(),
+            },
+        );
+        mock.push_response("docker inspect c1", CommandOutput::ok(sample_inspect_json()));
+        mock.push_response(
+            "docker inspect c2",
+            CommandOutput::err(1, "Error: No such object: c2"),
+        );
+        mock.push_response(
+            "docker inspect c3",
+            CommandOutput::err(1, "Error response from daemon: storage driver error"),
+        );
+
+        let err = inspect_docker_containers(
+            &mock,
+            &["c1".to_string(), "c2".to_string(), "c3".to_string()],
+        )
+        .expect_err("mixed vanished + daemon error must fail instead of silently omitting c3");
+        assert!(err.to_string().contains("non-vanished error"));
     }
 }

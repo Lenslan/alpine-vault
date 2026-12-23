@@ -590,12 +590,14 @@ impl<'a> ResticRepo<'a> {
                 .or(self.check_tmpdir_base.as_deref())
             {
                 let base_path = Path::new(base_dir);
+                let repo_prefix = check_tmpdir_prefix_for_repo(&self.repo_path);
                 let created_tmp = std::fs::create_dir_all(base_path).ok().and_then(|()| {
-                    // M18: Reclaim any stale `.alpine-vault-check-tmp-*` dirs left by a prior
-                    // SIGKILL/OOM crash before creating a fresh temp dir.
-                    sweep_stale_check_tmpdirs(base_path);
+                    // M18 / B8: Reclaim stale `.alpine-vault-check-tmp-<repo_hash12>-*` dirs left
+                    // by a prior SIGKILL/OOM crash for THIS repository only so concurrent
+                    // multi-config `verify` runs sharing a parent/cache dir never wipe each other.
+                    sweep_stale_check_tmpdirs(base_path, &repo_prefix);
                     tempfile::Builder::new()
-                        .prefix(".alpine-vault-check-tmp-")
+                        .prefix(&repo_prefix)
                         .tempdir_in(base_path)
                         .ok()
                 });
@@ -952,16 +954,33 @@ pub fn escape_restic_pattern(literal_path: &str) -> String {
     out
 }
 
-/// Removes leftover `.alpine-vault-check-tmp-*` directories under `base_path` left behind by an
-/// earlier `SIGKILL`/OOM crash during `restic check` (M18).
-fn sweep_stale_check_tmpdirs(base_path: &Path) {
+/// Computes a per-repository temp directory prefix `.alpine-vault-check-tmp-<hash12>-` so
+/// concurrent `verify` processes on distinct configs sharing a parent/cache dir never sweep
+/// each other's active `restic check` `TMPDIR` (B8).
+fn check_tmpdir_prefix_for_repo(repo_path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let norm = crate::platform::normalize_posix_path(repo_path);
+    let mut hasher = Sha256::new();
+    hasher.update(norm.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!(".alpine-vault-check-tmp-{hex}-")
+}
+
+/// Removes leftover `prefix*` directories under `base_path` left behind by an
+/// earlier `SIGKILL`/OOM crash during `restic check` (M18 / B8).
+fn sweep_stale_check_tmpdirs(base_path: &Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(base_path) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if !name_str.starts_with(".alpine-vault-check-tmp-") {
+        if !name_str.starts_with(prefix) {
             continue;
         }
         let path = entry.path();
@@ -2068,15 +2087,25 @@ mod tests {
             "/var/backups/alpine-vault/meta"
         );
 
-        // M18: sweep_stale_check_tmpdirs cleans leftover `.alpine-vault-check-tmp-*` dirs only
+        // M18 / B8: sweep_stale_check_tmpdirs cleans leftover dirs for THIS repo only,
+        // preserving concurrent multi-config verify tmpdirs for other repos.
         let dir = tempfile::tempdir().unwrap();
-        let stale = dir.path().join(".alpine-vault-check-tmp-old123");
+        let prefix_a = check_tmpdir_prefix_for_repo("/var/backups/repo-a");
+        let prefix_b = check_tmpdir_prefix_for_repo("/var/backups/repo-b");
+        assert_ne!(prefix_a, prefix_b);
+        let stale_a = dir.path().join(format!("{prefix_a}old123"));
+        let active_b = dir.path().join(format!("{prefix_b}live456"));
         let keep = dir.path().join("keep-dir");
-        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&stale_a).unwrap();
+        std::fs::create_dir_all(&active_b).unwrap();
         std::fs::create_dir_all(&keep).unwrap();
-        std::fs::write(stale.join("leftover"), b"x").unwrap();
-        sweep_stale_check_tmpdirs(dir.path());
-        assert!(!stale.exists(), "stale check tmpdir must be swept");
+        std::fs::write(stale_a.join("leftover"), b"x").unwrap();
+        sweep_stale_check_tmpdirs(dir.path(), &prefix_a);
+        assert!(!stale_a.exists(), "stale check tmpdir for repo-a must be swept");
+        assert!(
+            active_b.exists(),
+            "active check tmpdir for concurrent repo-b must be preserved"
+        );
         assert!(keep.exists(), "unrelated dir must be preserved");
 
         // L4 + L3: resolve_snapshot_info returns ID + SnapshotInfo in 1 call, and find_paths_multi

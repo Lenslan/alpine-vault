@@ -9,9 +9,11 @@ use serde::Serialize;
 use crate::backup::{
     existing_last_run_path, existing_quiesced_state_path, fallback_last_run_path,
     fallback_quiesced_state_path, last_run_path, legacy_last_run_path, quiesced_state_path,
-    LastRunReport,
+    resolve_host_id, LastRunReport,
 };
-use crate::cloud_sync::{run_with_timeout, sha256_file, verify_cloud_mount_health};
+use crate::cloud_sync::{
+    compute_mirror_owner_id, run_with_timeout, sha256_file, verify_cloud_mount_health,
+};
 use crate::config::{
     load_and_validate, path_under_for_os, paths_overlap_for_os, ExportVolumesMode, StorageMode,
 };
@@ -555,7 +557,55 @@ pub fn run_doctor(
                     None
                 };
 
-                if let Some(mismatch_detail) = config_identity_err {
+                // B10: Also verify `.alpine-vault-mirror-owner` in local-mirror mode so host_id /
+                // local_repo mismatches or cloned hosts surface in `doctor` before Stage 6 fails.
+                let mirror_owner_err: Option<String> = if config_identity_err.is_none() {
+                    let marker_path = target_repo.join(".alpine-vault-mirror-owner");
+                    let marker_owned = marker_path.clone();
+                    let marker_res = run_with_timeout(
+                        cfg.cloud.io_timeout_secs,
+                        "doctor remote mirror owner check",
+                        move || match fs::read_to_string(&marker_owned) {
+                            Ok(content) => Ok(Some(content)),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                            Err(err) => Err(anyhow::Error::new(err)),
+                        },
+                    );
+                    match marker_res {
+                        Ok(Some(raw_owner)) => {
+                            let existing = raw_owner.trim();
+                            if !existing.is_empty() {
+                                let owner_host = resolve_host_id(runner, &cfg, os)
+                                    .unwrap_or_else(|| "unknown-host".to_string());
+                                let expected =
+                                    compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
+                                if existing != expected {
+                                    Some(format!(
+                                        "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch in '{}'); \
+                                         Stage 6 / `alpine-vault sync` will refuse to sync until each local-mirror host uses its own cloud.target_repo \
+                                         (or remove '{}' if you intentionally migrated local_repo / changed host_id)",
+                                        cfg.cloud.target_repo,
+                                        marker_path.display(),
+                                        marker_path.display()
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(err) => Some(format!(
+                            "failed to read remote mirror owner marker '{}': {err}",
+                            marker_path.display()
+                        )),
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(mismatch_detail) = config_identity_err.or(mirror_owner_err) {
                     checks.push(DoctorCheck {
                         name: "cloud".to_string(),
                         ok: false,

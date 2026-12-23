@@ -651,30 +651,34 @@ pub(crate) fn filter_safe_auto_include_binds_for_os(
     safe
 }
 
-/// Returns the macOS `/var` <-> `/private/var` or `/tmp` <-> `/private/tmp` counterpart alias
-/// for a normalized path so Restic excludes match regardless of which prefix `include_paths` uses.
+/// Returns the macOS `/var` <-> `/private/var`, `/tmp` <-> `/private/tmp`, or
+/// `/etc` <-> `/private/etc` counterpart alias for a normalized path so Restic excludes match
+/// regardless of which prefix `include_paths` uses (B7).
 fn macos_private_counterpart_alias(path: &str) -> Option<String> {
     let norm = normalize_posix_path(path);
     let lower = norm.to_ascii_lowercase();
-    if lower == "/private/var" {
-        Some("/var".to_string())
-    } else if lower.starts_with("/private/var/") {
-        Some(format!("/var{}", &norm["/private/var".len()..]))
-    } else if lower == "/var" {
-        Some("/private/var".to_string())
-    } else if lower.starts_with("/var/") {
-        Some(format!("/private/var{}", &norm["/var".len()..]))
-    } else if lower == "/private/tmp" {
-        Some("/tmp".to_string())
-    } else if lower.starts_with("/private/tmp/") {
-        Some(format!("/tmp{}", &norm["/private/tmp".len()..]))
-    } else if lower == "/tmp" {
-        Some("/private/tmp".to_string())
-    } else if lower.starts_with("/tmp/") {
-        Some(format!("/private/tmp{}", &norm["/tmp".len()..]))
-    } else {
-        None
+    for (private_pfx, short_pfx) in [
+        ("/private/var", "/var"),
+        ("/private/tmp", "/tmp"),
+        ("/private/etc", "/etc"),
+    ] {
+        if lower == private_pfx {
+            return Some(short_pfx.to_string());
+        } else if let Some(rest) = lower
+            .starts_with(&format!("{private_pfx}/"))
+            .then(|| &norm[private_pfx.len()..])
+        {
+            return Some(format!("{short_pfx}{rest}"));
+        } else if lower == short_pfx {
+            return Some(private_pfx.to_string());
+        } else if let Some(rest) = lower
+            .starts_with(&format!("{short_pfx}/"))
+            .then(|| &norm[short_pfx.len()..])
+        {
+            return Some(format!("{private_pfx}{rest}"));
+        }
     }
+    None
 }
 
 pub(crate) struct BackupExcludePlan {
@@ -1321,6 +1325,17 @@ struct DirectCloudMountMonitor {
     teardown_timeout: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MountProbeStatus {
+    Alive,
+    /// Mount definitively vanished from `/proc/mounts` or `st_dev` changed (local disk write penetration risk):
+    /// requires immediate SIGKILL (`request_immediate()`).
+    Unmounted,
+    /// Mount is still present in `/proc/mounts` (or metadata check timed out under heavy FUSE saturation):
+    /// request graceful SIGTERM (`request()`) so Restic can release its repository lock cleanly (B3).
+    TimedOut,
+}
+
 impl DirectCloudMountMonitor {
     fn start(
         token: &MountToken,
@@ -1333,12 +1348,17 @@ impl DirectCloudMountMonitor {
         #[cfg(unix)]
         let expected_dev = token.dev_id;
         let probe_timeout_secs = io_timeout_secs.max(2);
+        // On Linux, `/proc/mounts` is checked non-blockingly every 2s while threaded `fs::metadata`
+        // runs every 5 ticks (10s), cutting watchdog thread churn 5x on multi-hour backups (B3).
+        let mut tick_count: u64 = 0;
 
-        Self::start_with_probe(
+        Self::start_with_status_probe(
             Duration::from_secs(2),
             MONITOR_TEARDOWN_TIMEOUT,
             shutdown,
             move || {
+                tick_count = tick_count.wrapping_add(1);
+                let mut linux_proc_mounts_confirmed = false;
                 if os.is_linux() {
                     match fs::read_to_string("/proc/mounts") {
                         Ok(content) => {
@@ -1353,8 +1373,9 @@ impl DirectCloudMountMonitor {
                                     matched_mount_root = %matched_mount_root.display(),
                                     "CloudDrive2 FUSE mount disappeared from /proc/mounts during direct-cloud operation; requesting immediate shutdown"
                                 );
-                                return false;
+                                return MountProbeStatus::Unmounted;
                             }
+                            linux_proc_mounts_confirmed = true;
                         }
                         Err(err) => {
                             warn!(
@@ -1362,6 +1383,9 @@ impl DirectCloudMountMonitor {
                                 "failed to read /proc/mounts in DirectCloudMountMonitor; falling back to bounded metadata check"
                             );
                         }
+                    }
+                    if linux_proc_mounts_confirmed && tick_count % 5 != 1 {
+                        return MountProbeStatus::Alive;
                     }
                 }
 
@@ -1414,20 +1438,31 @@ impl DirectCloudMountMonitor {
                 );
 
                 match probe_res {
-                    Ok(()) => true,
+                    Ok(()) => MountProbeStatus::Alive,
                     Err(err) => {
-                        error!(
-                            mount_root = %mount_root.display(),
-                            error = %err,
-                            "CloudDrive2 FUSE mount health check failed during direct-cloud operation; requesting immediate shutdown"
-                        );
-                        false
+                        let msg = format!("{err:#}");
+                        if msg.contains("timed out") {
+                            error!(
+                                mount_root = %mount_root.display(),
+                                error = %err,
+                                "CloudDrive2 FUSE metadata check timed out while mount entry still present; requesting graceful shutdown so restic can release its lock"
+                            );
+                            MountProbeStatus::TimedOut
+                        } else {
+                            error!(
+                                mount_root = %mount_root.display(),
+                                error = %err,
+                                "CloudDrive2 FUSE mount health check failed during direct-cloud operation; requesting immediate shutdown"
+                            );
+                            MountProbeStatus::Unmounted
+                        }
                     }
                 }
             },
         )
     }
 
+    #[cfg(test)]
     fn start_with_probe<F>(
         poll_interval: Duration,
         teardown_timeout: Duration,
@@ -1436,6 +1471,24 @@ impl DirectCloudMountMonitor {
     ) -> Self
     where
         F: FnMut() -> bool + Send + 'static,
+    {
+        Self::start_with_status_probe(poll_interval, teardown_timeout, shutdown, move || {
+            if probe() {
+                MountProbeStatus::Alive
+            } else {
+                MountProbeStatus::Unmounted
+            }
+        })
+    }
+
+    fn start_with_status_probe<F>(
+        poll_interval: Duration,
+        teardown_timeout: Duration,
+        shutdown: &ShutdownFlag,
+        mut probe: F,
+    ) -> Self
+    where
+        F: FnMut() -> MountProbeStatus + Send + 'static,
     {
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let mount_lost = Arc::new(AtomicBool::new(false));
@@ -1459,16 +1512,26 @@ impl DirectCloudMountMonitor {
                     }
                     drop(stopped);
 
-                    let alive = probe();
-                    if !alive {
-                        // H1: Never misclassify an external SIGINT/SIGTERM (which aborts
-                        // `run_with_timeout`) as CloudDrive2 mount loss or escalate to immediate SIGKILL.
-                        let already_stopped = lock.lock().map(|g| *g).unwrap_or(false);
-                        if !already_stopped && !shutdown_clone.is_requested() {
-                            lost_clone.store(true, Ordering::SeqCst);
-                            shutdown_clone.request_immediate();
+                    match probe() {
+                        MountProbeStatus::Alive => {}
+                        MountProbeStatus::Unmounted => {
+                            // H1: Never misclassify an external SIGINT/SIGTERM (which aborts
+                            // `run_with_timeout`) as CloudDrive2 mount loss or escalate to immediate SIGKILL.
+                            let already_stopped = lock.lock().map(|g| *g).unwrap_or(false);
+                            if !already_stopped && !shutdown_clone.is_requested() {
+                                lost_clone.store(true, Ordering::SeqCst);
+                                shutdown_clone.request_immediate();
+                            }
+                            break;
                         }
-                        break;
+                        MountProbeStatus::TimedOut => {
+                            let already_stopped = lock.lock().map(|g| *g).unwrap_or(false);
+                            if !already_stopped && !shutdown_clone.is_requested() {
+                                lost_clone.store(true, Ordering::SeqCst);
+                                shutdown_clone.request();
+                            }
+                            break;
+                        }
                     }
 
                     stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1668,62 +1731,69 @@ fn execute_backup_stages(
                 continue;
             }
             let p = Path::new(trimmed);
-            if p.is_dir() {
-                if let Err(err) = fs::read_dir(p) {
-                    if err.kind() == std::io::ErrorKind::PermissionDenied {
-                        bail!(
-                            "permission denied reading configured backup.include_paths entry '{}': \
-                             grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access",
-                            trimmed
-                        );
-                    }
+            // B12.1: Call `fs::read_dir` directly instead of gating on `p.is_dir()` (which
+            // silently converts `EPERM` from `stat(2)` into `false` and bypasses TCC preflight).
+            let dir_ok = match fs::read_dir(p) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    bail!(
+                        "permission denied reading configured backup.include_paths entry '{}': \
+                         grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access",
+                        trimmed
+                    );
                 }
-                // P1-6a / #2.15: On macOS, listing `/Users/<name>` or `/Users/<name>/Library`
-                // succeeds without Full Disk Access while TCC-protected children fail silently.
+                Err(_) => false,
+            };
+            if dir_ok {
+                // P1-6a / #2.15 / B12.1: On macOS case-insensitive APFS, listing `/Users/<name>` or
+                // `/Users/<name>/Library` succeeds without Full Disk Access while TCC-protected children fail.
                 let norm = normalize_posix_path(trimmed);
                 let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-                let tcc_children: &[&str] = if segments.len() == 2 && segments[0] == "Users" {
-                    &[
-                        "Documents",
-                        "Desktop",
-                        "Downloads",
-                        "Library/Mail",
-                        "Library/Messages",
-                        "Library/Safari",
-                        "Library/Calendars",
-                        "Pictures/Photos Library.photoslibrary",
-                    ]
-                } else if segments.len() == 3 && segments[0] == "Users" && segments[2] == "Library"
-                {
-                    &["Mail", "Messages", "Safari", "Calendars"]
-                } else if segments.len() == 3 && segments[0] == "Users" && segments[2] == "Pictures"
-                {
-                    &["Photos Library.photoslibrary"]
-                } else {
-                    &[]
-                };
+                let tcc_children: &[&str] =
+                    if segments.len() == 2 && segments[0].eq_ignore_ascii_case("Users") {
+                        &[
+                            "Documents",
+                            "Desktop",
+                            "Downloads",
+                            "Library/Mail",
+                            "Library/Messages",
+                            "Library/Safari",
+                            "Library/Calendars",
+                            "Pictures/Photos Library.photoslibrary",
+                        ]
+                    } else if segments.len() == 3
+                        && segments[0].eq_ignore_ascii_case("Users")
+                        && segments[2].eq_ignore_ascii_case("Library")
+                    {
+                        &["Mail", "Messages", "Safari", "Calendars"]
+                    } else if segments.len() == 3
+                        && segments[0].eq_ignore_ascii_case("Users")
+                        && segments[2].eq_ignore_ascii_case("Pictures")
+                    {
+                        &["Photos Library.photoslibrary"]
+                    } else {
+                        &[]
+                    };
                 for tcc_dir in tcc_children {
                     let child = p.join(tcc_dir);
                     let child_str = child.to_string_lossy();
-                    let is_excluded = cfg
-                        .backup
-                        .extra_excludes
-                        .iter()
-                        .any(|ex| exclude_matches_target(&child_str, ex));
+                    let child_lower = child_str.to_ascii_lowercase();
+                    let is_excluded = cfg.backup.extra_excludes.iter().any(|ex| {
+                        exclude_matches_target(&child_str, ex)
+                            || exclude_matches_target(&child_lower, &ex.to_ascii_lowercase())
+                    });
                     if is_excluded {
                         continue;
                     }
-                    if child.is_dir() {
-                        if let Err(err) = fs::read_dir(&child) {
-                            if err.kind() == std::io::ErrorKind::PermissionDenied {
-                                bail!(
-                                    "permission denied reading macOS TCC-protected directory '{}' (under include_paths entry '{}'): \
-                                     grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access \
-                                     (or exclude this directory in backup.extra_excludes)",
-                                    child.display(),
-                                    trimmed
-                                );
-                            }
+                    if let Err(err) = fs::read_dir(&child) {
+                        if err.kind() == std::io::ErrorKind::PermissionDenied {
+                            bail!(
+                                "permission denied reading macOS TCC-protected directory '{}' (under include_paths entry '{}'): \
+                                 grant macOS Full Disk Access (TCC) to your terminal / launchd binary in System Settings -> Privacy & Security -> Full Disk Access \
+                                 (or exclude this directory in backup.extra_excludes)",
+                                child.display(),
+                                trimmed
+                            );
                         }
                     }
                 }
@@ -2178,7 +2248,7 @@ fn execute_backup_stages(
                 !cfg.backup
                     .include_paths
                     .iter()
-                    .any(|inc| path_is_same_or_under(src, inc))
+                    .any(|inc| crate::config::path_under_for_os(src, inc, os))
             })
             .cloned()
             .collect();
@@ -2350,21 +2420,49 @@ fn execute_backup_stages(
     // (preserving snapshot_id above so last-run.json records both snapshot_id and status="failure").
     resume_res?;
 
+    // B2: Every valid alpine-vault backup includes `meta_dir` (at least 4 metadata files).
+    // Refuse to accept an empty (0-file) snapshot as a successful backup.
+    if outcome.total_files_processed == Some(0) {
+        bail!(
+            "stage 4 (restic backup) reported 0 files processed for snapshot '{}' even though repository.meta_dir '{}' was included; refusing empty snapshot",
+            progress.snapshot_id.as_deref().unwrap_or("<unknown>"),
+            cfg.repository.meta_dir
+        );
+    }
+
     if let Some(warning) = outcome.partial_warning {
-        // M4: Precompute normalized & canonicalized meta_dir and top-level target sets ONCE
-        // instead of O(N * M) `fs::canonicalize()` syscalls over massive error_paths lists.
-        let norm_meta = normalize_posix_path(&cfg.repository.meta_dir);
-        let canon_meta = canonicalize_best_effort(&cfg.repository.meta_dir);
+        // B2: When `restic backup` exits with code 3, we can only safely accept the partial
+        // backup if we parsed at least one error path to verify that neither `meta_dir` nor any
+        // configured top-level backup target failed.
+        if outcome.error_paths.is_empty() {
+            bail!(
+                "stage 4 (restic backup) exited with code 3 (partial backup) without reporting any structured error paths; \
+                 refusing partial backup because readability of repository.meta_dir '{}' and top-level include_paths cannot be verified ({warning})",
+                cfg.repository.meta_dir
+            );
+        }
+
+        // M4 / B2: Precompute normalized & canonicalized meta_dir and top-level target sets ONCE
+        // (case-folded on macOS case-insensitive APFS).
+        let fold_os_path = |p: String| -> String {
+            if os == TargetOs::MacOs {
+                p.to_ascii_lowercase()
+            } else {
+                p
+            }
+        };
+        let norm_meta = fold_os_path(normalize_posix_path(&cfg.repository.meta_dir));
+        let canon_meta = fold_os_path(canonicalize_best_effort(&cfg.repository.meta_dir));
         let meta_has_symlink = !canon_meta.is_empty() && canon_meta != norm_meta;
 
         let mut norm_targets: HashSet<String> = HashSet::with_capacity(req.paths.len());
         let mut canon_targets: HashSet<String> = HashSet::new();
         for target in &req.paths {
-            let norm_t = normalize_posix_path(target);
+            let norm_t = fold_os_path(normalize_posix_path(target));
             if !norm_t.is_empty() {
                 norm_targets.insert(norm_t);
             }
-            let ct = canonicalize_best_effort(target);
+            let ct = fold_os_path(canonicalize_best_effort(target));
             if !ct.is_empty() {
                 canon_targets.insert(ct);
             }
@@ -2373,7 +2471,7 @@ fn execute_backup_stages(
         let mut failed_meta: Option<&String> = None;
         let mut failed_top_level: Option<&String> = None;
         for ep in &outcome.error_paths {
-            let norm_ep = normalize_posix_path(ep);
+            let norm_ep = fold_os_path(normalize_posix_path(ep));
             // H3: Match both raw `norm_meta` and canonical `canon_meta` lexically BEFORE touching
             // the filesystem, and fall back to `canonicalize_best_effort(ep)` (longest existing
             // ancestor) so paths already deleted by `archive_cleanup`/`sensitive_cleanup` (like
@@ -2392,7 +2490,7 @@ fn execute_backup_stages(
                 failed_top_level = Some(ep);
             }
             if meta_has_symlink || !canon_targets.is_empty() {
-                let canon_ep = canonicalize_best_effort(ep);
+                let canon_ep = fold_os_path(canonicalize_best_effort(ep));
                 if !canon_ep.is_empty() {
                     if meta_has_symlink && path_is_same_or_under(&canon_ep, &canon_meta) {
                         failed_meta = Some(ep);
@@ -2648,10 +2746,22 @@ impl Drop for MacOsCaffeinateGuard {
     }
 }
 
+fn is_linux_external_power_supply_kind(kind: &str) -> bool {
+    let k = kind.trim();
+    k.eq_ignore_ascii_case("Mains")
+        || k.eq_ignore_ascii_case("USB")
+        || k.eq_ignore_ascii_case("USB_PD")
+        || k.eq_ignore_ascii_case("USB_PD_DRP")
+        || k.eq_ignore_ascii_case("USB_C")
+        || k.eq_ignore_ascii_case("USB_DCP")
+        || k.eq_ignore_ascii_case("USB_CDP")
+        || k.eq_ignore_ascii_case("USB_ACA")
+}
+
 /// Pure Linux battery-power detector operating on `(supply_type, online)` pairs parsed from
 /// `/sys/class/power_supply/*`. Returns `true` iff at least one `"Battery"` supply exists and
-/// at least one external power supply (`"Mains"`, `"USB"`, `"USB_PD"`, `"USB_C"`) exists with
-/// ALL external supplies reporting `online == Some(0)`.
+/// at least one external power supply (`"Mains"`, `"USB"`, `"USB_PD"`, `"USB_PD_DRP"`, `"USB_C"`,
+/// `"USB_DCP"`, `"USB_CDP"`, `"USB_ACA"`) exists with ALL external supplies reporting `online == Some(0)`.
 pub(crate) fn is_linux_on_battery_from_supplies(supplies: &[(&str, Option<u8>)]) -> bool {
     let has_battery = supplies
         .iter()
@@ -2661,13 +2771,7 @@ pub(crate) fn is_linux_on_battery_from_supplies(supplies: &[(&str, Option<u8>)])
     }
     let external: Vec<Option<u8>> = supplies
         .iter()
-        .filter(|(kind, _)| {
-            let k = kind.trim();
-            k.eq_ignore_ascii_case("Mains")
-                || k.eq_ignore_ascii_case("USB")
-                || k.eq_ignore_ascii_case("USB_PD")
-                || k.eq_ignore_ascii_case("USB_C")
-        })
+        .filter(|(kind, _)| is_linux_external_power_supply_kind(kind))
         .map(|(_, online)| *online)
         .collect();
     !external.is_empty() && external.iter().all(|online| *online == Some(0))
@@ -2686,6 +2790,7 @@ pub(crate) struct LinuxPowerSupplyEntry<'a> {
 pub(crate) fn is_linux_on_battery_from_entries(entries: &[LinuxPowerSupplyEntry<'_>]) -> bool {
     let mut supplies: Vec<(&str, Option<u8>)> = Vec::new();
     let mut any_system_battery_discharging = false;
+    let mut any_system_battery_charging_or_full = false;
     let mut has_external_supply = false;
 
     for entry in entries {
@@ -2697,20 +2802,23 @@ pub(crate) fn is_linux_on_battery_from_entries(entries: &[LinuxPowerSupplyEntry<
         }
         let k = entry.kind.trim();
         if k.eq_ignore_ascii_case("Battery") {
-            if entry
-                .status
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("Discharging"))
-            {
-                any_system_battery_discharging = true;
+            if let Some(status) = entry.status.map(str::trim) {
+                if status.eq_ignore_ascii_case("Discharging") {
+                    any_system_battery_discharging = true;
+                } else if status.eq_ignore_ascii_case("Charging")
+                    || status.eq_ignore_ascii_case("Full")
+                {
+                    any_system_battery_charging_or_full = true;
+                }
             }
-        } else if k.eq_ignore_ascii_case("Mains")
-            || k.eq_ignore_ascii_case("USB")
-            || k.eq_ignore_ascii_case("USB_PD")
-            || k.eq_ignore_ascii_case("USB_C")
-        {
+        } else if is_linux_external_power_supply_kind(k) {
             has_external_supply = true;
         }
         supplies.push((k, entry.online));
+    }
+
+    if any_system_battery_charging_or_full && !any_system_battery_discharging {
+        return false;
     }
 
     if has_external_supply {
@@ -4146,7 +4254,13 @@ mod tests {
             "restic",
             CommandOutput {
                 status_code: 3,
-                stdout: r#"{"message_type":"summary","snapshot_id":"part8888"}"#.to_string(),
+                stdout: concat!(
+                    r#"{"message_type":"error","item":"/var/tmp/unreadable.sock"}"#,
+                    "\n",
+                    r#"{"message_type":"summary","snapshot_id":"part8888","total_files_processed":10}"#,
+                    "\n"
+                )
+                .to_string(),
                 stderr: "unreadable socket".to_string(),
             },
         );
@@ -4920,7 +5034,13 @@ enabled = false
             "restic",
             CommandOutput {
                 status_code: 3,
-                stdout: r#"{"message_type":"summary","snapshot_id":"part_s6_01"}"#.to_string(),
+                stdout: concat!(
+                    r#"{"message_type":"error","item":"/var/tmp/unreadable.file"}"#,
+                    "\n",
+                    r#"{"message_type":"summary","snapshot_id":"part_s6_01","total_files_processed":10}"#,
+                    "\n"
+                )
+                .to_string(),
                 stderr: "unreadable file".to_string(),
             },
         );
@@ -6059,5 +6179,114 @@ enabled = false
         assert!(!plan
             .iexcludes
             .contains(&"*.user-case-sensitive".to_string()));
+    }
+
+    #[test]
+    fn test_round1_backup_guards_etc_alias_zero_files_empty_partial_timedout_and_usb_drp() {
+        // B7: macOS `/etc` <-> `/private/etc` counterpart alias
+        assert_eq!(
+            macos_private_counterpart_alias("/private/etc/alpine-vault/restic.key").as_deref(),
+            Some("/etc/alpine-vault/restic.key")
+        );
+        assert_eq!(
+            macos_private_counterpart_alias("/etc/alpine-vault/restic.key").as_deref(),
+            Some("/private/etc/alpine-vault/restic.key")
+        );
+
+        // B12.3: USB_PD_DRP / USB_DCP online and Charging battery status must NOT skip backup
+        assert!(!is_linux_on_battery_from_entries(&[
+            LinuxPowerSupplyEntry {
+                kind: "Battery",
+                scope: Some("System"),
+                status: Some("Charging"),
+                online: None,
+            },
+            LinuxPowerSupplyEntry {
+                kind: "USB_PD_DRP",
+                scope: Some("System"),
+                status: None,
+                online: Some(1),
+            },
+        ]));
+        assert!(is_linux_on_battery_from_entries(&[
+            LinuxPowerSupplyEntry {
+                kind: "Battery",
+                scope: Some("System"),
+                status: Some("Discharging"),
+                online: None,
+            },
+            LinuxPowerSupplyEntry {
+                kind: "USB_PD_DRP",
+                scope: Some("System"),
+                status: None,
+                online: Some(0),
+            },
+        ]));
+
+        // B3: DirectCloudMountMonitor TimedOut requests graceful shutdown (NOT immediate SIGKILL)
+        let shutdown_to = ShutdownFlag::new();
+        let (tx, rx) = mpsc::channel();
+        let mon = DirectCloudMountMonitor::start_with_status_probe(
+            Duration::from_millis(10),
+            Duration::from_millis(500),
+            &shutdown_to,
+            move || {
+                let _ = tx.send(());
+                MountProbeStatus::TimedOut
+            },
+        );
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !shutdown_to.is_requested() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shutdown_to.is_requested());
+        assert!(
+            !shutdown_to.is_immediate_requested(),
+            "TimedOut while still mounted must request graceful SIGTERM, not immediate SIGKILL"
+        );
+        assert!(mon.stop_and_join());
+
+        // B2: 0-file backup and exit-3 partial backup with empty error_paths must both fail loudly
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.cloud.enabled = false;
+
+        let mock_zero = MockRunner::new();
+        mock_zero.allow_bin("restic");
+        mock_zero.push_response("hostname", CommandOutput::ok("alpine-host\n"));
+        mock_zero.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_zero.push_response("docker info", CommandOutput::err(1, "no docker"));
+        mock_zero.push_response(
+            "restic",
+            CommandOutput::ok(
+                r#"{"message_type":"summary","snapshot_id":"empty000","total_files_processed":0}"#,
+            ),
+        );
+        let err_zero = run_backup_with_options(&mock_zero, &cfg, TargetOs::Other, true, true, false)
+            .expect_err("0-file snapshot must be rejected");
+        assert!(err_zero.to_string().contains("0 files processed"));
+
+        let mock_empty_err = MockRunner::new();
+        mock_empty_err.allow_bin("restic");
+        mock_empty_err.push_response("hostname", CommandOutput::ok("alpine-host\n"));
+        mock_empty_err.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock_empty_err.push_response("docker info", CommandOutput::err(1, "no docker"));
+        mock_empty_err.push_response(
+            "restic",
+            CommandOutput {
+                status_code: 3,
+                stdout: r#"{"message_type":"summary","snapshot_id":"part_no_err","total_files_processed":5}"#
+                    .to_string(),
+                stderr: "unstructured error".to_string(),
+            },
+        );
+        let err_unparsed =
+            run_backup_with_options(&mock_empty_err, &cfg, TargetOs::Other, true, true, false)
+                .expect_err("exit-3 partial backup without structured error_paths must fail");
+        assert!(err_unparsed.to_string().contains("without reporting any structured error paths"));
     }
 }

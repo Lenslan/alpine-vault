@@ -1096,6 +1096,18 @@ pub fn export_named_volumes_with_live_tolerance(
     let mut warnings = Vec::new();
     let pid = std::process::id();
     for (vol_trimmed, tar_filename) in validated {
+        // B4: Check remaining free space on `out_dir`'s partition before exporting each volume so
+        // 50 GB+ uncompressed tar exports fail fast instead of driving the host filesystem to 0 B.
+        if let Ok(avail_gib) = crate::lock::available_space_gib(out_dir) {
+            if avail_gib < 2 {
+                bail!(
+                    "insufficient free disk space on '{}' ({avail_gib} GiB remaining < 2 GiB safety floor) \
+                     before exporting Docker named volume '{vol_trimmed}'; aborting before host ENOSPC \
+                     (exclude large volumes via backup.exclude_docker_volumes or free disk space)",
+                    out_dir.display()
+                );
+            }
+        }
         let seq = VOLUME_CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
         let container_name = format!("alpine-vault-vol-{pid}-{seq}");
         let tmp_tar_path = out_dir.join(format!(".{tar_filename}.tmp"));

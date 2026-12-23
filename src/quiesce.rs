@@ -91,6 +91,18 @@ fn write_quiesced_state(state_file: &Path, state: &QuiescedState) -> Result<()> 
             state_file.display()
         ))
     })?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent_dir) {
+            if let Err(err) = dir.sync_all() {
+                tracing::warn!(
+                    dir = %parent_dir.display(),
+                    error = %err,
+                    "failed to fsync parent directory after persisting quiesce WAL state file"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -424,7 +436,8 @@ fn parse_brew_services_entries(stdout: &str) -> HashMap<String, BrewServiceEntry
         let mut next_tok = parts.next();
         if status == "error"
             && next_tok.is_some_and(|tok| {
-                !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit())
+                let digits = tok.strip_prefix('-').unwrap_or(tok);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
             })
         {
             next_tok = parts.next();
@@ -865,14 +878,12 @@ impl<'a> ServiceGuard<'a> {
                                 "Homebrew service '{svc}' reported status 'unknown' in `brew services list` (cannot confirm whether service is stopped; if running under a system LaunchDaemon without GUI domain access, switch to a user LaunchAgent)"
                             );
                         }
-                        Some(entry) => {
-                            if entry.status == "error" {
-                                tracing::warn!(
-                                    service = %svc,
-                                    status = %entry.status,
-                                    "Homebrew service is in 'error' state (may be crash-looping under launchd during backup); skipping stop"
-                                );
-                            }
+                        Some(entry) if entry.status == "error" => {
+                            bail!(
+                                "Homebrew service '{svc}' reported status 'error' in `brew services list` (plist may remain loaded in launchd and crash-loop/respawn during backup; stop or fix the service with `brew services stop {svc}` before retrying)"
+                            );
+                        }
+                        Some(_entry) => {
                             // Service exists in `brew services list` but is not started (e.g. "none"/"stopped").
                         }
                         None => {
@@ -1100,9 +1111,24 @@ pub fn run_db_dumps(
 
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create db dumps directory '{}'", out_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(out_dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!(
+                dir = %out_dir.display(),
+                error = %err,
+                "failed to tighten db dumps directory permissions to 0700"
+            );
+        }
+    }
 
     let mut created = Vec::with_capacity(validated.len());
     for (dump, filename) in validated {
+        if crate::lock::is_shutdown_requested() {
+            bail!("db dump '{}' interrupted by termination signal", dump.name);
+        }
         let target = out_dir.join(filename);
         let tmp_target = out_dir.join(format!(".{filename}.tmp"));
         let spec = build_db_dump_shell_spec(runner, dump, timeout_secs)?;
@@ -2725,6 +2751,45 @@ redis         none
                 .iter()
                 .any(|c| c.program == "docker" && c.args == ["start", "db1"]),
             "db1 must still be restarted after pre-rollback cleanup"
+        );
+    }
+
+    #[test]
+    fn test_round1_brew_error_status_fails_fast_and_negative_exit_code_parses_user() {
+        // A4: negative signal exit code after `error` must not be misparsed as user
+        let list_out = "\
+Name          Status    User  File
+postgresql@16 error -15 alice ~/Library/LaunchAgents/homebrew.mxcl.postgresql@16.plist
+redis         none
+";
+        let entries = parse_brew_services_entries(list_out);
+        assert_eq!(
+            entries.get("postgresql@16"),
+            Some(&BrewServiceEntry {
+                status: "error".to_string(),
+                user: Some("alice".to_string()),
+            })
+        );
+
+        // A4: ServiceGuard must bail on `error` status (launchd KeepAlive crash-loop risk)
+        let mock = MockRunner::new();
+        mock.push_response("brew services list", CommandOutput::ok(list_out));
+        let cfg = QuiesceConfig {
+            stop_openrc_services: vec![],
+            stop_brew_services: vec!["postgresql@16".to_string()],
+            stop_docker_containers: vec![],
+            command_timeout_secs: 30,
+            dump_timeout_secs: 60,
+            docker_stop_timeout_secs: 30,
+            volume_export_timeout_secs: 0,
+            db_dumps: vec![],
+        };
+        let err = ServiceGuard::quiesce(&mock, &cfg, TargetOs::MacOs)
+            .err()
+            .expect("brew service in error state must fail fast");
+        assert!(
+            err.to_string().contains("status 'error'") && err.to_string().contains("crash-loop"),
+            "unexpected error: {err}"
         );
     }
 }

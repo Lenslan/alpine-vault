@@ -409,7 +409,20 @@ pub(crate) fn execute_with_io(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<(), CliError> {
-    let _ = crate::lock::ShutdownFlag::install_signal_handler();
+    // Defer cooperative SIGINT/SIGTERM interception on interactive `restore-alpine` until after
+    // the `Type YES` prompt completes so Ctrl-C terminates immediately instead of hanging inside
+    // `BufRead::read_line`'s EINTR retry loop (A1).
+    let defer_signal_handler = matches!(
+        cli.command,
+        Commands::RestoreAlpine {
+            dry_run: false,
+            yes: false,
+            ..
+        }
+    );
+    if !defer_signal_handler {
+        let _ = crate::lock::ShutdownFlag::install_signal_handler();
+    }
 
     match cli.command {
         Commands::Init {
@@ -641,6 +654,8 @@ pub(crate) fn execute_with_io(
                 yes,
             };
 
+            let mut pre_resolved_meta_tag: Option<String> = None;
+            let mut pre_resolved_tag_known = false;
             if !opts.dry_run && !opts.yes {
                 // Fail fast on obvious invalid local options BEFORE prompting for YES.
                 restore_alpine::validate_restore_target_path(&opts.target)?;
@@ -650,6 +665,12 @@ pub(crate) fn execute_with_io(
                 config::validate_restore_password_file(&opts.password_file)?;
 
                 let resolved_snap = best_effort_resolve_snapshot_info(runner, &opts, &tuning);
+                if crate::lock::is_shutdown_requested() {
+                    return Err(CliError::CheckFailed {
+                        message: "restore aborted by termination signal".to_string(),
+                        already_printed: false,
+                    });
+                }
                 let confirmed = prompt_alpine_restore_confirmation(
                     &opts,
                     resolved_snap.as_ref(),
@@ -666,17 +687,27 @@ pub(crate) fn execute_with_io(
                         already_printed: true,
                     });
                 }
+                let _ = crate::lock::ShutdownFlag::install_signal_handler();
                 // Pin `--snapshot latest` to the exact resolved snapshot ID shown to the operator
-                // during confirmation so a concurrent backup in a shared repo cannot swap it (TOCTOU).
-                if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
-                    if let Some(snap) = resolved_snap.filter(|s| !s.id.trim().is_empty()) {
+                // during confirmation so a concurrent backup in a shared repo cannot swap it (TOCTOU),
+                // and forward its `meta_dir:` tag to avoid a second `restic snapshots` call (C16).
+                if let Some(snap) = resolved_snap.filter(|s| !s.id.trim().is_empty()) {
+                    pre_resolved_meta_tag = crate::repo::snapshot_info_meta_dir_tag(&snap);
+                    pre_resolved_tag_known = true;
+                    if opts.snapshot.trim().eq_ignore_ascii_case("latest") {
                         opts.snapshot = snap.id;
                     }
                 }
                 opts.yes = true;
             }
 
-            let summary = restore_alpine::run_restore_alpine_with_tuning(runner, &opts, &tuning)?;
+            let summary = restore_alpine::run_restore_alpine_with_tuning_and_tag(
+                runner,
+                &opts,
+                &tuning,
+                pre_resolved_meta_tag.as_deref(),
+                pre_resolved_tag_known,
+            )?;
             println!("{}", format_alpine_restore_summary(&summary));
             Ok(())
         }
@@ -893,8 +924,7 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
     println!("\nNext steps:");
     println!("  1. Edit '{}' to match your paths and CloudDrive2 mount.", path.display());
     println!("  2. Create your Restic encryption key file and lock down permissions:");
-    println!("       openssl rand -base64 48 > {default_key_path}");
-    println!("       chmod 600 {default_key_path}");
+    println!("       (umask 077; openssl rand -base64 48 > {default_key_path}) && chmod 600 {default_key_path}");
     println!("     Back up that key file off-device immediately!");
     println!("  3. Validate your configuration:");
     println!("       alpine-vault config check -c {}", path.display());

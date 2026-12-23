@@ -63,12 +63,12 @@ alpine-vault init --write-example
 ```sh
 # Alpine Linux
 sudo mkdir -p /etc/alpine-vault
-sudo sh -c 'openssl rand -base64 48 > /etc/alpine-vault/restic.key'
+sudo sh -c 'umask 077 && openssl rand -base64 48 > /etc/alpine-vault/restic.key'
 sudo chmod 600 /etc/alpine-vault/restic.key
 
 # macOS
 mkdir -p ~/.config/alpine-vault
-openssl rand -base64 48 > ~/.config/alpine-vault/restic.key
+(umask 077; openssl rand -base64 48 > ~/.config/alpine-vault/restic.key)
 chmod 600 ~/.config/alpine-vault/restic.key
 ```
 
