@@ -545,31 +545,27 @@ fn bytes_into_utf8_lossy(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
-fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
+/// Appends `data` to `tail`, retaining at most `limit` trailing bytes in O(data.len()) time.
+/// Returns `true` if any older bytes were dropped/truncated so `BoundedStderrState::snapshot()`
+/// can advance past a leading partial line ONCE on read instead of scanning `tail` per chunk (R2-A2).
+fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) -> bool {
     if limit == 0 || data.is_empty() {
-        return;
+        return false;
     }
-    let mut dropped = false;
     if data.len() >= limit {
+        let dropped = !tail.is_empty() || data.len() > limit;
         tail.clear();
         tail.extend(&data[data.len() - limit..]);
-        dropped = true;
+        dropped
     } else {
         let overflow = (tail.len() + data.len()).saturating_sub(limit);
         if overflow > 0 {
             tail.drain(..overflow);
-            dropped = true;
-        }
-        tail.extend(data);
-    }
-    // M7-runner: When rolling truncation drops the start of the buffer, advance past any leading
-    // partial line fragment up to and including the first '\n' so line-based stderr parsers
-    // (e.g. `is_tar_live_change_warning`) never inspect a truncated mid-line suffix.
-    if dropped {
-        if let Some(nl_pos) = tail.iter().position(|&b| b == b'\n') {
-            if nl_pos + 1 < tail.len() {
-                tail.drain(..=nl_pos);
-            }
+            tail.extend(data);
+            true
+        } else {
+            tail.extend(data);
+            false
         }
     }
 }
@@ -578,19 +574,39 @@ fn push_rolling_tail(tail: &mut VecDeque<u8>, data: &[u8], limit: usize) {
 struct BoundedStderrState {
     pinned_errors: Vec<u8>,
     tail: VecDeque<u8>,
+    truncated: bool,
 }
 
 impl BoundedStderrState {
+    fn push_tail(&mut self, data: &[u8], limit: usize) {
+        if push_rolling_tail(&mut self.tail, data, limit) {
+            self.truncated = true;
+        }
+    }
+
     fn take(&mut self) -> Vec<u8> {
         let out = self.snapshot();
         self.tail.clear();
         self.pinned_errors.clear();
+        self.truncated = false;
         out
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.tail.len() + self.pinned_errors.len() + 1);
-        out.extend(self.tail.iter().copied());
+        // M7-runner / R2-A2: Advance past any leading partial line fragment ONCE at snapshot time
+        // (avoiding O(N * limit) scans on every 8 KiB chunk for `\r`-only or newline-less stderr).
+        let skip = if self.truncated {
+            self.tail
+                .iter()
+                .position(|&b| b == b'\n')
+                .filter(|&nl_pos| nl_pos + 1 < self.tail.len())
+                .map_or(0, |nl_pos| nl_pos + 1)
+        } else {
+            0
+        };
+        let tail_len = self.tail.len().saturating_sub(skip);
+        let mut out = Vec::with_capacity(tail_len + self.pinned_errors.len() + 1);
+        out.extend(self.tail.iter().skip(skip).copied());
         if !self.pinned_errors.is_empty() {
             if !out.is_empty() && !out.ends_with(b"\n") {
                 out.push(b'\n');
@@ -634,7 +650,7 @@ fn read_bounded_stderr_into<R: Read>(
                 break;
             }
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            push_rolling_tail(&mut guard.tail, &chunk[..n], limit);
+            guard.push_tail(&chunk[..n], limit);
         }
     } else {
         let mut reader = BufReader::new(reader);
@@ -661,7 +677,7 @@ fn read_bounded_stderr_into<R: Read>(
                 {
                     append_bounded(&mut guard.pinned_errors, &line_buf, limit);
                 } else {
-                    push_rolling_tail(&mut guard.tail, &line_buf, limit);
+                    guard.push_tail(&line_buf, limit);
                 }
             }
             if let Some(program) = stream_program {

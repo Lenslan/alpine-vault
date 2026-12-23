@@ -203,6 +203,12 @@ pub fn parse_restic_version(output: &str) -> Option<(u32, u32, u32)> {
     None
 }
 
+/// Returns true when `restic backup` failed because Restic `< 0.17.0` does not recognize `--group-by`.
+fn is_unknown_group_by_flag_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unknown flag") && lower.contains("--group-by")
+}
+
 /// Returns true if `repo` looks like a remote Restic backend URI (e.g. `s3:`, `sftp:`, `rest:`, `rclone:`).
 fn is_remote_repo(repo: &str) -> bool {
     if repo.contains("://") {
@@ -385,11 +391,7 @@ impl<'a> ResticRepo<'a> {
         Ok(())
     }
 
-    pub fn backup(&self, req: &BackupRequest) -> Result<BackupOutcome> {
-        if req.paths.is_empty() {
-            bail!("restic backup requires at least one path");
-        }
-
+    fn build_backup_cmd(&self, req: &BackupRequest, include_group_by: bool) -> CommandSpec {
         let mut meta_dir_prefixes: Vec<String> = Vec::new();
         for tag in &req.tags {
             if let Some(raw_meta) = tag.trim().strip_prefix("meta_dir:").map(str::trim) {
@@ -414,16 +416,16 @@ impl<'a> ResticRepo<'a> {
             .max_stdout_bytes(4 * 1024 * 1024)
             .priority_stdout_substrings(req.paths.iter().cloned())
             .priority_stdout_prefixes(meta_dir_prefixes)
-            .args([
-                "backup",
-                "--json",
-                "--group-by",
-                "host,tags",
-                "--compression",
-                req.compression.as_str(),
-                "--pack-size",
-                &req.pack_size_mib.to_string(),
-            ]);
+            .args(["backup", "--json"]);
+        if include_group_by {
+            cmd = cmd.args(["--group-by", "host,tags"]);
+        }
+        cmd = cmd.args([
+            "--compression",
+            req.compression.as_str(),
+            "--pack-size",
+            &req.pack_size_mib.to_string(),
+        ]);
 
         if req.one_file_system {
             cmd = cmd.arg("--one-file-system");
@@ -455,12 +457,34 @@ impl<'a> ResticRepo<'a> {
         {
             cmd = cmd.args(["--iexclude", iexclude]);
         }
-        cmd = cmd.arg("--").args(req.paths.iter().cloned());
+        cmd.arg("--").args(req.paths.iter().cloned())
+    }
 
-        let out = self
+    pub fn backup(&self, req: &BackupRequest) -> Result<BackupOutcome> {
+        if req.paths.is_empty() {
+            bail!("restic backup requires at least one path");
+        }
+
+        let cmd = self.build_backup_cmd(req, true);
+        let mut out = self
             .runner
             .run(&cmd)
             .context("failed to execute `restic backup`")?;
+
+        // R2-B1: `restic backup --group-by` was added in Restic 0.17.0; hosts running Alpine 3.19/3.20
+        // or Ubuntu 24.04 ship Restic 0.16.x which exits immediately with `unknown flag: --group-by`.
+        // Automatically retry without `--group-by` so 0.16.x hosts succeed cleanly.
+        if !out.success() && is_unknown_group_by_flag_error(&out.stderr) {
+            tracing::warn!(
+                stderr = %out.stderr.trim(),
+                "restic < 0.17.0 does not support `restic backup --group-by`; retrying backup without --group-by (upgrade to restic >= 0.17.0 for host+tags parent snapshot grouping)"
+            );
+            let fallback_cmd = self.build_backup_cmd(req, false);
+            out = self
+                .runner
+                .run(&fallback_cmd)
+                .context("failed to execute fallback `restic backup` without --group-by")?;
+        }
 
         let (snapshot_id, total_files_processed, error_paths) =
             parse_backup_json_output(&out.stdout, &out.stderr);
@@ -2168,5 +2192,39 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w == ["--iexclude", "/private/var/repo"]));
+    }
+
+    #[test]
+    fn test_round2_restic_0_16_backup_retries_without_group_by_flag() {
+        let mock = MockRunner::new();
+        mock.push_response(
+            "restic",
+            CommandOutput::err(1, "unknown flag: --group-by\n"),
+        );
+        mock.push_response(
+            "restic",
+            CommandOutput::ok(
+                r#"{"message_type":"summary","snapshot_id":"snap016","total_files_processed":42}"#,
+            ),
+        );
+        let repo = ResticRepo::new(&mock, "/tmp/repo", "/tmp/key", None);
+        let req = BackupRequest {
+            paths: vec!["/srv".to_string()],
+            excludes: vec![],
+            iexcludes: vec![],
+            tags: vec!["alpine-vault".to_string()],
+            host_id: None,
+            one_file_system: false,
+            compression: CompressionMode::Auto,
+            pack_size_mib: 64,
+            allow_partial_backup: true,
+        };
+        let outcome = repo
+            .backup(&req)
+            .expect("restic 0.16.x without backup --group-by must succeed via fallback");
+        assert_eq!(outcome.snapshot_id, "snap016");
+        assert_eq!(mock.calls().len(), 2);
+        assert!(mock.calls()[0].args.iter().any(|a| a == "--group-by"));
+        assert!(!mock.calls()[1].args.iter().any(|a| a == "--group-by"));
     }
 }

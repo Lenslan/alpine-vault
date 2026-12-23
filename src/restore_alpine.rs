@@ -155,6 +155,21 @@ fn upsert_btrfs_subvol_opt(opts: &str, subvol: &str) -> String {
     out
 }
 
+fn strip_btrfs_subvol_opt(opts: &str) -> String {
+    let kept: Vec<&str> = opts
+        .split(',')
+        .map(str::trim)
+        .filter(|tok| {
+            !tok.is_empty() && !tok.starts_with("subvol=") && !tok.starts_with("subvolid=")
+        })
+        .collect();
+    if kept.is_empty() {
+        "defaults".to_string()
+    } else {
+        kept.join(",")
+    }
+}
+
 pub fn rewrite_fstab_with_swaps_and_subvols(
     original_fstab: &str,
     mount_uuids: &HashMap<String, String>,
@@ -215,14 +230,20 @@ pub fn rewrite_fstab_with_swaps_and_subvols(
         let new_fstype =
             matched_fstype.filter(|&fs| spans.len() >= 3 && !fs.eq_ignore_ascii_case(fstype));
         let effective_fstype = new_fstype.unwrap_or(fstype);
-        let active_btrfs_subvol = if effective_fstype.eq_ignore_ascii_case("btrfs") {
-            mount_subvols
-                .get(&norm_mp)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && *s != "/")
-        } else {
-            None
-        };
+        // `mount_subvols` stores `Some("")` or `Some("/")` when the target Btrfs mount was
+        // explicitly observed at top-level `subvol=/` (so stale `subvol=@` is stripped),
+        // `Some("@")` for a named subvolume, and `None` when subvol info was not queried (e.g.
+        // legacy callers of `rewrite_fstab_uuids_and_fstypes` where existing options are preserved).
+        let target_btrfs_subvol_state: Option<Option<&str>> =
+            if effective_fstype.eq_ignore_ascii_case("btrfs") {
+                mount_subvols.get(&norm_mp).map(|raw| {
+                    let s = raw.trim().trim_start_matches('/');
+                    (!s.is_empty()).then_some(s)
+                })
+            } else {
+                None
+            };
+        let active_btrfs_subvol = target_btrfs_subvol_state.flatten();
 
         if is_virtual_pseudo_fs(fstype) && matched_uuid.is_none() && new_fstype.is_none() {
             output.push_str(raw_line);
@@ -260,10 +281,16 @@ pub fn rewrite_fstab_with_swaps_and_subvols(
                         "reset {norm_mp} mount options ({old_opts} -> {safe_opts}) after fstype change ({fstype} -> {new_fs}); review advanced options (e.g. btrfs subvol=) manually"
                     ));
                 }
-            } else if let Some(subvol) = active_btrfs_subvol {
+            } else if let Some(subvol_opt) = target_btrfs_subvol_state {
                 if spans.len() >= 4 {
                     let old_opts = &line[spans[3].0..spans[3].1];
-                    let updated_opts = upsert_btrfs_subvol_opt(old_opts, subvol);
+                    let updated_opts = if let Some(subvol) = subvol_opt {
+                        upsert_btrfs_subvol_opt(old_opts, subvol)
+                    } else {
+                        // R2-C2: Target Btrfs mount was observed at top-level `subvol=/`; strip
+                        // stale `subvol=`/`subvolid=` so initramfs/localmount can mount cleanly.
+                        strip_btrfs_subvol_opt(old_opts)
+                    };
                     if updated_opts != old_opts {
                         output.push_str(&line[cursor..spans[3].0]);
                         output.push_str(&updated_opts);
@@ -667,7 +694,14 @@ fn is_btrfs_only_mount_opt(opt: &str) -> bool {
         || lower.starts_with("fatal_errors=")
 }
 
-fn strip_btrfs_rootflags_in_line(line: &str) -> String {
+fn is_btrfs_subvol_mount_opt(opt: &str) -> bool {
+    let lower = opt.trim().to_ascii_lowercase();
+    lower.starts_with("subvol=")
+        || lower.starts_with("subvolid=")
+        || lower.starts_with("subvolrootid=")
+}
+
+fn strip_rootflags_in_line_with(line: &str, should_strip: fn(&str) -> bool) -> String {
     let mut rewritten = String::with_capacity(line.len());
     let mut cursor = 0usize;
     let bytes = line.as_bytes();
@@ -698,7 +732,7 @@ fn strip_btrfs_rootflags_in_line(line: &str) -> String {
                     let remaining: Vec<&str> = inner
                         .split(',')
                         .filter(|opt| {
-                            if is_btrfs_only_mount_opt(opt) {
+                            if should_strip(opt) {
                                 removed_any = true;
                                 false
                             } else {
@@ -745,7 +779,7 @@ fn strip_btrfs_rootflags_in_line(line: &str) -> String {
         let remaining: Vec<&str> = val
             .split(',')
             .filter(|opt| {
-                if is_btrfs_only_mount_opt(opt) {
+                if should_strip(opt) {
                     removed_any = true;
                     false
                 } else {
@@ -783,6 +817,14 @@ fn strip_btrfs_rootflags_in_line(line: &str) -> String {
 
     rewritten.push_str(&line[cursor..]);
     rewritten
+}
+
+fn strip_btrfs_rootflags_in_line(line: &str) -> String {
+    strip_rootflags_in_line_with(line, is_btrfs_only_mount_opt)
+}
+
+fn strip_btrfs_subvol_rootflags_in_line(line: &str) -> String {
+    strip_rootflags_in_line_with(line, is_btrfs_subvol_mount_opt)
 }
 
 /// Replaces any `root=UUID=...`, `root=PARTUUID=...`, `root=LABEL=...`, or `root=/dev/...`
@@ -1628,6 +1670,47 @@ pub fn parse_findmnt_pairs(output: &str, target_root: &str) -> HashMap<String, S
     map
 }
 
+/// Parses `findmnt -rno TARGET,SOURCE` bracket suffixes (`[/@]` -> `"@"`) BEFORE stripping them
+/// so Btrfs subvolumes are captured directly from `findmnt` without relying solely on `/proc/mounts` (R2-C6).
+fn parse_findmnt_btrfs_subvols(output: &str, target_root: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let norm_root = normalize_posix_path(target_root);
+    if norm_root.is_empty() {
+        return map;
+    }
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(raw_target), Some(raw_val)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let decoded_val = unescape_findmnt_raw_field(raw_val);
+        let Some(sv) = extract_findmnt_btrfs_subvol(&decoded_val) else {
+            continue;
+        };
+        let decoded_target = unescape_findmnt_raw_field(raw_target);
+        let norm_target = normalize_posix_path(&decoded_target);
+        if !path_is_same_or_under(&norm_target, &norm_root) {
+            continue;
+        }
+        let rel_mount = if norm_target == norm_root {
+            "/".to_string()
+        } else if norm_root == "/" {
+            norm_target
+        } else {
+            norm_target
+                .strip_prefix(&norm_root)
+                .unwrap_or(&norm_target)
+                .to_string()
+        };
+        map.insert(rel_mount, sv);
+    }
+    map
+}
+
 /// Parses `/proc/mounts` lines under `target_root`, returning `relative_mountpoint -> device`
 /// for block/device mounts (e.g. `/dev/sda2`) so Alpine Live ISOs without `findmnt` can resolve
 /// target partition UUIDs via `blkid`.
@@ -1729,6 +1812,15 @@ impl<'a> ChrootMountGuard<'a> {
                 );
             }
             guard.mounted.push(dst);
+            // R2-C5: On systemd-based rescue ISOs where `/` has `MS_SHARED` mount propagation,
+            // isolate `/dev` and `/sys` before mounting nested `/dev/pts` and `efivars` so
+            // subsequent `umount` on Drop cannot propagate back and detach the rescue host's mounts.
+            if matches!(rel_dst, "dev" | "sys") {
+                let priv_spec = CommandSpec::new("mount")
+                    .args(["--make-private", &dst_str])
+                    .timeout_secs(15);
+                let _ = runner.run(&priv_spec);
+            }
         }
 
         Ok(guard)
@@ -2292,10 +2384,10 @@ fn parse_proc_mounts_btrfs_subvols_under(
         for tok in opts.split(',') {
             if let Some(sv) = tok.trim().strip_prefix("subvol=") {
                 let cleaned = sv.trim().trim_start_matches('/');
-                if !cleaned.is_empty() {
-                    map.insert(rel.clone(), cleaned.to_string());
-                    break;
-                }
+                // Record `""` for top-level `subvol=/` so callers distinguish explicitly observed
+                // top-level Btrfs mounts from absent subvol metadata (R2-C2).
+                map.insert(rel.clone(), cleaned.to_string());
+                break;
             }
         }
     }
@@ -2355,6 +2447,41 @@ fn line_contains_exact_token(line: &str, token: &str) -> bool {
     false
 }
 
+/// Strips stale Btrfs `subvol=`/`subvolid=` tokens from `rootflags=` on non-comment boot cmdline
+/// lines (`GRUB_CMDLINE_LINUX*`, `default_kernel_opts`, or `APPEND`) when restoring onto top-level
+/// Btrfs (`subvol=/`) without a named subvolume (R2-C2).
+fn strip_btrfs_rootflags_in_boot_conf(conf: &str) -> String {
+    if !conf.contains("rootflags=") {
+        return conf.to_string();
+    }
+    let mut output = String::with_capacity(conf.len());
+    for raw_line in conf.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') || !line.contains("rootflags=") {
+            output.push_str(raw_line);
+            continue;
+        }
+        let is_grub = trimmed.split_once('=').is_some_and(|(k, _)| {
+            let key = k.trim();
+            key == "GRUB_CMDLINE_LINUX_DEFAULT" || key == "GRUB_CMDLINE_LINUX"
+        });
+        let is_update_ext = trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == "default_kernel_opts");
+        let is_append = trimmed.len() > 6
+            && trimmed[..6].eq_ignore_ascii_case("APPEND")
+            && trimmed.as_bytes()[6].is_ascii_whitespace();
+        if is_grub || is_update_ext || is_append {
+            output.push_str(&strip_btrfs_subvol_rootflags_in_line(line));
+            output.push_str(ending);
+        } else {
+            output.push_str(raw_line);
+        }
+    }
+    output
+}
+
 /// Ensures `rootflags=subvol=<subvol>` is present on non-comment boot cmdline lines
 /// (`GRUB_CMDLINE_LINUX*`, `default_kernel_opts`, or `APPEND`) when restoring `/` onto a Btrfs
 /// subvolume (C2).
@@ -2390,9 +2517,9 @@ fn ensure_btrfs_rootflags_subvol(conf: &str, subvol: &str) -> String {
             output.push_str(raw_line);
             continue;
         }
-        // Strip any stale btrfs rootflags first, then inject `rootflags=subvol=<sv>`.
+        // Strip any stale btrfs subvol/subvolid options first (preserving compress=zstd/ssd), then inject `rootflags=subvol=<sv>`.
         let cleaned = if line.contains("rootflags=") {
-            strip_btrfs_rootflags_in_line(line)
+            strip_btrfs_subvol_rootflags_in_line(line)
         } else {
             line.to_string()
         };
@@ -2463,13 +2590,8 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
     ) {
         if out.success() {
             findmnt_worked = true;
-            let parsed_sources = parse_findmnt_pairs(&out.stdout, &target_match);
-            for (mp, src) in &parsed_sources {
-                if let Some(sv) = extract_findmnt_btrfs_subvol(src) {
-                    subvols.insert(mp.clone(), sv);
-                }
-            }
-            sources.extend(parsed_sources);
+            subvols.extend(parse_findmnt_btrfs_subvols(&out.stdout, &target_match));
+            sources.extend(parse_findmnt_pairs(&out.stdout, &target_match));
             resolve_missing_uuids_via_blkid(runner, &sources, &mut uuids);
         }
     }
@@ -2486,7 +2608,7 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
     }
 
     // Fallback for minimal Alpine Live ISOs where `findmnt` is not installed, and also capture
-    // active Btrfs `subvol=` options from `/proc/mounts` if `findmnt` omitted bracket suffixes.
+    // active Btrfs `subvol=` options from `/proc/mounts` (including top-level `subvol=/` -> `""`).
     let need_proc_subvols = fstypes.values().any(|f| f.eq_ignore_ascii_case("btrfs")) && subvols.is_empty();
     if !findmnt_worked || uuids.is_empty() || fstypes.is_empty() || sources.is_empty() || need_proc_subvols {
         if let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") {
@@ -2502,6 +2624,14 @@ fn query_target_mounts(runner: &dyn CommandRunner, target: &Path) -> TargetMount
                 subvols.entry(k).or_insert(v);
             }
             resolve_missing_uuids_via_blkid(runner, &sources, &mut uuids);
+        }
+    }
+    // For any target mount observed as `btrfs` without a `[/@subvol]` bracket or `/proc/mounts`
+    // `subvol=` entry, explicitly record `""` (top-level `subvol=/`) so stale `subvol=@` options
+    // from the source snapshot are stripped from `/etc/fstab` and boot configs (R2-C2).
+    for (mp, fs_name) in &fstypes {
+        if fs_name.eq_ignore_ascii_case("btrfs") {
+            subvols.entry(mp.clone()).or_default();
         }
     }
 
@@ -3041,13 +3171,25 @@ fn update_default_grub_for_target(
         }
     }
     if root_fs.is_some_and(|fs| fs.eq_ignore_ascii_case("btrfs")) {
-        if let Some(subvol) = mount_subvols.get("/") {
-            let after_subvol = ensure_btrfs_rootflags_subvol(&updated, subvol);
-            if after_subvol != updated {
-                updated = after_subvol;
-                fstab_notes.push(format!(
-                    "updated /etc/default/grub with rootflags=subvol={subvol}"
-                ));
+        if let Some(raw_subvol) = mount_subvols.get("/") {
+            let sv = raw_subvol.trim().trim_start_matches('/');
+            if !sv.is_empty() {
+                let after_subvol = ensure_btrfs_rootflags_subvol(&updated, sv);
+                if after_subvol != updated {
+                    updated = after_subvol;
+                    fstab_notes.push(format!(
+                        "updated /etc/default/grub with rootflags=subvol={sv}"
+                    ));
+                }
+            } else {
+                let after_strip = strip_btrfs_rootflags_in_boot_conf(&updated);
+                if after_strip != updated {
+                    updated = after_strip;
+                    fstab_notes.push(
+                        "stripped stale btrfs rootflags=subvol= from /etc/default/grub (target mounted at top-level subvol=/)"
+                            .to_string(),
+                    );
+                }
             }
         }
     }
@@ -3288,7 +3430,7 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
             let Ok(rec_len) = len_str.parse::<usize>() else {
                 break;
             };
-            if rec_len == 0 || pos + rec_len > data.len() {
+            if rec_len <= sp_off + 1 || pos + rec_len > data.len() {
                 break;
             }
             let record = &data[pos + sp_off + 1..pos + rec_len];
@@ -3476,11 +3618,49 @@ fn validate_tar_archive_safety(tar_path: &Path) -> Result<()> {
         }
 
         if typeflag == b'g' {
-            if padded_size > 0 {
-                let skip = i64::try_from(padded_size).context("tar global header seek overflow")?;
-                file.seek(SeekFrom::Current(skip))?;
+            // R2-C3: Inspect global PAX headers instead of blindly skipping them so a crafted
+            // `'g'` header cannot inject global `path`, `linkpath`, or `size` defaults that bypass
+            // path/link checks or desynchronize header offsets.
+            if size > 1024 * 1024 {
+                bail!(
+                    "tar global PAX header in '{}' exceeds 1 MiB safety limit",
+                    tar_path.display()
+                );
+            }
+            if size > 0 {
+                let mut ext_buf = vec![0u8; size as usize];
+                file.read_exact(&mut ext_buf).with_context(|| {
+                    format!(
+                        "failed to read tar global PAX header in '{}'",
+                        tar_path.display()
+                    )
+                })?;
+                let (gp, glp, gsz) = parse_pax_records(&ext_buf);
+                if gp.is_some() || glp.is_some() || gsz.is_some() {
+                    bail!(
+                        "refusing Docker volume archive '{}': global PAX header ('g') sets path/linkpath/size overrides",
+                        tar_path.display()
+                    );
+                }
+                let rem = padded_size.saturating_sub(size);
+                if rem > 0 {
+                    let rem_i64 =
+                        i64::try_from(rem).context("tar global PAX header seek overflow")?;
+                    file.seek(SeekFrom::Current(rem_i64))?;
+                }
             }
             continue;
+        }
+
+        // R2-C3: Non-payload entry types (hardlink '1', symlink '2', directory '5', FIFO '6')
+        // have 0 data bytes in GNU/BusyBox tar; reject non-zero `size` so hidden tar headers
+        // cannot be smuggled inside skipped payload blocks.
+        if matches!(typeflag, b'1' | b'2' | b'5' | b'6') && size != 0 {
+            bail!(
+                "refusing Docker volume archive '{}': non-regular entry (typeflag '{}') has non-zero size ({size} bytes)",
+                tar_path.display(),
+                typeflag as char
+            );
         }
 
         let name = pending_pax_path
@@ -4010,6 +4190,40 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
     })?;
     validate_restore_target_path(&canonical_target)?;
 
+    // R2-C1: Unconditionally verify `--target` does not overlap local `--repo` or `--password-file`
+    // (even on UEFI or `--skip-bootloader` restores where `--boot-disk` is omitted).
+    let target_match_str = path_for_mount_match(&canonical_target);
+    if !is_remote_restic_repo_uri(&opts.repo) && !opts.repo.trim().is_empty() {
+        let repo_canon = fs::canonicalize(opts.repo.trim())
+            .map(|p| path_for_mount_match(&p))
+            .unwrap_or_else(|_| normalize_posix_path(opts.repo.trim()));
+        if !repo_canon.is_empty()
+            && (path_is_same_or_under(&target_match_str, &repo_canon)
+                || path_is_same_or_under(&repo_canon, &target_match_str))
+        {
+            bail!(
+                "refusing to restore onto target '{}' because it overlaps local Restic repository '{}' (would destroy backup data)",
+                canonical_target.display(),
+                opts.repo
+            );
+        }
+    }
+    if !opts.password_file.trim().is_empty() {
+        let pw_canon = fs::canonicalize(opts.password_file.trim())
+            .map(|p| path_for_mount_match(&p))
+            .unwrap_or_else(|_| normalize_posix_path(opts.password_file.trim()));
+        if !pw_canon.is_empty()
+            && (path_is_same_or_under(&target_match_str, &pw_canon)
+                || path_is_same_or_under(&pw_canon, &target_match_str))
+        {
+            bail!(
+                "refusing to restore onto target '{}' because it overlaps --password-file '{}'",
+                canonical_target.display(),
+                opts.password_file
+            );
+        }
+    }
+
     // Verify mountpoint and root filesystem UUID BEFORE Stage 0 metadata loading so we can
     // place Restic's cache on the mounted target disk (or use `--no-cache` for `--dry-run`)
     // instead of exhausting Live ISO RAM `/tmp`.
@@ -4019,6 +4233,42 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
     let mount_sources = target_mounts.sources;
     let mount_subvols = target_mounts.subvols;
     let swap_uuids = target_mounts.swap_uuids;
+
+    // R2-C1: Also check that `--target`'s `/` backing block device is not the same device as
+    // local `--repo` (catching UEFI / `--skip-bootloader` restores pointing at a writable USB repo disk).
+    if let (Some(target_root_dev), Some(repo_dev)) = (
+        mount_sources.get("/"),
+        resolve_path_mount_source(runner, &opts.repo),
+    ) {
+        let clean_root = strip_findmnt_subvol_suffix(target_root_dev);
+        let clean_repo = strip_findmnt_subvol_suffix(&repo_dev);
+        #[allow(unused_mut)]
+        let mut same_dev = normalize_posix_path(clean_root) == normalize_posix_path(clean_repo)
+            || fs::canonicalize(clean_root)
+                .ok()
+                .zip(fs::canonicalize(clean_repo).ok())
+                .is_some_and(|(a, b)| a == b);
+        #[cfg(unix)]
+        if !same_dev {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if let (Ok(m1), Ok(m2)) = (fs::metadata(clean_root), fs::metadata(clean_repo)) {
+                if m1.file_type().is_block_device()
+                    && m2.file_type().is_block_device()
+                    && m1.rdev() != 0
+                    && m1.rdev() == m2.rdev()
+                {
+                    same_dev = true;
+                }
+            }
+        }
+        if same_dev {
+            bail!(
+                "refusing to restore onto target '{}' (backing device '{clean_root}') because local backup repository '{}' resides on the exact same device ('{clean_repo}')",
+                canonical_target.display(),
+                opts.repo
+            );
+        }
+    }
 
     // C6: Refuse to proceed if stale chroot virtual mounts (`/dev`, `/proc`, `/sys`, `/run`)
     // remain mounted under `--target` from a prior crashed/SIGKILLed restore, so `restic restore`
@@ -4815,9 +5065,14 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
                         (syslinux_extlinux_conf, "/boot/syslinux")
                     };
                 let root_fstype = mount_fstypes.get("/").map(String::as_str);
-                let root_btrfs_subvol = root_fstype
-                    .is_some_and(|fs| fs.eq_ignore_ascii_case("btrfs"))
-                    .then(|| mount_subvols.get("/").map(String::as_str))
+                let root_is_btrfs = root_fstype.is_some_and(|fs| fs.eq_ignore_ascii_case("btrfs"));
+                let root_btrfs_subvol = root_is_btrfs
+                    .then(|| {
+                        mount_subvols
+                            .get("/")
+                            .map(|s| s.trim().trim_start_matches('/'))
+                            .filter(|s| !s.is_empty())
+                    })
                     .flatten();
 
                 if let Some(root_uuid) = mount_uuids.get("/") {
@@ -4833,6 +5088,8 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
                         );
                         if let Some(sv) = root_btrfs_subvol {
                             after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        } else if root_is_btrfs {
+                            after_root = strip_btrfs_rootflags_in_boot_conf(&after_root);
                         }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
@@ -4852,6 +5109,8 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
                             rewrite_extlinux_root_and_fstype(&original, root_uuid, root_fstype);
                         if let Some(sv) = root_btrfs_subvol {
                             after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        } else if root_is_btrfs {
+                            after_root = strip_btrfs_rootflags_in_boot_conf(&after_root);
                         }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
@@ -4881,6 +5140,8 @@ pub(crate) fn run_restore_alpine_with_tuning_and_tag(
                             rewrite_extlinux_root_and_fstype(&regenerated, root_uuid, root_fstype);
                         if let Some(sv) = root_btrfs_subvol {
                             after_root = ensure_btrfs_rootflags_subvol(&after_root, sv);
+                        } else if root_is_btrfs {
+                            after_root = strip_btrfs_rootflags_in_boot_conf(&after_root);
                         }
                         let (updated, extra_notes) = rewrite_boot_cmdline_extra_uuids(
                             &after_root,
@@ -5274,16 +5535,31 @@ root=\"/dev/sda3\"
         }
 
         let calls = mock.calls();
+        let bind_calls: Vec<&CommandSpec> = calls
+            .iter()
+            .filter(|c| c.program == "mount" && c.args.first().map(String::as_str) == Some("-o"))
+            .collect();
+        let private_calls: Vec<&CommandSpec> = calls
+            .iter()
+            .filter(|c| {
+                c.program == "mount" && c.args.first().map(String::as_str) == Some("--make-private")
+            })
+            .collect();
+        let umount_calls: Vec<&CommandSpec> =
+            calls.iter().filter(|c| c.program == "umount").collect();
+
         let n = expected_srcs.len();
-        assert_eq!(calls.len(), n * 2);
+        assert_eq!(bind_calls.len(), n);
+        assert_eq!(private_calls.len(), 2, "must isolate /dev and /sys propagation via --make-private");
+        assert_eq!(umount_calls.len(), n);
         for (i, src) in expected_srcs.iter().enumerate() {
-            assert_eq!(calls[i].program, "mount");
-            assert_eq!(calls[i].args[0], "-o");
-            assert_eq!(calls[i].args[1], "bind");
-            assert_eq!(calls[i].args[2], *src);
+            assert_eq!(bind_calls[i].program, "mount");
+            assert_eq!(bind_calls[i].args[0], "-o");
+            assert_eq!(bind_calls[i].args[1], "bind");
+            assert_eq!(bind_calls[i].args[2], *src);
         }
         for (i, src) in expected_srcs.iter().rev().enumerate() {
-            let umount_call = &calls[n + i];
+            let umount_call = umount_calls[i];
             assert_eq!(umount_call.program, "umount");
             assert!(
                 umount_call.ignore_shutdown,
@@ -7882,5 +8158,74 @@ GRUB_CMDLINE_LINUX_DEFAULT=\"rootflags=subvol=@,compress=zstd\"
         safe_bytes.extend_from_slice(&[0u8; 1024]);
         fs::write(&safe_tar, &safe_bytes).unwrap();
         assert!(validate_tar_archive_safety(&safe_tar).is_ok());
+
+        // R2-C3: Reject global PAX ('g') setting path/size overrides and non-zero size on symlink/dir
+        let pax_g_tar = tmp.path().join("evil_pax_g.tar");
+        let pax_rec = b"18 path=../../etc\n";
+        let mut g_hdr = make_tar_header("pax_global_header", b'g', "");
+        let sz_oct = format!("{:011o}", pax_rec.len());
+        g_hdr[124..135].copy_from_slice(sz_oct.as_bytes());
+        g_hdr[148..156].copy_from_slice(b"        ");
+        let g_sum: u64 = g_hdr.iter().map(|&b| u64::from(b)).sum();
+        g_hdr[148..156].copy_from_slice(format!("{g_sum:06o}\0 ").as_bytes());
+        let mut g_bytes = Vec::new();
+        g_bytes.extend_from_slice(&g_hdr);
+        let mut g_payload = [0u8; 512];
+        g_payload[..pax_rec.len()].copy_from_slice(pax_rec);
+        g_bytes.extend_from_slice(&g_payload);
+        g_bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&pax_g_tar, &g_bytes).unwrap();
+        assert!(
+            validate_tar_archive_safety(&pax_g_tar).is_err(),
+            "global PAX header overriding path must be rejected"
+        );
+
+        let nonzero_dir_tar = tmp.path().join("evil_nonzero_dir.tar");
+        let mut d_hdr = make_tar_header("dir/", b'5', "");
+        d_hdr[124..135].copy_from_slice(b"00000001000"); // 512 bytes on a directory entry
+        d_hdr[148..156].copy_from_slice(b"        ");
+        let d_sum: u64 = d_hdr.iter().map(|&b| u64::from(b)).sum();
+        d_hdr[148..156].copy_from_slice(format!("{d_sum:06o}\0 ").as_bytes());
+        let mut d_bytes = Vec::new();
+        d_bytes.extend_from_slice(&d_hdr);
+        d_bytes.extend_from_slice(&[0u8; 1536]);
+        fs::write(&nonzero_dir_tar, &d_bytes).unwrap();
+        assert!(
+            validate_tar_archive_safety(&nonzero_dir_tar).is_err(),
+            "non-regular directory entry with non-zero size must be rejected"
+        );
+
+        // R2-C2 & R2-C6: parse_findmnt_btrfs_subvols captures [/@] before stripping, and top-level
+        // Btrfs target (subvol="" / subvol=/) strips stale subvol=@ from fstab & boot cmdline.
+        let fm_subvols = parse_findmnt_btrfs_subvols(
+            "/mnt/target /dev/sda2[/@]\n/mnt/target/home /dev/sda2[/@home]\n",
+            "/mnt/target",
+        );
+        assert_eq!(fm_subvols.get("/").map(String::as_str), Some("@"));
+        assert_eq!(fm_subvols.get("/home").map(String::as_str), Some("@home"));
+
+        let mut top_subvols = HashMap::new();
+        top_subvols.insert("/".to_string(), String::new());
+        let (stripped_fstab, _) = rewrite_fstab_with_swaps_and_subvols(
+            "UUID=old / btrfs rw,compress=zstd,subvol=@ 0 0\n",
+            &uuids,
+            &fstypes,
+            &top_subvols,
+            &[],
+            false,
+        );
+        assert!(
+            stripped_fstab.contains("UUID=new-btrfs-uuid / btrfs rw,compress=zstd 0 0"),
+            "restoring btrfs subvol=@ onto top-level btrfs must strip stale subvol=@ while keeping compress=zstd: {stripped_fstab}"
+        );
+        let stripped_grub = strip_btrfs_rootflags_in_boot_conf(
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"quiet rootflags=subvol=@,compress=zstd,ssd rootfstype=btrfs\"\n",
+        );
+        assert!(!stripped_grub.contains("subvol=@"));
+        assert!(
+            stripped_grub.contains("rootflags=compress=zstd,ssd"),
+            "non-subvol Btrfs rootflags options must be preserved on top-level Btrfs target: {stripped_grub}"
+        );
+        assert!(stripped_grub.contains("rootfstype=btrfs"));
     }
 }

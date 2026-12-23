@@ -1097,13 +1097,19 @@ fn probe_cloud_mount_io(
         return Ok(token);
     }
 
-    // P1-1b / P2-2: Overwrite a single per-host fixed probe file `.alpine-vault-probe-<hash8>`
-    // (without deleting it every run) so multiple hosts do not collide, CloudDrive2/BaiduNetdisk
-    // recycle bins are never spammed, and transient FUSE unlink EBUSY errors are avoided.
-    // `.alpine-vault-probe*` is ignored during scans.
+    // P1-1b / P2-2 / R2-B3: Overwrite a single per-host fixed probe file
+    // `.alpine-vault-probe-<hash8>` with a unique timestamp+sequence payload on EVERY probe so
+    // repeated probes within the same PID (or container PID 1) cannot falsely pass via stale FUSE
+    // read caches or silently dropped `close(2)` flushes.
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let probe_path = target_repo.join(host_probe_filename());
     let pid = std::process::id();
-    let payload = format!("alpine-vault-probe-pid-{pid}\n");
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let unix_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let payload = format!("alpine-vault-probe-pid-{pid}-{unix_ns}-{seq}\n");
     #[cfg(unix)]
     let probe_dev_id = dev_id;
     #[cfg(not(unix))]
@@ -2666,10 +2672,17 @@ where
         })?;
     }
 
-    // L3: Use `symlink_metadata` so dangling/live symlinks on symlink-capable mounts are rejected
-    // rather than followed, and open `write_target` with `create_new(true)` (never `O_TRUNC`).
+    // L3 / R2-B4: Use `symlink_metadata` so dangling/live symlinks on symlink-capable mounts are
+    // rejected rather than followed, and verify `st_dev` on already-fetched metadata before any unlink.
     let (existed_before, existed_as_dir, existed_as_symlink) = match fs::symlink_metadata(dst) {
-        Ok(meta) => (true, meta.is_dir(), meta.file_type().is_symlink()),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                verify_expected_dev_id(meta.dev(), expected_dev, dst)?;
+            }
+            (true, meta.is_dir(), meta.file_type().is_symlink())
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => (false, false, false),
         Err(err) => {
             return Err(anyhow::Error::new(err).context(format!(
@@ -2723,7 +2736,12 @@ where
                     write_target.display()
                 );
             }
-            Ok(_) => {
+            Ok(_meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    verify_expected_dev_id(_meta.dev(), expected_dev, &write_target)?;
+                }
                 remove_existing_fuse_file_with_retry(&write_target, cancelled)?;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -2953,16 +2971,39 @@ where
         Ok(copy_res.total_written)
     })();
 
-    // P0-2 / H12: Never delete an already-existing protected file (`config` or `keys/*`) on error
-    // (only clean up its sibling `.alpine-vault-tmp` staging file), and never delete `dst` if
-    // the watchdog has already cancelled this worker thread (prevents an orphaned timed-out
-    // thread from unlinking a later upload).
+    // P0-2 / H12 / R2-B4: Never delete an already-existing protected file (`config` or `keys/*`)
+    // on error, never delete if watchdog cancelled this worker, and never unlink a path whose
+    // `st_dev` no longer matches `expected_dev` (prevents deleting a local file after FUSE unmount).
     let was_cancelled = cancelled.is_some_and(|c| c.load(Ordering::SeqCst));
-    if result.is_err() && !was_cancelled {
-        if stage_protected {
-            let _ = fs::remove_file(&write_target);
+    let is_dev_mismatch = result
+        .as_ref()
+        .err()
+        .is_some_and(|err| format!("{err:#}").contains("unexpected filesystem device id"));
+    if result.is_err() && !was_cancelled && !is_dev_mismatch {
+        let target_to_clean: Option<&Path> = if stage_protected {
+            Some(&write_target)
         } else if !(is_protected && existed_before) {
-            let _ = fs::remove_file(dst);
+            Some(dst)
+        } else {
+            None
+        };
+        if let Some(clean_path) = target_to_clean {
+            let safe_to_remove = match fs::symlink_metadata(clean_path) {
+                Ok(meta) => {
+                    #[cfg(unix)]
+                    let dev_ok = {
+                        use std::os::unix::fs::MetadataExt;
+                        expected_dev.is_none_or(|exp| meta.dev() == exp)
+                    };
+                    #[cfg(not(unix))]
+                    let dev_ok = true;
+                    !meta.file_type().is_symlink() && dev_ok
+                }
+                Err(_) => false,
+            };
+            if safe_to_remove {
+                let _ = fs::remove_file(clean_path);
+            }
         }
     }
 

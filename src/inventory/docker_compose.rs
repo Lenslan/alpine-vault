@@ -340,7 +340,15 @@ fn is_docker_default_pool_subnet(subnet: &str) -> bool {
 
 fn is_docker_socket_path(src: &str) -> bool {
     let norm = normalize_posix_path(src);
-    norm == "/var/run/docker.sock" || norm == "/run/docker.sock"
+    let lower = norm.to_ascii_lowercase();
+    lower == "/var/run/docker.sock"
+        || lower == "/run/docker.sock"
+        || lower == "/run/host-services/docker.sock"
+        || lower == "/run/guest-services/docker.sock"
+        || lower.ends_with("/.docker/run/docker.sock")
+        || lower.ends_with("/.orbstack/run/docker.sock")
+        || lower.ends_with("/.rd/docker.sock")
+        || (lower.contains("/.colima/") && lower.ends_with("/docker.sock"))
 }
 
 fn format_restart_policy(rp: &InspectRestartPolicy) -> Option<String> {
@@ -978,8 +986,11 @@ fn is_tar_live_change_warning(stderr: &str) -> bool {
             || (lower.contains("can't open") && lower.contains("no such file or directory"))
             || (lower.contains("cannot stat") && lower.contains("no such file or directory"))
             || (lower.starts_with("tar:") && lower.contains("no such file or directory"));
+        // R2-B2: Accept both GNU tar ("exiting with failure status due to previous errors") and
+        // BusyBox/BSD tar ("error exit delayed from previous errors") summary lines on alpine:latest.
         let is_benign_summary =
-            lower.contains("exiting with failure status due to previous errors");
+            lower.contains("exiting with failure status due to previous errors")
+                || lower.contains("error exit delayed from previous errors");
         if is_live_line {
             saw_live_change = true;
         } else if !is_benign_summary {
@@ -2491,12 +2502,21 @@ mod tests {
         assert!(formatted.contains(&"[::1]::80".to_string()), "{formatted:?}");
         assert!(formatted.contains(&"80".to_string()), "{formatted:?}");
 
-        // M7-tar: Accepts GNU `file shrank by`, `socket ignored`, and BusyBox `tar: ...: No such file or directory`
+        // M7-tar / R2-B2: Accepts GNU `file shrank by`, `socket ignored`, BusyBox `tar: ...: No such file or directory`,
+        // and BusyBox/BSD summary line `tar: error exit delayed from previous errors`.
         assert!(is_tar_live_change_warning(
             "tar: ./app.log: file shrank by 128 bytes; padding with zeros\n\
              tar: ./run.sock: socket ignored\n\
-             tar: ./tmp/gone: No such file or directory\n"
+             tar: ./tmp/gone: No such file or directory\n\
+             tar: error exit delayed from previous errors\n"
         ));
+        // R2-B5: macOS Docker runtime socket paths recognized
+        assert!(is_docker_socket_path("/Users/alice/.docker/run/docker.sock"));
+        assert!(is_docker_socket_path("/Users/alice/.orbstack/run/docker.sock"));
+        assert!(is_docker_socket_path("/Users/alice/.colima/default/docker.sock"));
+        assert!(is_docker_socket_path("/Users/alice/.rd/docker.sock"));
+        assert!(is_docker_socket_path("/run/host-services/docker.sock"));
+        assert!(!is_docker_socket_path("/Users/alice/app/data"));
         // Still rejects fatal write errors mixed with benign warnings
         assert!(!is_tar_live_change_warning(
             "tar: ./app.log: file shrank by 128 bytes\n\

@@ -824,7 +824,19 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
         }
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let parent_existed = parent.exists();
+        // R2-A3: Record all missing ancestor directories before creation and tighten every newly
+        // created component to `0700` on Unix so `umask 0002` (User Private Groups) never leaves
+        // a newly created intermediate directory (e.g. `~/.config`) group-writable and rejected by
+        // `alpine-vault config check`.
+        let mut missing_dirs: Vec<PathBuf> = Vec::new();
+        let mut probe = Some(parent);
+        while let Some(dir) = probe {
+            if dir.as_os_str().is_empty() || dir.exists() {
+                break;
+            }
+            missing_dirs.push(dir.to_path_buf());
+            probe = dir.parent();
+        }
         fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create parent directory '{}' for example config",
@@ -832,12 +844,14 @@ fn write_example_config(path: &Path, os: TargetOs, force: bool) -> Result<()> {
             )
         })?;
         #[cfg(unix)]
-        if !parent_existed {
+        {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            for dir in missing_dirs.iter().rev() {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
         }
         #[cfg(not(unix))]
-        let _ = parent_existed;
+        let _ = missing_dirs;
     }
     let current_home = std::env::var("HOME").ok();
     let content = render_example_toml_for_os(os, current_home.as_deref());
@@ -938,7 +952,8 @@ fn best_effort_resolve_snapshot_info(
     opts: &AlpineRestoreOptions,
     tuning: &ResticRuntimeTuning,
 ) -> Option<SnapshotInfo> {
-    if !runner.which("restic") || !Path::new(&opts.password_file).exists() {
+    let target = opts.snapshot.trim();
+    if target.is_empty() || !runner.which("restic") || !Path::new(&opts.password_file).exists() {
         return None;
     }
     // M10: Forward Go runtime tuning (--gogc/--gomemlimit/--gomaxprocs) and give slow 50 KiB/s
@@ -949,7 +964,6 @@ fn best_effort_resolve_snapshot_info(
         .with_tuning(tuning)
         .with_timeout_secs(Some(120));
     let snaps = repo.snapshots_for_host(opts.host.as_deref()).ok()?;
-    let target = opts.snapshot.trim();
     if target.eq_ignore_ascii_case("latest") {
         snaps.into_iter().last()
     } else {

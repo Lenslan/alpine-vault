@@ -68,7 +68,15 @@ fn path_to_posix_clean(path: &Path) -> String {
 
 fn is_docker_socket_path(src: &str) -> bool {
     let norm = normalize_posix_path(src);
-    norm == "/var/run/docker.sock" || norm == "/run/docker.sock"
+    let lower = norm.to_ascii_lowercase();
+    lower == "/var/run/docker.sock"
+        || lower == "/run/docker.sock"
+        || lower == "/run/host-services/docker.sock"
+        || lower == "/run/guest-services/docker.sock"
+        || lower.ends_with("/.docker/run/docker.sock")
+        || lower.ends_with("/.orbstack/run/docker.sock")
+        || lower.ends_with("/.rd/docker.sock")
+        || (lower.contains("/.colima/") && lower.ends_with("/docker.sock"))
 }
 
 fn is_linux_dev_path(src: &str) -> bool {
@@ -1726,47 +1734,165 @@ fn parse_du_sk_bytes(line: &str) -> Option<u64> {
     Some(kib.saturating_mul(1024))
 }
 
-/// Probes both Docker VM free space (`df -Pk /dst`) and the existing volume's current size
-/// (`du -sk /dst`) in a single lightweight helper container so direct overwrite can verify
-/// `vm_avail + existing_vol_bytes >= required * 1.05` BEFORE wiping `/dst` (C11).
-fn probe_docker_volume_space(
+/// Probes Docker VM free space via O(1) `df -Pk /dst` inside a named helper container (cleaned up
+/// on error/timeout — R2-C4).
+fn probe_docker_volume_avail_bytes(
     runner: &dyn CommandRunner,
     vol: &str,
     helper: &str,
-) -> (Option<u64>, Option<u64>) {
+    probe_name: &str,
+) -> Option<u64> {
     let dst_mount = format!("{vol}:/dst:ro");
-    let Ok(out) = runner.run(
+    let res = runner.run(
         &CommandSpec::new("docker")
             .args([
                 "run",
                 "--rm",
                 "--user",
                 "0:0",
+                "--name",
+                probe_name,
                 "--entrypoint",
                 "",
                 "-v",
                 &dst_mount,
                 helper,
-                "sh",
-                "-c",
-                "df -Pk /dst; echo __AV_DU__; du -sk /dst 2>/dev/null || true",
+                "df",
+                "-Pk",
+                "/dst",
             ])
             .timeout_secs(20),
-    ) else {
-        return (None, None);
+    );
+    let out = match res {
+        Ok(out) if out.success() => out,
+        _ => {
+            cleanup_import_container(runner, probe_name);
+            return None;
+        }
     };
-    if !out.success() {
-        return (None, None);
+    parse_df_pk_avail_bytes(&out.stdout)
+}
+
+/// Probes the existing Docker volume's occupied bytes via `du -sk /dst` ONLY when `df -Pk`
+/// indicates tight VM space, using a generous timeout and named container cleanup so 50 GB+
+/// multi-hundred-thousand-file volumes never fail `df` or leak orphan containers (R2-C4).
+fn probe_docker_volume_used_bytes(
+    runner: &dyn CommandRunner,
+    vol: &str,
+    helper: &str,
+    probe_name: &str,
+    timeout_secs: u64,
+) -> Option<u64> {
+    let dst_mount = format!("{vol}:/dst:ro");
+    let res = runner.run(
+        &CommandSpec::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "--name",
+                probe_name,
+                "--entrypoint",
+                "",
+                "-v",
+                &dst_mount,
+                helper,
+                "du",
+                "-sk",
+                "/dst",
+            ])
+            .timeout_secs(timeout_secs),
+    );
+    let out = match res {
+        Ok(out) if out.success() => out,
+        _ => {
+            cleanup_import_container(runner, probe_name);
+            return None;
+        }
+    };
+    out.stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(parse_du_sk_bytes)
+}
+
+fn is_remote_restic_repo_uri(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.contains("://") {
+        return true;
     }
-    let (df_part, du_part) = match out.stdout.split_once("__AV_DU__") {
-        Some((df_s, du_s)) => (df_s, Some(du_s)),
-        None => (out.stdout.as_str(), None),
+    if let Some((scheme, _)) = trimmed.split_once(':') {
+        if scheme.len() >= 2
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuses `--dest` if it equals, wraps, or resides inside local `--repo`, `--password-file`, or
+/// `--cache-dir` so `restore-macos` can never `chmod 0700` or pollute the backup repository (R2-C1).
+fn validate_macos_dest_not_overlapping_inputs(
+    dest: &Path,
+    repo: &str,
+    password_file: &str,
+    cache_dir: Option<&str>,
+) -> Result<()> {
+    let dest_str = dest.to_string_lossy();
+    let dest_norm = path_to_posix_clean(dest);
+    let dest_canon = crate::config::canonicalize_best_effort(&dest_str);
+
+    let check_overlap = |raw: &str, label: &str| -> Result<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        // Resolve relative input paths (e.g. `--cache-dir restore/cache`) against cwd so
+        // non-existent relative paths still compare cleanly against resolved absolute `--dest`.
+        let resolved_abs = if Path::new(trimmed).is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(trimmed))
+                .unwrap_or_else(|_| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let resolved_str = resolved_abs.to_string_lossy();
+        let norm = path_to_posix_clean(&resolved_abs);
+        let canon = crate::config::canonicalize_best_effort(&resolved_str);
+        let overlaps = (!norm.is_empty()
+            && (crate::config::paths_overlap_for_os(&dest_norm, &norm, TargetOs::MacOs)
+                || (!dest_canon.is_empty()
+                    && crate::config::paths_overlap_for_os(&dest_canon, &norm, TargetOs::MacOs))))
+            || (!canon.is_empty()
+                && (crate::config::paths_overlap_for_os(&dest_norm, &canon, TargetOs::MacOs)
+                    || (!dest_canon.is_empty()
+                        && crate::config::paths_overlap_for_os(
+                            &dest_canon,
+                            &canon,
+                            TargetOs::MacOs,
+                        ))));
+        if overlaps {
+            bail!(
+                "refusing restore destination '{}': path overlaps {label} '{}'; choose a separate --dest directory",
+                dest.display(),
+                trimmed
+            );
+        }
+        Ok(())
     };
-    let avail = parse_df_pk_avail_bytes(df_part);
-    let used = du_part
-        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-        .and_then(parse_du_sk_bytes);
-    (avail, used)
+
+    if !is_remote_restic_repo_uri(repo) {
+        check_overlap(repo, "--repo")?;
+    }
+    check_overlap(password_file, "--password-file")?;
+    if let Some(cd) = cache_dir {
+        check_overlap(cd, "--cache-dir")?;
+    }
+    Ok(())
 }
 
 fn cleanup_import_container(runner: &dyn CommandRunner, container_name: &str) {
@@ -2147,9 +2273,15 @@ fn import_named_volumes_with_preflight(
                 && overwrite_volumes
                 && tar_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
             {
-                let (vm_avail, existing_vol_bytes) = probe_docker_volume_space(runner, vol, helper);
+                let df_probe = format!("alpine-vault-vol-df-{pid}-{idx}");
+                let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper, &df_probe);
                 let tight = should_use_direct_overwrite_for_space(vm_avail, tar_len);
                 if tight {
+                    let du_probe = format!("alpine-vault-vol-du-{pid}-{idx}");
+                    let du_timeout = volume_timeout_secs.unwrap_or(300).max(60);
+                    let existing_vol_bytes = probe_docker_volume_used_bytes(
+                        runner, vol, helper, &du_probe, du_timeout,
+                    );
                     if direct_overwrite_would_exceed_vm_space(
                         vm_avail,
                         existing_vol_bytes,
@@ -2336,37 +2468,44 @@ fn import_named_volumes_with_preflight(
             }
             result.imported.push(vol.to_string());
         } else if let Some(src_data_str) = fallback_src_dir {
-            // H10: Mirror the `.tar` path's Docker VM free-space check for large `_data` fallback
-            // directories so `--overwrite-volumes` never hits ENOSPC due to 2x staging.
-            let dir_len = recursive_dir_size_bytes(&host_vol_data);
-            let use_direct_overwrite = if volume_exists
-                && overwrite_volumes
-                && dir_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES
-            {
-                let (vm_avail, existing_vol_bytes) = probe_docker_volume_space(runner, vol, helper);
-                let tight = should_use_direct_overwrite_for_space(vm_avail, dir_len);
-                if tight {
-                    if direct_overwrite_would_exceed_vm_space(
-                        vm_avail,
-                        existing_vol_bytes,
-                        dir_len,
-                    ) {
-                        bail!(
-                            "insufficient Docker VM disk space to overwrite volume '{vol}' \
-                             (data={dir_len} bytes, vm_avail={} bytes, existing_vol={} bytes); \
-                             refusing to wipe existing volume before guaranteed ENOSPC (free space in Docker Desktop/OrbStack VM and retry)",
-                            vm_avail.unwrap_or(0),
-                            existing_vol_bytes.unwrap_or(0)
+            // H10 / R2-C6 / R2-C4: Compute `_data` size lazily ONLY when overwriting an existing
+            // volume so fresh restores never pay a full APFS tree walk per volume.
+            let use_direct_overwrite = if volume_exists && overwrite_volumes {
+                let dir_len = recursive_dir_size_bytes(&host_vol_data);
+                if dir_len >= LARGE_VOLUME_SPACE_PROBE_THRESHOLD_BYTES {
+                    let df_probe = format!("alpine-vault-vol-df-{pid}-{idx}");
+                    let vm_avail = probe_docker_volume_avail_bytes(runner, vol, helper, &df_probe);
+                    let tight = should_use_direct_overwrite_for_space(vm_avail, dir_len);
+                    if tight {
+                        let du_probe = format!("alpine-vault-vol-du-{pid}-{idx}");
+                        let du_timeout = volume_timeout_secs.unwrap_or(300).max(60);
+                        let existing_vol_bytes = probe_docker_volume_used_bytes(
+                            runner, vol, helper, &du_probe, du_timeout,
+                        );
+                        if direct_overwrite_would_exceed_vm_space(
+                            vm_avail,
+                            existing_vol_bytes,
+                            dir_len,
+                        ) {
+                            bail!(
+                                "insufficient Docker VM disk space to overwrite volume '{vol}' \
+                                 (data={dir_len} bytes, vm_avail={} bytes, existing_vol={} bytes); \
+                                 refusing to wipe existing volume before guaranteed ENOSPC (free space in Docker Desktop/OrbStack VM and retry)",
+                                vm_avail.unwrap_or(0),
+                                existing_vol_bytes.unwrap_or(0)
+                            );
+                        }
+                        warn!(
+                            volume = %vol,
+                            data_bytes = dir_len,
+                            vm_avail_bytes = vm_avail.unwrap_or(0),
+                            "Docker VM free space is below 1.15x _data directory size; copying directly instead of 2x staging"
                         );
                     }
-                    warn!(
-                        volume = %vol,
-                        data_bytes = dir_len,
-                        vm_avail_bytes = vm_avail.unwrap_or(0),
-                        "Docker VM free space is below 1.15x _data directory size; copying directly instead of 2x staging"
-                    );
+                    tight
+                } else {
+                    false
                 }
-                tight
             } else {
                 false
             };
@@ -2578,6 +2717,12 @@ pub fn run_restore_macos_with_tuning(
     };
     let current_home = std::env::var("HOME").ok();
     validate_macos_restore_dest_path(&dest, current_home.as_deref())?;
+    validate_macos_dest_not_overlapping_inputs(
+        &dest,
+        &opts.repo,
+        &opts.password_file,
+        opts.cache_dir.as_deref(),
+    )?;
 
     let mut repo = ResticRepo::new(
         runner,
@@ -5997,5 +6142,35 @@ services:
             validate_restore_dest_and_fs_eligible(dir.path(), &fs_root, &meta_dest).is_err(),
             "non-empty unrelated <dest>/fs must be refused"
         );
+
+        // R2-C1: --dest overlapping local --repo, --password-file, or --cache-dir must be rejected
+        assert!(validate_macos_dest_not_overlapping_inputs(
+            Path::new("/Volumes/Backup/repo"),
+            "/Volumes/Backup/repo",
+            "/Users/alice/.config/restic.key",
+            None
+        )
+        .is_err());
+        assert!(validate_macos_dest_not_overlapping_inputs(
+            Path::new("/Volumes/Backup"),
+            "/Volumes/Backup/repo",
+            "/Users/alice/.config/restic.key",
+            None
+        )
+        .is_err());
+        assert!(validate_macos_dest_not_overlapping_inputs(
+            Path::new("/Users/alice/restore"),
+            "s3:s3.amazonaws.com/bucket/repo",
+            "/Users/alice/.config/restic.key",
+            Some("/Users/alice/restore/cache")
+        )
+        .is_err());
+        assert!(validate_macos_dest_not_overlapping_inputs(
+            Path::new("/Users/alice/restore"),
+            "/Volumes/Backup/repo",
+            "/Users/alice/.config/restic.key",
+            Some("/Users/alice/Library/Caches/restic")
+        )
+        .is_ok());
     }
 }

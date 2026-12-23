@@ -59,3 +59,40 @@
 | **C15** | P2 | 稳定性 | `src/restore_macos.rs` | `has_linux_incompatible_compose_warnings` 遗漏卷中 `/dev/...` 绑定挂载告警。修复：纳入 `"bind-mounts Linux device path"` 判定以阻止自动拉起不兼容容器。 |
 | **C16** | P3 | 性能 | `src/cli.rs`, `src/restore_alpine.rs` | 交互式 `YES` 确认固化快照 ID 后触发二次 `restic snapshots --json` FUSE 往返。修复：将已解析的 `meta_dir:` 标签透传至 `run_restore_alpine_with_tuning_and_tag`。 |
 | **C17** | P2 | 稳定性 | `src/restore_alpine.rs` | `rewrite_boot_cmdline_extra_uuids` 未处理带引号的 `cryptroot="UUID=..."`/`resume='UUID=...'`，且未提醒核查 `/etc/crypttab`。修复：补齐引号解析并检测活动 `/etc/crypttab` 条目输出提醒。 |
+
+---
+
+## 第 2 轮代码审查与修复（2026-12-23）
+
+本轮以全新干净上下文重新启动 3 路独立子 Agent 全面审阅（不读取 `problem.md` 或 git 历史），**三路均未发现 P0 严重缺陷**，共识别出 15 项明确问题（4 项 P1、6 项 P2、5 项 P3）。全部 15 项问题及复核发现的 4 项细节加固均已修复、补充回归测试，并经独立复核子 Agent（`cargo test` 284/284、本机及 Linux 目标 `x86_64-unknown-linux-gnu` 的 `cargo clippy -- -D warnings` 全部零警告）二次确认通过。
+
+### 子系统 A（CLI / Config / Platform / Lock / Runner / Quiesce）
+
+| 编号 | 级别 | 维度 | 位置 | 问题描述与修复内容 |
+|---|---|---|---|---|
+| **R2-A1** | P2 | 安全性 | `src/config.rs` | 仅当配置文件或密钥文件自身为符号链接时才审计 `canonicalize` 后的祖先目录，若父级或祖先目录为符号链接（如 `/etc/alpine-vault -> /home/u/cfg`）会绕过不可信祖先属主/可写性校验。修复：无条件对 `config_file` 与 `repository.password_file` 执行 `canonicalize`，当真实父目录与词法父目录不同时即递归审计真实祖先链。 |
+| **R2-A2** | P2 | 极端性能 | `src/runner.rs` | `push_rolling_tail` 在滚动截断后对每个 8 KiB chunk 都扫描整个 4 MiB `VecDeque` 寻找 `\n`，遇到无换行或 `\r` 进度条 stderr 会退化为 `O(N * 4 MiB)` CPU 扫描。修复：改为在 `BoundedStderrState` 记录 `truncated: bool`（且精确区分 `data.len() == limit && tail.is_empty()` 不误标截断），仅在 `snapshot()` 读出时单次跳过首段残行。 |
+| **R2-A3** | P3 | 稳定性 | `src/cli.rs` | 在 `umask 0002`（UPG）环境下 `init --write-example` 创建多层新目录时仅对直接父目录 `chmod 0700`，新建的中间祖先目录保留 `0775` 导致紧接着的 `config check` 失败。修复：创建前收集所有缺失的祖先目录并在 `create_dir_all` 后自顶向下逐一收紧为 `0700`。 |
+| **R2-A4** | P3 | 稳定性 | `src/cli.rs` | `best_effort_resolve_snapshot_info` 未拦截空 `--snapshot ""`，`s.id.starts_with("")` 会误匹配仓库最老快照并在确认提示中展示。修复：在构造 `ResticRepo` 与调用 `restic` 前即检测 `target.is_empty()` 并直接返回 `None`。 |
+
+### 子系统 B（Backup / Repo / CloudSync / Doctor / Inventory）
+
+| 编号 | 级别 | 维度 | 位置 | 问题描述与修复内容 |
+|---|---|---|---|---|
+| **R2-B1** | P1 | 稳定性 | `src/repo.rs` | `restic backup --group-by` 在 Restic `0.17.0` 才引入，但 Alpine 3.19/3.20 与 Ubuntu 24.04 默认为 `0.16.x`（且 `doctor` 接受 `>= 0.16.0`），导致停服后 Stage 4 因 `unknown flag: --group-by` 失败。修复：`ResticRepo::backup` 检测到 `unknown flag` + `--group-by` 时记录告警并自动不带 `--group-by` 重试，保持 `0.16.x` 兼容。 |
+| **R2-B2** | P1 | 稳定性 | `src/inventory/docker_compose.rs` | `is_tar_live_change_warning` 仅放行 GNU tar 汇总行 `"exiting with failure status due to previous errors"`，拒绝默认 `alpine:latest` 中 BusyBox tar 的 `"error exit delayed from previous errors"`，导致非静默卷活体导出遇临时文件消失即中止整次备份。修复：将 `"error exit delayed from previous errors"` 纳入良性汇总白名单（同时继续严格拒绝所有真实错误行）。 |
+| **R2-B3** | P2 | 稳定性 / 安全 | `src/cloud_sync.rs` | 写探针内容仅包含 `pid`，同进程多阶段探针（`direct-cloud` 单次最多 3 次）或容器 PID 1 多次运行时，若 FUSE 缓存陈旧或 `close(2)` 静默丢弃写入，读回旧内容会误判可写。修复：在探针内容中嵌入单调递增 `AtomicU64` 序号与 Unix 纳秒时间戳，确保每次探针必须往返唯一字节。 |
+| **R2-B4** | P3 | 安全性 | `src/cloud_sync.rs` | `copy_and_verify_file_with_dev` 在删除旧 `dst`/暂存文件前未校验已取元数据中的 `st_dev`，且在 `unexpected filesystem device id` 错误清理路径仍执行 `fs::remove_file`。修复：复用已取 `Metadata` 校验 `st_dev`；清理时遇设备 ID 失配直接跳过删除，否则二次确认非符号链接且 `st_dev` 匹配后再删。 |
+| **R2-B5** | P3 | 稳定性 | `src/inventory/docker_compose.rs`, `src/restore_macos.rs` | `is_docker_socket_path` 仅识别 `/var/run/docker.sock` 与 `/run/docker.sock`，遗漏 macOS Docker Desktop/OrbStack/Colima/Rancher Desktop 运行时 socket 路径。修复：在两处统一识别 `~/.docker/run/docker.sock`、`~/.orbstack/run/docker.sock`、`~/.colima/.../docker.sock`、`~/.rd/docker.sock` 及 `/run/{host,guest}-services/docker.sock`。 |
+
+### 子系统 C（Alpine 与 macOS 灾难恢复）
+
+| 编号 | 级别 | 维度 | 位置 | 问题描述与修复内容 |
+|---|---|---|---|---|
+| **R2-C1** | P1 | 安全性 / 数据安全 | `src/restore_alpine.rs`, `src/restore_macos.rs` | UEFI 或 `--skip-bootloader` 恢复省略 `--boot-disk` 时，`restore-alpine` 未检查 `--target` 与本地 `--repo`/`--password-file` 路径重叠及底层块设备重叠，误将可写 U 盘仓库挂载点作为 `--target` 会覆盖备份仓库；`restore-macos` 也未拦截 `--dest` 与 `--repo`/`--password-file`/`--cache-dir` 重叠。修复：两处均无条件拦截路径重叠（`restore-macos` 先按当前目录解析相对路径再比对），`restore-alpine` 同步核验目标 `/` 与本地 `--repo` 的挂载源设备与 `st_rdev`。 |
+| **R2-C2** | P1 | 稳定性 | `src/restore_alpine.rs` | 将 Btrfs 子卷快照（`subvol=@`）恢复到未建子卷的顶层 Btrfs（`subvol=/`）时，`/etc/fstab` 与引导配置残留 `subvol=@` 导致重启无法挂载 `/`；且剔除引导参数时不能误删 `compress=zstd`/`ssd` 等其他 Btrfs 选项。修复：在 `mount_subvols` 中将观察到的顶层 Btrfs 显式记为 `""`，仅剥离 `subvol=`/`subvolid=`/`subvolrootid=` 并保留其余 Btrfs 参数（同时兼容传统测试调用语义）。 |
+| **R2-C3** | P2 | 安全性 | `src/restore_alpine.rs` | `validate_tar_archive_safety` 盲目跳过全局 PAX 头（`'g'`）且对非数据条目（`'1'`/`'2'`/`'5'`/`'6'`）按 `size` 跳过数据块，允许通过全局 PAX 覆盖或非零 `size` 隐藏恶意 tar 头绕过校验；另 `parse_pax_records` 缺少 `rec_len <= sp_off + 1` 防切片越界。修复：解析 `'g'` 头并拒绝设置 `path`/`linkpath`/`size`；拒绝非数据条目的非零 `size`；加固 `parse_pax_records` 长度边界检查。 |
+| **R2-C4** | P2 | 极端性能 / 稳定性 | `src/restore_macos.rs` | `probe_docker_volume_space` 在 20 秒超时内无条件执行 `du -sk /dst` 且使用匿名容器，50 GB+ 数十万文件卷必然超时并泄漏后台容器、同时丢弃 O(1) `df -Pk` 结果退回 2 倍暂存触发 ENOSPC。修复：拆分为命名容器 O(1) `df -Pk /dst` 快检 + 仅在空间吃紧时运行带长超时和异常清理的命名容器 `du -sk /dst`，即使 `du` 失败也保留 `df` 结果避免 2x ENOSPC。 |
+| **R2-C5** | P2 | 稳定性 | `src/restore_alpine.rs` | 在 systemd 救援 ISO（根挂载默认 `MS_SHARED`）上使用静态 musl 二进制执行 `restore-alpine` 时，嵌套绑定 `/dev/pts` 与 `efivars` 及退出时 `umount` 会反向传播卸载宿主 PTY/efivars。修复：绑定 `/dev` 与 `/sys` 后立即尽力执行 `mount --make-private <dst>` 隔离传播（兼容无此参数的 BusyBox）。 |
+| **R2-C6** | P3 | 性能 / 正确性 | `src/restore_alpine.rs`, `src/restore_macos.rs` | `parse_findmnt_pairs` 先剥离 `[subvol]` 导致 `findmnt` 路径提取 Btrfs 子卷失效；`restore-macos` 非覆盖恢复也会遍历整个 `_data` 目录树计算大小。修复：新增 `parse_findmnt_btrfs_subvols` 在剥离前提取 `[/@...]`；将 `recursive_dir_size_bytes` 延迟到 `volume_exists && overwrite_volumes` 分支内执行。 |
+

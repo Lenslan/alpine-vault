@@ -793,18 +793,28 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
             }
         }
         check_unix_parent_dir_security(path, "config_file", "config file", &mut report);
-        if is_symlink {
-            if let Ok(canon) = std::fs::canonicalize(path) {
-                if canon.parent() != path.parent() {
-                    check_unix_parent_dir_security(
-                        &canon,
-                        "config_file",
-                        "canonical config file target",
-                        &mut report,
-                    );
-                }
+        // R2-A1: Unconditionally canonicalize `path` (even when the leaf file itself is not a
+        // symlink) so a symlinked parent/ancestor directory (e.g. `/etc/alpine-vault -> /home/u/cfg`)
+        // cannot bypass untrusted ancestor ownership/writability checks.
+        let abs_cfg_parent = if path.is_relative() {
+            std::env::current_dir()
+                .ok()
+                .map(|cwd| cwd.join(path))
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if canon.parent().map(Path::to_path_buf) != abs_cfg_parent {
+                check_unix_parent_dir_security(
+                    &canon,
+                    "config_file",
+                    "canonical config file target",
+                    &mut report,
+                );
             }
         }
+        let _ = is_symlink;
         // Inspect the fstat metadata from the exact open File handle that was read (no read-then-stat TOCTOU).
         if let Some(meta) = open_meta {
             let mode = meta.permissions().mode();
@@ -2427,18 +2437,26 @@ fn validate_filesystem(cfg: &Config, os: TargetOs, report: &mut ValidationReport
                                 "password file",
                                 report,
                             );
-                            if pw_is_symlink {
-                                if let Ok(canon) = std::fs::canonicalize(pw_path) {
-                                    if canon.parent() != pw_path.parent() {
-                                        check_unix_parent_dir_security(
-                                            &canon,
-                                            "repository.password_file",
-                                            "canonical password file target",
-                                            report,
-                                        );
-                                    }
+                            // R2-A1: Also audit canonical ancestors unconditionally to catch symlinked parent dirs.
+                            let abs_pw_parent = if pw_path.is_relative() {
+                                std::env::current_dir()
+                                    .ok()
+                                    .map(|cwd| cwd.join(pw_path))
+                                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                            } else {
+                                pw_path.parent().map(Path::to_path_buf)
+                            };
+                            if let Ok(canon) = std::fs::canonicalize(pw_path) {
+                                if canon.parent().map(Path::to_path_buf) != abs_pw_parent {
+                                    check_unix_parent_dir_security(
+                                        &canon,
+                                        "repository.password_file",
+                                        "canonical password file target",
+                                        report,
+                                    );
                                 }
                             }
+                            let _ = pw_is_symlink;
                         }
                     }
                 }
