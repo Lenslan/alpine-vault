@@ -2171,7 +2171,7 @@ fn execute_backup_stages(
         }
     }
     let cleanup_sensitive_on_rollback = cfg.backup.cleanup_sensitive_meta_after_backup;
-    let service_guard = ServiceGuard::quiesce_with_state_file_and_cleanup(
+    let service_guard = match ServiceGuard::quiesce_with_state_file_and_cleanup(
         runner,
         &cfg.quiesce,
         os,
@@ -2187,7 +2187,20 @@ fn execute_backup_stages(
             }
         },
     )
-    .context("stage 3 service quiesce failed")?;
+    .context("stage 3 service quiesce failed")
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            if qstate_path.exists() {
+                progress.services_resumed = Some(false);
+                progress.service_resume_error = Some(format!(
+                    "quiesce rollback left retained state file '{}': {err:#}",
+                    qstate_path.display()
+                ));
+            }
+            return Err(err);
+        }
+    };
     let stopped_any_services = !service_guard.stopped_docker().is_empty()
         || !service_guard.stopped_openrc().is_empty()
         || !service_guard.stopped_brew().is_empty();
@@ -7206,5 +7219,45 @@ enabled = false
         assert_eq!(t4.recorded_requests().len(), 1, "Pre-check Error must only hit all-wh, not crit-wh");
         let p4: serde_json::Value = serde_json::from_str(&t4.recorded_requests()[0].body).unwrap();
         assert_eq!(p4["event"]["severity"], "error");
+    }
+
+    #[test]
+    fn test_backup_notifies_critical_when_stage3_quiesce_rollback_retains_state_file() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.quiesce.stop_docker_containers = vec!["app".to_string(), "db".to_string()];
+        cfg.repository.host_id = "alpine-nas".to_string();
+        cfg.cloud.enabled = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.allow_bin("docker");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response("docker info --format {{.DockerRootDir}}", CommandOutput::ok("/var/lib/docker\n"));
+        mock.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+        mock.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock.push_response("docker volume ls --format {{json .}}", CommandOutput::ok(""));
+        // Stop 1st container "app" succeeds; stopping 2nd container "db" fails; rollback `docker start app` ALSO fails!
+        mock.push_response("docker inspect -f {{.State.Running}} app", CommandOutput::ok("true\n"));
+        mock.push_response("docker stop -t 60 app", CommandOutput::ok("app\n"));
+        mock.push_response("docker inspect -f {{.State.Running}} db", CommandOutput::ok("true\n"));
+        mock.push_response("docker stop -t 60 db", CommandOutput::err(1, "db stop failed"));
+        mock.push_response("docker start app", CommandOutput::err(1, "rollback start app failed"));
+
+        let transport = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_backup_with_notify(&mock, &cfg, TargetOs::Other, true, true, false, false, Some(&transport))
+            .expect_err("Stage 3 quiesce failure must fail backup");
+
+        let saved: LastRunReport = serde_json::from_str(&fs::read_to_string(last_run_path(&cfg)).unwrap()).unwrap();
+        assert_eq!(saved.services_resumed, Some(false), "retained quiesced state file must set services_resumed=Some(false)");
+        let reqs = transport.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(payload["event"]["severity"], "critical");
+        assert!(payload["event"]["remediations"][0].as_str().unwrap().contains("alpine-vault recover-services"));
     }
 }

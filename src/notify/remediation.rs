@@ -91,13 +91,16 @@ pub fn generate_remediations(
         );
     }
 
-    // 3. FUSE / CloudDrive2 mount issues
-    if lower.contains("fuse")
+    // 3. FUSE / CloudDrive2 mount issues (ignore routine Docker bind-mount / container-mount warnings)
+    let is_cloud_mount_issue = lower.contains("fuse")
         || lower.contains("clouddrive")
-        || lower.contains("mount")
         || lower.contains("st_dev")
-        || lower.contains("probe")
-    {
+        || lower.contains("mount health")
+        || lower.contains("mount_root")
+        || lower.contains("mount point")
+        || lower.contains("mount probe")
+        || lower.contains("write probe");
+    if is_cloud_mount_issue {
         let mount_label = mount_root
             .filter(|m| !m.trim().is_empty())
             .unwrap_or("<cloud.mount_root>");
@@ -132,6 +135,8 @@ pub fn generate_remediations(
 
     // 4. Repository / file lock contention
     if lower.contains("filelock")
+        || lower.contains("lock held")
+        || lower.contains("already running")
         || lower.contains("already locked")
         || lower.contains("repository is already locked")
         || lower.contains("stale lock")
@@ -485,5 +490,33 @@ mod tests {
         assert!(rem_en.iter().any(|r| r.contains("alpine-vault -v backup")));
         assert!(rem_zh.len() <= 4);
         assert!(rem_en.len() <= 4);
+    }
+
+    #[test]
+    fn test_remediation_ignores_docker_mount_warnings_and_detects_filelock_held() {
+        // 1. Routine Docker bind-mount / container volume warnings must NOT trigger CloudDrive2 FUSE advice
+        let mut ev = base_event(NotifyCommand::Backup, NotifySeverity::Warning);
+        ev.status_label = "success".to_string();
+        ev.cloud_sync_status = Some("success".to_string());
+        ev.warnings = vec![
+            "[Stage 3] Docker named volume 'pg_data' is mounted by running container(s) [db] not listed in quiesce.stop_docker_containers".to_string(),
+            "[Stage 4] Docker bind-mount source(s) are not covered by backup.include_paths: /srv/app".to_string(),
+        ];
+        let rem = generate_remediations(&ev, NotifyLocale::Zh, Some("/mnt/clouddrive"));
+        assert!(
+            !rem.iter().any(|r| r.contains("CloudDrive2") || r.contains("/mnt/clouddrive")),
+            "Docker mount warning falsely triggered CloudDrive2 remediation: {rem:?}"
+        );
+
+        // 2. Local FileLock::acquire error ("another alpine-vault instance is already running (lock held: ...)")
+        let mut ev_lock = base_event(NotifyCommand::Backup, NotifySeverity::Error);
+        ev_lock.error = Some(
+            "another alpine-vault instance is already running (lock held: /var/run/alpine-vault.lock)".to_string(),
+        );
+        let rem_lock = generate_remediations(&ev_lock, NotifyLocale::Zh, None);
+        assert!(
+            rem_lock.iter().any(|r| r.contains("alpine-vault unlock")),
+            "FileLock error must trigger lock/unlock remediation: {rem_lock:?}"
+        );
     }
 }

@@ -115,6 +115,7 @@ pub struct HttpResponse {
 pub enum TransportError {
     Timeout(String),
     Network(String),
+    Config(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,15 +239,30 @@ fn redact_error_text(err_text: &str, raw_url: &str, extra_secrets: &[&str]) -> S
             sanitized = sanitized.replace(trimmed, "***");
         }
     }
-    // Also scrub any embedded https:// or http:// URLs that may have query strings or bot tokens.
+    // Scrub any embedded URL across all supported HTTP/SOCKS schemes, picking the earliest match
+    // so an earlier https:// URL is never skipped when an http:// URL appears later in the string.
+    const SCHEMES: &[&str] = &[
+        "https://",
+        "http://",
+        "socks5h://",
+        "socks5://",
+        "socks4a://",
+        "socks4://",
+        "socks://",
+    ];
     let mut result = String::with_capacity(sanitized.len());
     let mut rest = sanitized.as_str();
-    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+    while let Some(pos) = SCHEMES.iter().filter_map(|s| rest.find(s)).min() {
         result.push_str(&rest[..pos]);
         let after = &rest[pos..];
-        let end = after
+        let mut end = after
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>'))
             .unwrap_or(after.len());
+        // `ureq::Transport::fmt` renders "{url}: {kind}: {message}" — stop before the trailing `:`
+        // that separates the URL from the error diagnostic so query/path redaction preserves the cause.
+        if end > 0 && after.as_bytes()[end - 1] == b':' {
+            end -= 1;
+        }
         result.push_str(&redact_url(&after[..end]));
         rest = &after[end..];
     }
@@ -268,9 +284,10 @@ impl HttpTransport for UreqTransport {
             let trimmed = proxy_url.trim();
             if !trimmed.is_empty() {
                 let proxy = ureq::Proxy::new(trimmed).map_err(|err| {
-                    TransportError::Network(format!(
-                        "invalid proxy '{}': {err}",
-                        redact_url(trimmed)
+                    TransportError::Config(format!(
+                        "invalid proxy '{}': {}",
+                        redact_url(trimmed),
+                        redact_error_text(&err.to_string(), trimmed, &[])
                     ))
                 })?;
                 builder = builder.proxy(proxy);
@@ -287,12 +304,15 @@ impl HttpTransport for UreqTransport {
             Ok(resp) => Ok(read_ureq_response(resp)),
             Err(ureq::Error::Status(_code, resp)) => Ok(read_ureq_response(resp)),
             Err(ureq::Error::Transport(transport_err)) => {
-                let msg = redact_url(&transport_err.to_string());
-                if matches!(
+                let raw_msg = transport_err.to_string();
+                let is_timeout = matches!(
                     transport_err.kind(),
                     ureq::ErrorKind::Io | ureq::ErrorKind::ConnectionFailed
-                ) && msg.to_ascii_lowercase().contains("timed out")
-                {
+                ) && raw_msg.to_ascii_lowercase().contains("timed out");
+                let proxy_secret = req.proxy.as_deref().unwrap_or("");
+                let extra: [&str; 1] = [proxy_secret];
+                let msg = redact_error_text(&raw_msg, &req.url, &extra);
+                if is_timeout {
                     Err(TransportError::Timeout(msg))
                 } else {
                     Err(TransportError::Network(msg))
@@ -389,7 +409,11 @@ impl<'a> Notifier<'a> {
         };
 
         for (idx, ch) in self.cfg.telegram.iter().enumerate() {
-            if !ch.enabled {
+            if !ch.enabled
+                || ch.bot_token.trim().is_empty()
+                || ch.chat_id.trim().is_empty()
+                || !is_plausible_http_url(&ch.api_base_url)
+            {
                 continue;
             }
             let name = resolve_channel_name(&ch.name, "telegram", idx);
@@ -417,7 +441,7 @@ impl<'a> Notifier<'a> {
         }
 
         for (idx, ch) in self.cfg.feishu.iter().enumerate() {
-            if !ch.enabled {
+            if !ch.enabled || !is_plausible_http_url(&ch.webhook_url) {
                 continue;
             }
             let name = resolve_channel_name(&ch.name, "feishu", idx);
@@ -445,7 +469,7 @@ impl<'a> Notifier<'a> {
         }
 
         for (idx, ch) in self.cfg.wecom.iter().enumerate() {
-            if !ch.enabled {
+            if !ch.enabled || !is_plausible_http_url(&ch.webhook_url) {
                 continue;
             }
             let name = resolve_channel_name(&ch.name, "wecom", idx);
@@ -473,7 +497,7 @@ impl<'a> Notifier<'a> {
         }
 
         for (idx, ch) in self.cfg.dingtalk.iter().enumerate() {
-            if !ch.enabled {
+            if !ch.enabled || !is_plausible_http_url(&ch.webhook_url) {
                 continue;
             }
             let name = resolve_channel_name(&ch.name, "dingtalk", idx);
@@ -501,7 +525,7 @@ impl<'a> Notifier<'a> {
         }
 
         for (idx, ch) in self.cfg.webhook.iter().enumerate() {
-            if !ch.enabled {
+            if !ch.enabled || !is_plausible_http_url(&ch.url) {
                 continue;
             }
             let name = resolve_channel_name(&ch.name, "webhook", idx);
@@ -540,15 +564,25 @@ impl<'a> Notifier<'a> {
         if channels.is_empty() {
             return Vec::new();
         }
-        let base_delay = self.cfg.retry_base_delay_secs.max(1);
+        let base_delay = self.cfg.retry_base_delay_secs.clamp(1, 30);
         let transport = self.transport;
         let sleep_fn = self.sleep_fn;
+        let shutdown_override = self.shutdown_override;
 
         std::thread::scope(|s| {
             let handles: Vec<_> = channels
                 .into_iter()
                 .map(|ch| {
-                    s.spawn(move || deliver_channel(ch, transport, max_retries, base_delay, sleep_fn))
+                    s.spawn(move || {
+                        deliver_channel(
+                            ch,
+                            transport,
+                            max_retries,
+                            base_delay,
+                            sleep_fn,
+                            shutdown_override,
+                        )
+                    })
                 })
                 .collect();
             handles
@@ -576,12 +610,14 @@ impl<'a> Notifier<'a> {
         if shutdown && event.severity < NotifySeverity::Error {
             return Vec::new();
         }
+        let clamped_timeout = self.cfg.timeout_secs.clamp(3, 120);
+        let clamped_retries = self.cfg.max_retries.min(5);
         let effective_timeout = if shutdown {
-            self.cfg.timeout_secs.min(SHUTDOWN_NOTIFY_TIMEOUT_SECS)
+            clamped_timeout.min(SHUTDOWN_NOTIFY_TIMEOUT_SECS)
         } else {
-            self.cfg.timeout_secs
+            clamped_timeout
         };
-        let effective_retries = if shutdown { 0 } else { self.cfg.max_retries };
+        let effective_retries = if shutdown { 0 } else { clamped_retries };
 
         let channels = self.collect_channels(event, false, None, effective_timeout);
         self.execute_fanout(channels, effective_retries)
@@ -599,8 +635,10 @@ impl<'a> Notifier<'a> {
                     .to_string(),
             );
         }
+        let clamped_timeout = self.cfg.timeout_secs.clamp(3, 120);
+        let clamped_retries = self.cfg.max_retries.min(5);
         let channels =
-            self.collect_channels(event, true, channel_filter, self.cfg.timeout_secs);
+            self.collect_channels(event, true, channel_filter, clamped_timeout);
         if channels.is_empty() {
             return match channel_filter {
                 Some(name) => Err(format!(
@@ -611,7 +649,21 @@ impl<'a> Notifier<'a> {
                 ),
             };
         }
-        Ok(self.execute_fanout(channels, self.cfg.max_retries))
+        Ok(self.execute_fanout(channels, clamped_retries))
+    }
+}
+
+fn is_plausible_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    match rest {
+        Some(r) => !r.split(['/', '?', '#']).next().unwrap_or("").is_empty(),
+        None => false,
     }
 }
 
@@ -624,19 +676,22 @@ fn resolve_channel_name(configured: &str, kind: &str, idx: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_single_request(
     req: &HttpRequest,
     check_fn: fn(&HttpResponse) -> Result<(), DeliveryError>,
     transport: &dyn HttpTransport,
     max_retries: u32,
     base_delay_secs: u64,
-    sleep_fn: fn(Duration),
+    sleep_fn: &dyn Fn(Duration),
+    shutdown_check: &dyn Fn() -> bool,
     secrets: &[&str],
 ) -> Result<(), String> {
     let mut attempt: u32 = 0;
     loop {
         let res = match transport.send(req) {
             Ok(resp) => check_fn(&resp),
+            Err(TransportError::Config(msg)) => Err(DeliveryError::Permanent(msg)),
             Err(TransportError::Timeout(msg)) => {
                 Err(DeliveryError::Retryable(format!("request timed out: {msg}")))
             }
@@ -651,11 +706,14 @@ fn deliver_single_request(
                 return Err(redact_error_text(&msg, &req.url, secrets));
             }
             Err(DeliveryError::Retryable(msg)) => {
-                if attempt >= max_retries {
+                if attempt >= max_retries || shutdown_check() {
                     return Err(redact_error_text(&msg, &req.url, secrets));
                 }
                 let backoff_secs = base_delay_secs.saturating_mul(1u64 << attempt.min(10));
                 sleep_fn(Duration::from_secs(backoff_secs));
+                if shutdown_check() {
+                    return Err(redact_error_text(&msg, &req.url, secrets));
+                }
                 attempt += 1;
             }
         }
@@ -668,9 +726,13 @@ fn deliver_channel(
     max_retries: u32,
     base_delay_secs: u64,
     sleep_fn: fn(Duration),
+    shutdown_override: Option<bool>,
 ) -> ChannelOutcome {
     let started = Instant::now();
     let secret_refs: Vec<&str> = ch.secrets.iter().map(String::as_str).collect();
+    let shutdown_check = move || {
+        shutdown_override.unwrap_or_else(crate::lock::is_shutdown_requested)
+    };
 
     for req in &ch.requests {
         if let Err(err) = deliver_single_request(
@@ -679,7 +741,8 @@ fn deliver_channel(
             transport,
             max_retries,
             base_delay_secs,
-            sleep_fn,
+            &sleep_fn,
+            &shutdown_check,
             &secret_refs,
         ) {
             return ChannelOutcome {
@@ -1273,5 +1336,116 @@ mod tests {
         assert!(Notifier::new(&disabled, &transport)
             .dispatch_test(&sample_event(NotifySeverity::Success), None)
             .is_err());
+    }
+
+    #[test]
+    fn test_redact_error_text_preserves_ureq_cause_and_redacts_https_before_http_and_socks5() {
+        // 1. ureq formats "{url}: {kind}: {message}" — must preserve ": Io: timed out" while masking key=
+        let wecom_err = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET_KEY: Io: operation timed out";
+        let scrubbed_wecom = redact_error_text(wecom_err, "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET_KEY", &[]);
+        assert!(!scrubbed_wecom.contains("SECRET_KEY"), "{scrubbed_wecom}");
+        assert!(scrubbed_wecom.contains("operation timed out"), "error cause erased: {scrubbed_wecom}");
+
+        let feishu_err = "https://open.feishu.cn/open-apis/bot/v2/hook/HOOK_SECRET: Connection Failed: refused";
+        let scrubbed_feishu = redact_error_text(feishu_err, "https://open.feishu.cn/open-apis/bot/v2/hook/HOOK_SECRET", &[]);
+        assert!(!scrubbed_feishu.contains("HOOK_SECRET"), "{scrubbed_feishu}");
+        assert!(scrubbed_feishu.contains("Connection Failed: refused"), "error cause erased: {scrubbed_feishu}");
+
+        // 2. https:// appearing BEFORE http:// in same error text must BOTH be redacted (no short-circuit bypass)
+        let mixed = "target https://api.telegram.org/bot123:TG_SECRET/sendMessage via proxy http://user:PROXY_PASS@127.0.0.1:7890";
+        let scrubbed_mixed = redact_error_text(mixed, "", &[]);
+        assert!(!scrubbed_mixed.contains("TG_SECRET"), "https URL bypassed redaction: {scrubbed_mixed}");
+        assert!(!scrubbed_mixed.contains("PROXY_PASS"), "proxy password leaked: {scrubbed_mixed}");
+
+        // 3. socks5:// userinfo credentials must also be redacted
+        let socks_err = "proxy socks5://alice:SOCKS_PASS@127.0.0.1:1080 failed";
+        let scrubbed_socks = redact_error_text(socks_err, "", &[]);
+        assert!(!scrubbed_socks.contains("SOCKS_PASS"), "socks5 password leaked: {scrubbed_socks}");
+    }
+
+    #[test]
+    fn test_notifier_clamps_unvalidated_bounds_skips_invalid_channels_and_stops_retry_on_mid_backoff_shutdown() {
+        // 1. Unvalidated NotifyConfig (e.g. from doctor on broken config): clamps timeout/retries and skips empty-URL channels
+        let mut bad_cfg = NotifyConfig {
+            enabled: true,
+            timeout_secs: 99999,
+            max_retries: 99,
+            retry_base_delay_secs: 9999,
+            ..Default::default()
+        };
+        bad_cfg.feishu.push(FeishuChannelConfig {
+            name: "empty-url".to_string(),
+            enabled: true,
+            min_level: None,
+            webhook_url: String::new(),
+            secret: String::new(),
+            mention_all_on_error: false,
+        });
+        bad_cfg.webhook.push(WebhookChannelConfig {
+            name: "valid-wh".to_string(),
+            enabled: true,
+            min_level: None,
+            url: "https://example.com/hook".to_string(),
+            method: WebhookMethod::Post,
+            headers: BTreeMap::new(),
+        });
+        let t1 = MockTransport::with_script(vec![
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err".to_string() }),
+        ]);
+        let outcomes = Notifier::new(&bad_cfg, &t1)
+            .with_sleep(noop_sleep)
+            .with_shutdown_active(false)
+            .dispatch(&sample_event(NotifySeverity::Error));
+        // Only valid-wh runs; empty-url skipped; retries clamped to <= 5 (max 6 attempts); timeout clamped to <= 120
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].channel_name, "valid-wh");
+        let reqs = t1.recorded_requests();
+        assert_eq!(reqs.len(), 6, "max_retries must be clamped to 5 (6 attempts)");
+        assert_eq!(reqs[0].timeout_secs, 120, "timeout_secs must be clamped to 120");
+
+        // 2. Shutdown requested mid-backoff must abort remaining retries immediately
+        let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_for_check = std::sync::Arc::clone(&shutdown_flag);
+        let t2 = MockTransport::with_script(vec![
+            Ok(HttpResponse { status: 500, body: "err1".to_string() }),
+            Ok(HttpResponse { status: 500, body: "err2".to_string() }),
+            Ok(HttpResponse { status: 200, body: "ok".to_string() }),
+        ]);
+        // Deliver with a sleep callback that flips shutdown during the first backoff
+        let cfg2 = NotifyConfig {
+            enabled: true,
+            max_retries: 3,
+            retry_base_delay_secs: 1,
+            webhook: vec![WebhookChannelConfig {
+                name: "wh".to_string(),
+                enabled: true,
+                min_level: None,
+                url: "https://example.com/hook".to_string(),
+                method: WebhookMethod::Post,
+                headers: BTreeMap::new(),
+            }],
+            ..Default::default()
+        };
+        let flag_for_sleep = std::sync::Arc::clone(&shutdown_flag);
+        let res = deliver_single_request(
+            &webhook::build_request(&cfg2.webhook[0], &sample_event(NotifySeverity::Error), NotifyLocale::Zh, 15, None),
+            webhook::check_response,
+            &t2,
+            3,
+            1,
+            &move |_| {
+                flag_for_sleep.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            &move || flag_for_check.load(std::sync::atomic::Ordering::SeqCst),
+            &[],
+        );
+        assert!(res.is_err());
+        assert_eq!(t2.recorded_requests().len(), 1, "mid-backoff shutdown must stop further retries");
     }
 }

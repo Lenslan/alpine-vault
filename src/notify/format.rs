@@ -495,7 +495,8 @@ pub fn render_markdown_with_budget(
         omitted += 1;
     }
 
-    // Step 2: Shrink error block while keeping fixed header + remediations intact.
+    // Step 2: Iteratively shrink error block (accounting for `\n` -> `\n> ` expansion)
+    // while keeping fixed header + remediations intact.
     if let Some(ref e) = err {
         let base_without_err = assemble_markdown_sections(
             &msg,
@@ -508,8 +509,36 @@ pub fn render_markdown_with_budget(
         );
         let overhead = 40usize;
         if base_without_err.len() + overhead < max_bytes {
-            let budget = max_bytes - base_without_err.len() - overhead;
-            err = Some(truncate_bytes_utf8(e, budget));
+            let mut budget = max_bytes - base_without_err.len() - overhead;
+            loop {
+                let shrunk = truncate_bytes_utf8(e, budget);
+                let cand = assemble_markdown_sections(
+                    &msg,
+                    locale,
+                    header_prefix,
+                    Some(&shrunk),
+                    &warnings,
+                    omitted,
+                    &checks,
+                );
+                if cand.len() <= max_bytes {
+                    return cand;
+                }
+                if budget <= 32 {
+                    err = Some(shrunk);
+                    break;
+                }
+                budget = (budget * 3) / 4;
+            }
+        } else {
+            err = None;
+        }
+    }
+
+    // Step 3: Drop passing checks first, then trim remaining checks until under budget.
+    if !checks.is_empty() {
+        checks.retain(|c| c.starts_with('❌'));
+        while !checks.is_empty() {
             let cand = assemble_markdown_sections(
                 &msg,
                 locale,
@@ -522,38 +551,53 @@ pub fn render_markdown_with_budget(
             if cand.len() <= max_bytes {
                 return cand;
             }
-        } else {
-            err = None;
+            checks.pop();
         }
     }
 
-    // Step 3: Trim passing check items if still over budget.
-    if checks.len() > 1 {
-        checks.retain(|c| c.starts_with('❌'));
-        let cand = assemble_markdown_sections(
+    // Step 4: Re-shrink error now that checks/warnings have been trimmed, preserving remediations.
+    if let Some(ref e) = err {
+        let base_without_err = assemble_markdown_sections(
             &msg,
             locale,
             header_prefix,
-            err.as_deref(),
-            &warnings,
+            None,
+            &[],
             omitted,
-            &checks,
+            &[],
         );
-        if cand.len() <= max_bytes {
-            return cand;
+        let overhead = 40usize;
+        if base_without_err.len() + overhead < max_bytes {
+            let mut budget = max_bytes - base_without_err.len() - overhead;
+            loop {
+                let shrunk = truncate_bytes_utf8(e, budget);
+                let cand = assemble_markdown_sections(
+                    &msg,
+                    locale,
+                    header_prefix,
+                    Some(&shrunk),
+                    &[],
+                    omitted,
+                    &[],
+                );
+                if cand.len() <= max_bytes {
+                    return cand;
+                }
+                if budget <= 32 {
+                    break;
+                }
+                budget = (budget * 3) / 4;
+            }
         }
     }
 
-    let final_cand = assemble_markdown_sections(
-        &msg,
-        locale,
-        header_prefix,
-        err.as_deref(),
-        &warnings,
-        omitted,
-        &checks,
-    );
-    truncate_bytes_utf8(&final_cand, max_bytes)
+    // Final safe fallback: always keep header + core status + remediations intact without tail-slicing remediations.
+    let minimal = assemble_markdown_sections(&msg, locale, header_prefix, None, &[], 0, &[]);
+    if minimal.len() <= max_bytes {
+        minimal
+    } else {
+        truncate_bytes_utf8(&minimal, max_bytes)
+    }
 }
 
 pub fn render_plain_summary(
@@ -874,5 +918,35 @@ mod tests {
         ev.is_test = true;
         let rendered = build_rendered_message(&ev, NotifyLocale::Zh);
         assert!(rendered.title.contains("[TEST]"), "title: {}", rendered.title);
+    }
+
+    #[test]
+    fn test_markdown_budget_preserves_remediations_with_multiline_error_and_all_failing_checks() {
+        let mut ev = sample_stage6_failure();
+        // Multiline error where `\n` -> `\n> ` adds significant overhead + 7 long failing doctor checks
+        ev.error = Some((1..=60).map(|i| format!("第{i}行错误堆栈详情：文件校验失败")).collect::<Vec<_>>().join("\n"));
+        ev.check_items = (1..=7)
+            .map(|i| crate::notify::NotifyCheckItem {
+                name: format!("check_{i}"),
+                ok: false,
+                detail: format!("详细失败信息：{}", "异常描述".repeat(45)),
+            })
+            .collect();
+        ev.remediations = vec![
+            "立即执行 alpine-vault recover-services 恢复服务".to_string(),
+            "检查日志后运行 alpine-vault doctor".to_string(),
+        ];
+
+        // Tight budget (e.g. 1600 bytes) that forces both error shrink and check trimming
+        let md = render_markdown_with_budget(&ev, NotifyLocale::Zh, 1600, None);
+        assert!(md.len() <= 1600, "markdown bytes {} > 1600", md.len());
+        assert!(
+            md.contains("alpine-vault recover-services"),
+            "remediation 1 must NEVER be dropped:\n{md}"
+        );
+        assert!(
+            md.contains("alpine-vault doctor"),
+            "remediation 2 must NEVER be dropped:\n{md}"
+        );
     }
 }

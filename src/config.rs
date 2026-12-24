@@ -1138,20 +1138,28 @@ pub fn validate_config(cfg: &Config, os: TargetOs, check_fs: bool) -> Validation
     report
 }
 
-fn parse_http_url_host(raw: &str, allow_socks5: bool) -> Result<(&str, &str), &'static str> {
+fn parse_http_url_host(raw: &str, is_proxy: bool) -> Result<(&str, &str), &'static str> {
     let trimmed = raw.trim();
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+    let (scheme, rest) = if is_proxy {
+        // ureq 2.x Proxy::new supports http://, socks5://, socks4://, socks4a://, socks://
+        // (https:// and socks5h:// are rejected at runtime by ureq::Proxy::new).
+        if let Some(r) = trimmed.strip_prefix("http://") {
+            ("http", r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5://") {
+            ("socks5", r)
+        } else if let Some(r) = trimmed.strip_prefix("socks4a://") {
+            ("socks4a", r)
+        } else if let Some(r) = trimmed.strip_prefix("socks4://") {
+            ("socks4", r)
+        } else if let Some(r) = trimmed.strip_prefix("socks://") {
+            ("socks", r)
+        } else {
+            return Err("proxy must start with 'http://', 'socks5://', 'socks4://', 'socks4a://', or 'socks://' (https:// and socks5h:// are not supported)");
+        }
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         ("http", r)
-    } else if allow_socks5 {
-        if let Some(r) = trimmed.strip_prefix("socks5://") {
-            ("socks5", r)
-        } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
-            ("socks5h", r)
-        } else {
-            return Err("must start with 'http://', 'https://', or 'socks5://'");
-        }
     } else {
         return Err("must start with 'http://' or 'https://'");
     };
@@ -1198,24 +1206,32 @@ fn is_valid_http_header_name(name: &str) -> bool {
 fn validate_notify_url(
     field: &str,
     raw: &str,
-    allow_socks5: bool,
+    is_proxy: bool,
     warn_plaintext: bool,
     report: &mut ValidationReport,
 ) {
-    match parse_http_url_host(raw, allow_socks5) {
+    match parse_http_url_host(raw, is_proxy) {
         Err(reason) => {
             report.push_error(
                 field,
                 format!("invalid URL: {reason}"),
-                Some(if allow_socks5 {
-                    "Use a valid http://, https://, or socks5:// URL.".to_string()
+                Some(if is_proxy {
+                    "Use a valid http:// or socks5:// proxy URL (e.g. 'http://127.0.0.1:7890' or 'socks5://127.0.0.1:1080').".to_string()
                 } else {
                     "Use a valid https:// (or local http://) URL.".to_string()
                 }),
             );
         }
         Ok((scheme, host)) => {
-            if warn_plaintext && scheme == "http" && !is_localhost_host(host) {
+            if is_proxy {
+                if let Err(err) = ureq::Proxy::new(raw.trim()) {
+                    report.push_error(
+                        field,
+                        format!("invalid proxy URL rejected by HTTP client: {err}"),
+                        Some("Use a valid http:// or socks5:// proxy URL (e.g. 'http://127.0.0.1:7890').".to_string()),
+                    );
+                }
+            } else if warn_plaintext && scheme == "http" && !is_localhost_host(host) {
                 report.push_warn(
                     field,
                     format!(
@@ -3388,7 +3404,7 @@ locale = "zh"                             # "zh" | "en"
 timeout_secs = 15                         # 3..=120
 max_retries = 2                           # 0..=5
 retry_base_delay_secs = 2                 # 1..=30
-proxy = ""                                # Optional global HTTP/HTTPS/SOCKS5 proxy
+proxy = ""                                # Optional global HTTP/SOCKS5 proxy (http:// or socks5://)
 notify_on_skip_battery = false
 notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
 notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
@@ -3520,7 +3536,7 @@ locale = "zh"                             # "zh" | "en"
 timeout_secs = 15                         # 3..=120
 max_retries = 2                           # 0..=5
 retry_base_delay_secs = 2                 # 1..=30
-proxy = ""                                # Optional global HTTP/HTTPS/SOCKS5 proxy
+proxy = ""                                # Optional global HTTP/SOCKS5 proxy (http:// or socks5://)
 notify_on_skip_battery = false
 notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
 notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
@@ -5671,6 +5687,52 @@ url = "http://localhost/notify"
         assert!(rep3.diagnostics.iter().any(|d| d.severity == Severity::Warn && d.field == "notify.webhook[0].url"));
         assert!(!rep3.diagnostics.iter().any(|d| d.field == "notify.webhook[1].url"));
         assert!(!rep3.diagnostics.iter().any(|d| d.field == "notify.webhook[2].url"));
+    }
+
+    #[test]
+    fn test_notify_proxy_rejects_unsupported_https_and_socks5h_schemes() {
+        for bad_proxy in ["https://proxy.example.com:8443", "socks5h://127.0.0.1:1080"] {
+            let toml_str = format!(
+                r#"{}
+[notify]
+enabled = true
+proxy = "{bad_proxy}"
+
+[[notify.telegram]]
+bot_token = "123:ABC"
+chat_id = "999"
+proxy = "{bad_proxy}"
+"#,
+                base_alpine_toml()
+            );
+            let (_, rep) = parse_and_validate_str(&toml_str, TargetOs::Alpine, false);
+            assert!(
+                rep.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.proxy"),
+                "proxy '{bad_proxy}' must be rejected by config check:\n{}",
+                rep.format_human()
+            );
+            assert!(
+                rep.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.telegram[0].proxy"),
+                "telegram proxy '{bad_proxy}' must be rejected by config check:\n{}",
+                rep.format_human()
+            );
+        }
+        // Supported schemes: http:// and socks5:// pass
+        for ok_proxy in ["http://127.0.0.1:7890", "socks5://127.0.0.1:1080"] {
+            let toml_str = format!(
+                r#"{}
+[notify]
+enabled = true
+proxy = "{ok_proxy}"
+
+[[notify.webhook]]
+url = "https://example.com/hook"
+"#,
+                base_alpine_toml()
+            );
+            let (_, rep) = parse_and_validate_str(&toml_str, TargetOs::Alpine, false);
+            assert!(!rep.has_errors(), "supported proxy '{ok_proxy}' must pass:\n{}", rep.format_human());
+        }
     }
 
     #[cfg(unix)]

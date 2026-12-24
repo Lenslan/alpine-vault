@@ -135,7 +135,7 @@
 | `timeout_secs` | `15`（`3..=120`） | 单次 HTTP 请求超时秒数（收到终止信号时自动收敛至 `<= 10` 秒）。 |
 | `max_retries` | `2`（`0..=5`） | 针对网络超时 / HTTP 429 / 5xx 的最大重试次数（平台业务错误码或 4xx 不重试；终止信号期间关闭重试）。 |
 | `retry_base_delay_secs` | `2`（`1..=30`） | 指数退避重试基础间隔（秒）。 |
-| `proxy` | `""` | 可选全局代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`）。 |
+| `proxy` | `""` | 可选全局代理（支持 `http://`、`socks5://`、`socks4://`、`socks4a://`、`socks://`）。 |
 | `notify_on_skip_battery` | `false` | 因电池供电跳过备份时是否发送 `warning` 通知。 |
 | `notify_on_verify` | `"on_failure"`<br>(`"never"` \| `"on_failure"` \| `"always"`) | `alpine-vault verify` 通知策略（命令行可用 `--notify` / `--no-notify` 临时覆盖；`defer_delete = true` 下仅存在 `extra_on_remote` 视为 `success` 不在 `on_failure` 刷屏）。 |
 | `notify_on_doctor` | `"on_failure"`<br>(`"never"` \| `"on_failure"` \| `"always"`) | `alpine-vault doctor` 通知策略（命令行可用 `--notify` / `--no-notify` 临时覆盖）。 |

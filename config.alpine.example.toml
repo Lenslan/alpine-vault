@@ -92,7 +92,7 @@ locale = "zh"                             # "zh" | "en"
 timeout_secs = 15                         # 3..=120
 max_retries = 2                           # 0..=5
 retry_base_delay_secs = 2                 # 1..=30
-proxy = ""                                # Optional global HTTP/HTTPS/SOCKS5 proxy
+proxy = ""                                # Optional global HTTP/SOCKS5 proxy (http:// or socks5://)
 notify_on_skip_battery = false
 notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
 notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
