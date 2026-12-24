@@ -7,6 +7,7 @@
 - **标准 Restic 加密去重仓库**：100% 兼容官方 `restic` 客户端，无厂商锁定，支持随时纯 `restic` 应急逃生。
 - **6 阶段一致性备份管道**：配置校验与排他文件锁 → 系统/Docker/Homebrew 资产清点 → 数据库逻辑导出与 OpenRC/Brew/Docker 静默停止（RAII 守卫确保异常也立即拉起服务）→ Restic 快照 → 保留策略清理与抽样校验 → CloudDrive2 四阶段原子增量同步。
 - **FUSE / 网盘安全同步**：挂载点健康探针校验（每主机独立探针文件 + `st_dev` 校验）、直接顺序流式拷贝 + FUSE 安全 flush/sync、先上传 Pack 再更新快照元数据、关键元数据（`config`/`keys/*`/`snapshots/*`）强制 SHA-256 校验与常规 Pack 首尾边界回读 / 可选全量 SHA-256 校验（校验失败立即清理损坏目标文件）、指数退避重试与可选限速。
+- **内置多渠道诊断告警通知**：纯 Rust 零外部依赖内置推送至 **Telegram、飞书、企业微信、钉钉** 与 **通用 Webhook**，支持分级路由（`all`/`warning`/`error`/`critical`）与一键测试（`alpine-vault notify test`）；覆盖 `backup`/`sync`/`verify`/`doctor`，单条通知即包含阶段定位、本地快照安全性、静默服务恢复状态、过程告警与可执行补救命令。
 - **双模式灾难恢复**：
   - `restore-alpine`：Alpine → Alpine 物理机全盘 1:1 恢复（自动重写 `/etc/fstab` UUID、重建 `mkinitfs` 并修复 UEFI/BIOS GRUB 或 extlinux）。
   - `restore-macos`：Alpine → macOS 跨平台迁移 / macOS → macOS 换机还原（自动导入 Docker 命名卷、重映射 `docker-compose.macos.yml`、Apple Silicon `--force-amd64` 支持、生成 `MIGRATION_REPORT.md`）。
@@ -218,6 +219,11 @@ alpine-vault verify --subset 1/20
 # 强制对远端全部文件（含所有 pack）执行全量 SHA-256 校验（不抽样，即使配置为默认的 verify_mode = "size" 也会覆盖为 SHA-256）
 alpine-vault verify --full-hash
 
+# 一键测试通知渠道连通性与不同严重度排版（支持按渠道名称过滤；backup/sync 支持 --no-notify，verify/doctor 支持 --notify / --no-notify）
+alpine-vault notify test
+alpine-vault notify test --channel ops-feishu --level error
+alpine-vault doctor --notify
+
 # 全局选项：使用 -c / --config 指定非默认配置文件，使用 -v / --verbose（或 RUST_LOG=debug）开启详细调试日志
 alpine-vault -v backup -c /path/to/config.toml
 ```
@@ -241,6 +247,7 @@ alpine-vault -v backup -c /path/to/config.toml
 - **`repository.retention_tag`（默认 `"alpine-vault"`）**：当同一台主机上维护多套备份配置且共用同一个仓库时，可为每套配置指定独立的 `retention_tag`（例如 `"alpine-vault-system"` 与 `"alpine-vault-media"`），将 `restic forget --prune` 的保留策略作用域严格隔离，避免互相清理彼此的快照。
 - **`repository.state_file`**：可选显式指定 `last-run` JSON 状态文件路径；留空时默认按配置仓库路径哈希隔离为 `last-run-<hash12>.json`，避免同机多套备份配置互相覆盖状态。
 - **`repository.gomaxprocs` / `gogc` / `gomemlimit` / `restic_timeout_secs`**：可选向 `restic` 传递 Go 运行时调优环境变量（`GOMAXPROCS` 限制 CPU 线程数、`GOGC` 如 `20` 降低堆内存峰值、`GOMEMLIMIT` 如 `"512MiB"` / `"1GiB"` 设置软内存上限），适合低配 NAS 或业务繁忙主机；`restic_timeout_secs`（默认 `0` 无限制，非零需 `>= 60`）可为单条 Restic 命令设置硬超时。
+- **`[notify]` 内置消息通知系统（Telegram / 飞书 / 企业微信 / 钉钉 / 通用 Webhook）**：无需安装 `curl` 或编写外部脚本，支持全局与单渠道独立设置通知级别（`all` / `warning` / `error` / `critical`）、中文/英文切换、HTTP/HTTPS/SOCKS5 代理、飞书/钉钉 HMAC-SHA256 加签与失败时可选 `@所有人`，并自动生成带阶段定位和补救命令的诊断消息；配置渠道后须保持 `config.toml` 为 `0600` 权限，可用 `alpine-vault notify test` 验证连通性（完整参数见 [docs/CONFIG.md](docs/CONFIG.md)）。
 - **`[hooks]` 告警通知钩子（`on_success_cmd` / `on_warning_cmd` / `on_failure_cmd`）**：`backup` 与 `sync` 结束后自动通过 `sh -c` 触发对应钩子（超时由 `hooks.timeout_secs` 控制，默认 `60` 秒）。当备份以 `partial_success`（Restic 退出码 3 且未遗漏关键元数据/顶层路径）结束时，若配置了 `on_warning_cmd` 则触发它，否则回退触发 `on_success_cmd`（同时 `doctor` Check 7 会将 `partial_success` 标记为 `[FAIL]` 以防静默漏备）。钩子进程自动获得以下环境变量：`ALPINE_VAULT_COMMAND`（`backup` / `sync`）、`ALPINE_VAULT_STATUS`（`success` / `partial_success` / `failure`）、`ALPINE_VAULT_SNAPSHOT_ID`、`ALPINE_VAULT_ERROR`、`ALPINE_VAULT_WARNINGS`（错误与告警文本各截断至 32 KiB 以内）。
 - **恢复加速与空间清理（`restore-macos`）**：从 CloudDrive2 / FUSE 挂载恢复时可通过 `--cache-dir <DIR>` 指定本地 SSD Restic 缓存目录显著提速；导入 Docker 命名卷完成后可通过 `--cleanup-archives` 自动清理 `<dest>/meta/docker/volume_archives/` 释放双倍磁盘占用。
 

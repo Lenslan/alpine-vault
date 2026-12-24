@@ -1092,9 +1092,11 @@ mod tests {
 
     #[test]
     fn test_notifier_retries_transient_5xx_429_timeout_and_stops_on_4xx_or_business_error() {
-        let mut cfg = NotifyConfig::default();
-        cfg.enabled = true;
-        cfg.max_retries = 2;
+        let mut cfg = NotifyConfig {
+            enabled: true,
+            max_retries: 2,
+            ..Default::default()
+        };
         cfg.feishu.push(FeishuChannelConfig {
             name: "f1".to_string(),
             enabled: true,
@@ -1145,10 +1147,12 @@ mod tests {
 
     #[test]
     fn test_notifier_shutdown_clamps_timeout_and_disables_retry() {
-        let mut cfg = NotifyConfig::default();
-        cfg.enabled = true;
-        cfg.timeout_secs = 30;
-        cfg.max_retries = 3;
+        let mut cfg = NotifyConfig {
+            enabled: true,
+            timeout_secs: 30,
+            max_retries: 3,
+            ..Default::default()
+        };
         cfg.webhook.push(WebhookChannelConfig {
             name: "wh".to_string(),
             enabled: true,
@@ -1183,9 +1187,11 @@ mod tests {
 
     #[test]
     fn test_notifier_wecom_secondary_mention_only_fires_after_primary_succeeds() {
-        let mut cfg = NotifyConfig::default();
-        cfg.enabled = true;
-        cfg.max_retries = 0;
+        let mut cfg = NotifyConfig {
+            enabled: true,
+            max_retries: 0,
+            ..Default::default()
+        };
         cfg.wecom.push(WecomChannelConfig {
             name: "wc".to_string(),
             enabled: true,

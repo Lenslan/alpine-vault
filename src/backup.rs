@@ -3139,6 +3139,7 @@ pub fn run_backup_with_options(
     run_backup_with_notify(runner, cfg, os, skip_sync, skip_prune, dry_run, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_backup_with_notify(
     runner: &dyn CommandRunner,
     cfg: &Config,
