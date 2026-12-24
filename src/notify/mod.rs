@@ -1,5 +1,7 @@
+pub mod feishu;
 pub mod format;
 pub mod remediation;
+pub mod telegram;
 
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +103,29 @@ pub struct HttpResponse {
 pub enum TransportError {
     Timeout(String),
     Network(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryError {
+    Retryable(String),
+    Permanent(String),
+}
+
+pub(crate) fn classify_http_status(resp: &HttpResponse, platform: &str) -> Result<(), DeliveryError> {
+    if (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    let snippet = crate::notify::format::truncate_chars_utf8(resp.body.trim(), 200);
+    let msg = if snippet.is_empty() {
+        format!("{platform} returned HTTP {}", resp.status)
+    } else {
+        format!("{platform} returned HTTP {}: {snippet}", resp.status)
+    };
+    if resp.status == 429 || (500..=599).contains(&resp.status) {
+        Err(DeliveryError::Retryable(msg))
+    } else {
+        Err(DeliveryError::Permanent(msg))
+    }
 }
 
 pub trait HttpTransport: Send + Sync {
