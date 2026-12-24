@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ pub struct Config {
     pub quiesce: QuiesceConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub notify: NotifyConfig,
 }
 
 impl Config {
@@ -356,6 +358,227 @@ impl Default for HooksConfig {
             timeout_secs: default_hook_timeout_secs(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyLevel {
+    #[default]
+    All,
+    Warning,
+    Error,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyLocale {
+    #[default]
+    Zh,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandNotifyPolicy {
+    Never,
+    #[default]
+    OnFailure,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum WebhookMethod {
+    #[default]
+    Post,
+    Put,
+}
+
+impl WebhookMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Post => "POST",
+            Self::Put => "PUT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramChannelConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: Option<NotifyLevel>,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+    #[serde(default)]
+    pub message_thread_id: i64,
+    #[serde(default = "default_telegram_api_base_url")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub proxy: String,
+    #[serde(default)]
+    pub disable_notification: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeishuChannelConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: Option<NotifyLevel>,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub mention_all_on_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WecomChannelConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: Option<NotifyLevel>,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub mention_all_on_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DingtalkChannelConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: Option<NotifyLevel>,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub mention_all_on_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookChannelConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: Option<NotifyLevel>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub method: WebhookMethod,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub min_level: NotifyLevel,
+    #[serde(default)]
+    pub locale: NotifyLocale,
+    #[serde(default = "default_notify_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_notify_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_notify_retry_base_delay_secs")]
+    pub retry_base_delay_secs: u64,
+    #[serde(default)]
+    pub proxy: String,
+    #[serde(default)]
+    pub notify_on_skip_battery: bool,
+    #[serde(default)]
+    pub notify_on_verify: CommandNotifyPolicy,
+    #[serde(default)]
+    pub notify_on_doctor: CommandNotifyPolicy,
+    #[serde(default)]
+    pub telegram: Vec<TelegramChannelConfig>,
+    #[serde(default)]
+    pub feishu: Vec<FeishuChannelConfig>,
+    #[serde(default)]
+    pub wecom: Vec<WecomChannelConfig>,
+    #[serde(default)]
+    pub dingtalk: Vec<DingtalkChannelConfig>,
+    #[serde(default)]
+    pub webhook: Vec<WebhookChannelConfig>,
+}
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_level: NotifyLevel::default(),
+            locale: NotifyLocale::default(),
+            timeout_secs: default_notify_timeout_secs(),
+            max_retries: default_notify_max_retries(),
+            retry_base_delay_secs: default_notify_retry_base_delay_secs(),
+            proxy: String::new(),
+            notify_on_skip_battery: false,
+            notify_on_verify: CommandNotifyPolicy::default(),
+            notify_on_doctor: CommandNotifyPolicy::default(),
+            telegram: Vec::new(),
+            feishu: Vec::new(),
+            wecom: Vec::new(),
+            dingtalk: Vec::new(),
+            webhook: Vec::new(),
+        }
+    }
+}
+
+impl NotifyConfig {
+    pub fn has_any_channels(&self) -> bool {
+        !self.telegram.is_empty()
+            || !self.feishu.is_empty()
+            || !self.wecom.is_empty()
+            || !self.dingtalk.is_empty()
+            || !self.webhook.is_empty()
+    }
+
+    pub fn has_enabled_channels(&self) -> bool {
+        self.telegram.iter().any(|c| c.enabled)
+            || self.feishu.iter().any(|c| c.enabled)
+            || self.wecom.iter().any(|c| c.enabled)
+            || self.dingtalk.iter().any(|c| c.enabled)
+            || self.webhook.iter().any(|c| c.enabled)
+    }
+}
+
+fn default_notify_timeout_secs() -> u64 {
+    15
+}
+fn default_notify_max_retries() -> u32 {
+    2
+}
+fn default_notify_retry_base_delay_secs() -> u64 {
+    2
+}
+fn default_telegram_api_base_url() -> String {
+    "https://api.telegram.org".to_string()
 }
 
 fn default_docker_helper_image() -> String {
@@ -821,7 +1044,8 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
             let has_sensitive_cmds = !parsed.quiesce.db_dumps.is_empty()
                 || !parsed.hooks.on_success_cmd.trim().is_empty()
                 || !parsed.hooks.on_warning_cmd.trim().is_empty()
-                || !parsed.hooks.on_failure_cmd.trim().is_empty();
+                || !parsed.hooks.on_failure_cmd.trim().is_empty()
+                || parsed.notify.has_any_channels();
             if let Some(my_uid) = crate::platform::current_effective_uid() {
                 if meta.uid() != my_uid && meta.uid() != 0 {
                     report.push_error(
@@ -853,7 +1077,7 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
                 report.push_error(
                     "config_file",
                     format!(
-                        "config file '{}' contains db_dumps or hooks commands and is readable by group/other (mode {:04o}), risking credential/token disclosure",
+                        "config file '{}' contains db_dumps, hooks, or notify credentials and is readable by group/other (mode {:04o}), risking credential/token disclosure",
                         path.display(),
                         mode & 0o7777
                     ),
@@ -905,12 +1129,306 @@ pub fn validate_config(cfg: &Config, os: TargetOs, check_fs: bool) -> Validation
     validate_numeric_and_formats(cfg, &mut report);
     validate_quiesce_and_dumps(cfg, os, &mut report);
     validate_duplicates(cfg, &mut report);
+    validate_notify(cfg, &mut report);
 
     if check_fs {
         validate_filesystem(cfg, os, &mut report);
     }
 
     report
+}
+
+fn parse_http_url_host(raw: &str, allow_socks5: bool) -> Result<(&str, &str), &'static str> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if allow_socks5 {
+        if let Some(r) = trimmed.strip_prefix("socks5://") {
+            ("socks5", r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
+            ("socks5h", r)
+        } else {
+            return Err("must start with 'http://', 'https://', or 'socks5://'");
+        }
+    } else {
+        return Err("must start with 'http://' or 'https://'");
+    };
+
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("must not contain whitespace");
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        match bracketed.split_once(']') {
+            Some((h, _)) if !h.is_empty() => h,
+            _ => return Err("contains malformed IPv6 host"),
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("must contain a non-empty host");
+    }
+    Ok((scheme, host))
+}
+
+fn is_localhost_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn validate_notify_url(
+    field: &str,
+    raw: &str,
+    allow_socks5: bool,
+    warn_plaintext: bool,
+    report: &mut ValidationReport,
+) {
+    match parse_http_url_host(raw, allow_socks5) {
+        Err(reason) => {
+            report.push_error(
+                field,
+                format!("invalid URL: {reason}"),
+                Some(if allow_socks5 {
+                    "Use a valid http://, https://, or socks5:// URL.".to_string()
+                } else {
+                    "Use a valid https:// (or local http://) URL.".to_string()
+                }),
+            );
+        }
+        Ok((scheme, host)) => {
+            if warn_plaintext && scheme == "http" && !is_localhost_host(host) {
+                report.push_warn(
+                    field,
+                    format!(
+                        "non-localhost plaintext http:// URL (host '{host}') may transmit credentials or alert details unencrypted"
+                    ),
+                    Some("Prefer an https:// endpoint unless communicating over a trusted local/loopback bridge.".to_string()),
+                );
+            }
+        }
+    }
+}
+
+fn validate_notify(cfg: &Config, report: &mut ValidationReport) {
+    let n = &cfg.notify;
+
+    if !(3..=120).contains(&n.timeout_secs) {
+        report.push_error(
+            "notify.timeout_secs",
+            format!("must be between 3 and 120 seconds (got {})", n.timeout_secs),
+            Some("Set 'notify.timeout_secs' to a value in 3..=120 (default: 15).".to_string()),
+        );
+    }
+    if n.max_retries > 5 {
+        report.push_error(
+            "notify.max_retries",
+            format!("must be between 0 and 5 (got {})", n.max_retries),
+            Some("Set 'notify.max_retries' to a value in 0..=5 (default: 2).".to_string()),
+        );
+    }
+    if !(1..=30).contains(&n.retry_base_delay_secs) {
+        report.push_error(
+            "notify.retry_base_delay_secs",
+            format!(
+                "must be between 1 and 30 seconds (got {})",
+                n.retry_base_delay_secs
+            ),
+            Some("Set 'notify.retry_base_delay_secs' to a value in 1..=30 (default: 2).".to_string()),
+        );
+    }
+    if !n.proxy.trim().is_empty() {
+        validate_notify_url("notify.proxy", &n.proxy, true, false, report);
+    }
+
+    if n.has_any_channels() && !n.enabled {
+        report.push_warn(
+            "notify.enabled",
+            "notification channels are configured, but notify.enabled is false; no notifications will be sent",
+            Some("Set 'notify.enabled = true' when ready to activate notifications.".to_string()),
+        );
+    } else if n.enabled && !n.has_enabled_channels() {
+        report.push_warn(
+            "notify.enabled",
+            "notify.enabled is true, but no enabled notification channels are configured",
+            Some("Add at least one enabled channel under [[notify.telegram]], [[notify.feishu]], [[notify.wecom]], [[notify.dingtalk]], or [[notify.webhook]].".to_string()),
+        );
+    }
+
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut check_channel_name = |field: String, raw_name: &str, report: &mut ValidationReport| {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() {
+            let key = trimmed.to_ascii_lowercase();
+            if !seen_names.insert(key) {
+                report.push_error(
+                    field,
+                    format!("duplicate notification channel name '{trimmed}' (matched case-insensitively)"),
+                    Some("Give each named notification channel a unique 'name'.".to_string()),
+                );
+            }
+        }
+    };
+
+    for (idx, ch) in n.telegram.iter().enumerate() {
+        check_channel_name(format!("notify.telegram[{idx}].name"), &ch.name, report);
+        if ch.enabled {
+            if ch.bot_token.trim().is_empty() {
+                report.push_error(
+                    format!("notify.telegram[{idx}].bot_token"),
+                    "must not be empty for an enabled Telegram channel",
+                    Some("Set 'bot_token' from @BotFather or set 'enabled = false'.".to_string()),
+                );
+            }
+            if ch.chat_id.trim().is_empty() {
+                report.push_error(
+                    format!("notify.telegram[{idx}].chat_id"),
+                    "must not be empty for an enabled Telegram channel",
+                    Some("Set target 'chat_id' or set 'enabled = false'.".to_string()),
+                );
+            }
+        }
+        if !ch.api_base_url.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.telegram[{idx}].api_base_url"),
+                &ch.api_base_url,
+                false,
+                true,
+                report,
+            );
+        } else if ch.enabled {
+            report.push_error(
+                format!("notify.telegram[{idx}].api_base_url"),
+                "must not be empty for an enabled Telegram channel",
+                Some("Leave default 'https://api.telegram.org' or set a valid reverse-proxy URL.".to_string()),
+            );
+        }
+        if !ch.proxy.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.telegram[{idx}].proxy"),
+                &ch.proxy,
+                true,
+                false,
+                report,
+            );
+        }
+    }
+
+    for (idx, ch) in n.feishu.iter().enumerate() {
+        check_channel_name(format!("notify.feishu[{idx}].name"), &ch.name, report);
+        if ch.enabled && ch.webhook_url.trim().is_empty() {
+            report.push_error(
+                format!("notify.feishu[{idx}].webhook_url"),
+                "must not be empty for an enabled Feishu channel",
+                Some("Set Feishu group bot 'webhook_url' or set 'enabled = false'.".to_string()),
+            );
+        } else if !ch.webhook_url.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.feishu[{idx}].webhook_url"),
+                &ch.webhook_url,
+                false,
+                true,
+                report,
+            );
+        }
+    }
+
+    for (idx, ch) in n.wecom.iter().enumerate() {
+        check_channel_name(format!("notify.wecom[{idx}].name"), &ch.name, report);
+        if ch.enabled && ch.webhook_url.trim().is_empty() {
+            report.push_error(
+                format!("notify.wecom[{idx}].webhook_url"),
+                "must not be empty for an enabled WeCom channel",
+                Some("Set WeCom group bot 'webhook_url' or set 'enabled = false'.".to_string()),
+            );
+        } else if !ch.webhook_url.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.wecom[{idx}].webhook_url"),
+                &ch.webhook_url,
+                false,
+                true,
+                report,
+            );
+        }
+    }
+
+    for (idx, ch) in n.dingtalk.iter().enumerate() {
+        check_channel_name(format!("notify.dingtalk[{idx}].name"), &ch.name, report);
+        if ch.enabled && ch.webhook_url.trim().is_empty() {
+            report.push_error(
+                format!("notify.dingtalk[{idx}].webhook_url"),
+                "must not be empty for an enabled DingTalk channel",
+                Some("Set DingTalk group bot 'webhook_url' or set 'enabled = false'.".to_string()),
+            );
+        } else if !ch.webhook_url.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.dingtalk[{idx}].webhook_url"),
+                &ch.webhook_url,
+                false,
+                true,
+                report,
+            );
+        }
+    }
+
+    for (idx, ch) in n.webhook.iter().enumerate() {
+        check_channel_name(format!("notify.webhook[{idx}].name"), &ch.name, report);
+        if ch.enabled && ch.url.trim().is_empty() {
+            report.push_error(
+                format!("notify.webhook[{idx}].url"),
+                "must not be empty for an enabled Webhook channel",
+                Some("Set target 'url' or set 'enabled = false'.".to_string()),
+            );
+        } else if !ch.url.trim().is_empty() {
+            validate_notify_url(
+                &format!("notify.webhook[{idx}].url"),
+                &ch.url,
+                false,
+                true,
+                report,
+            );
+        }
+        for (k, v) in &ch.headers {
+            if !is_valid_http_header_name(k) {
+                report.push_error(
+                    format!("notify.webhook[{idx}].headers"),
+                    format!("invalid HTTP header name '{k}' (must be non-empty RFC 7230 token characters without whitespace or CRLF)"),
+                    Some("Use valid HTTP header names such as 'Authorization' or 'X-Token'.".to_string()),
+                );
+            } else if k.eq_ignore_ascii_case("content-type") {
+                report.push_error(
+                    format!("notify.webhook[{idx}].headers"),
+                    "custom header 'Content-Type' cannot override the JSON payload content type",
+                    Some("Remove 'Content-Type' from headers; alpine-vault sends 'application/json; charset=utf-8' automatically.".to_string()),
+                );
+            }
+            if v.contains('\r') || v.contains('\n') {
+                report.push_error(
+                    format!("notify.webhook[{idx}].headers"),
+                    format!("header '{k}' value must not contain CR or LF characters"),
+                    Some("Remove newline characters from custom header values.".to_string()),
+                );
+            }
+        }
+    }
 }
 
 fn paths_overlap(a: &str, b: &str) -> bool {
@@ -2860,6 +3378,49 @@ on_success_cmd = ""
 on_warning_cmd = ""                       # Optional hook for partial_success backups (defaults to on_success_cmd when empty)
 on_failure_cmd = ""
 timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
+
+# Optional built-in notification system (Telegram, Feishu, WeCom, DingTalk, Generic Webhook).
+# Keep this config file mode 0600 whenever notification channels are configured.
+[notify]
+enabled = false
+min_level = "all"                         # "all" | "warning" | "error" | "critical"
+locale = "zh"                             # "zh" | "en"
+timeout_secs = 15                         # 3..=120
+max_retries = 2                           # 0..=5
+retry_base_delay_secs = 2                 # 1..=30
+proxy = ""                                # Optional global HTTP/HTTPS/SOCKS5 proxy
+notify_on_skip_battery = false
+notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
+notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
+
+# [[notify.telegram]]
+# name = "ops-tg"
+# bot_token = "123456789:AA..."
+# chat_id = "-1001234567890"
+# api_base_url = "https://api.telegram.org"
+
+# [[notify.feishu]]
+# name = "ops-feishu"
+# webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.wecom]]
+# name = "ops-wecom"
+# webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
+# mention_all_on_error = false
+
+# [[notify.dingtalk]]
+# name = "ops-dingtalk"
+# webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.webhook]]
+# name = "custom-webhook"
+# url = "https://example.com/hooks/alpine-vault"
+# method = "POST"
+# headers = { Authorization = "Bearer xxx" }
 "#;
 
 const EXAMPLE_MACOS_TOML: &str = r#"# alpine-vault configuration template for macOS
@@ -2949,6 +3510,49 @@ on_success_cmd = ""
 on_warning_cmd = ""                       # Optional hook for partial_success backups (defaults to on_success_cmd when empty)
 on_failure_cmd = ""
 timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
+
+# Optional built-in notification system (Telegram, Feishu, WeCom, DingTalk, Generic Webhook).
+# Keep this config file mode 0600 whenever notification channels are configured.
+[notify]
+enabled = false
+min_level = "all"                         # "all" | "warning" | "error" | "critical"
+locale = "zh"                             # "zh" | "en"
+timeout_secs = 15                         # 3..=120
+max_retries = 2                           # 0..=5
+retry_base_delay_secs = 2                 # 1..=30
+proxy = ""                                # Optional global HTTP/HTTPS/SOCKS5 proxy
+notify_on_skip_battery = false
+notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
+notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
+
+# [[notify.telegram]]
+# name = "ops-tg"
+# bot_token = "123456789:AA..."
+# chat_id = "-1001234567890"
+# api_base_url = "https://api.telegram.org"
+
+# [[notify.feishu]]
+# name = "ops-feishu"
+# webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.wecom]]
+# name = "ops-wecom"
+# webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
+# mention_all_on_error = false
+
+# [[notify.dingtalk]]
+# name = "ops-dingtalk"
+# webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.webhook]]
+# name = "custom-webhook"
+# url = "https://example.com/hooks/alpine-vault"
+# method = "POST"
+# headers = { Authorization = "Bearer xxx" }
 "#;
 
 #[cfg(test)]
@@ -4821,6 +5425,305 @@ target_repo = "/Volumes/clouddrive/BaiduNetdisk/repo"
                 .any(|d| d.severity == Severity::Error && d.field == "cloud.target_repo"),
             "mixed-case cloud.target_repo under cloud.mount_root should be valid on macOS:\n{}",
             rep.format_human()
+        );
+    }
+
+    #[test]
+    fn test_notify_config_defaults_and_full_parse() {
+        let (cfg, report) = parse_and_validate_str(base_alpine_toml(), TargetOs::Alpine, false);
+        assert!(report.is_ok(true), "base toml failed: {}", report.format_human());
+        let cfg = cfg.unwrap();
+        assert!(!cfg.notify.enabled);
+        assert_eq!(cfg.notify.min_level, NotifyLevel::All);
+        assert_eq!(cfg.notify.locale, NotifyLocale::Zh);
+        assert_eq!(cfg.notify.timeout_secs, 15);
+        assert_eq!(cfg.notify.max_retries, 2);
+        assert_eq!(cfg.notify.retry_base_delay_secs, 2);
+        assert!(!cfg.notify.notify_on_skip_battery);
+        assert_eq!(cfg.notify.notify_on_verify, CommandNotifyPolicy::OnFailure);
+        assert_eq!(cfg.notify.notify_on_doctor, CommandNotifyPolicy::OnFailure);
+        assert!(!cfg.notify.has_any_channels());
+        assert!(!cfg.notify.has_enabled_channels());
+
+        let full_toml = format!(
+            r#"{}
+[notify]
+enabled = true
+min_level = "warning"
+locale = "en"
+timeout_secs = 20
+max_retries = 3
+retry_base_delay_secs = 5
+proxy = "http://127.0.0.1:7890"
+notify_on_skip_battery = true
+notify_on_verify = "always"
+notify_on_doctor = "never"
+
+[[notify.telegram]]
+name = "ops-tg"
+enabled = true
+min_level = "all"
+bot_token = "123456:AA_test"
+chat_id = "-100123"
+message_thread_id = 42
+api_base_url = "https://api.telegram.org"
+proxy = "socks5://127.0.0.1:1080"
+disable_notification = true
+
+[[notify.feishu]]
+name = "ops-feishu"
+enabled = true
+min_level = "warning"
+webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+secret = "sec1"
+mention_all_on_error = true
+
+[[notify.wecom]]
+name = "ops-wecom"
+enabled = true
+min_level = "error"
+webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+mention_all_on_error = true
+
+[[notify.dingtalk]]
+name = "ops-dt"
+enabled = true
+min_level = "critical"
+webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=t1"
+secret = "SEC123"
+mention_all_on_error = false
+
+[[notify.webhook]]
+name = "ops-wh"
+enabled = true
+url = "https://hooks.example.com/vault"
+method = "PUT"
+headers = {{ Authorization = "Bearer tok" }}
+"#,
+            base_alpine_toml()
+        );
+        let (cfg, report) = parse_and_validate_str(&full_toml, TargetOs::Alpine, false);
+        assert!(report.is_ok(true), "full notify toml failed:\n{}", report.format_human());
+        let cfg = cfg.unwrap();
+        assert!(cfg.notify.enabled);
+        assert_eq!(cfg.notify.min_level, NotifyLevel::Warning);
+        assert_eq!(cfg.notify.locale, NotifyLocale::En);
+        assert_eq!(cfg.notify.notify_on_verify, CommandNotifyPolicy::Always);
+        assert_eq!(cfg.notify.notify_on_doctor, CommandNotifyPolicy::Never);
+        assert!(cfg.notify.has_any_channels());
+        assert!(cfg.notify.has_enabled_channels());
+        assert_eq!(cfg.notify.telegram.len(), 1);
+        assert_eq!(cfg.notify.telegram[0].message_thread_id, 42);
+        assert_eq!(cfg.notify.feishu.len(), 1);
+        assert_eq!(cfg.notify.wecom.len(), 1);
+        assert_eq!(cfg.notify.dingtalk.len(), 1);
+        assert_eq!(cfg.notify.webhook.len(), 1);
+        assert_eq!(cfg.notify.webhook[0].method, WebhookMethod::Put);
+    }
+
+    #[test]
+    fn test_notify_validation_bounds_required_urls_and_duplicate_names() {
+        let bad_toml = format!(
+            r#"{}
+[notify]
+enabled = true
+timeout_secs = 2
+max_retries = 6
+retry_base_delay_secs = 0
+proxy = "ftp://bad.proxy:1234"
+
+[[notify.telegram]]
+name = "Ops"
+enabled = true
+bot_token = ""
+chat_id = ""
+api_base_url = "ftp://api.telegram.org"
+
+[[notify.feishu]]
+name = "ops"
+enabled = true
+webhook_url = "not-a-url"
+
+[[notify.wecom]]
+enabled = false
+webhook_url = ""
+
+[[notify.dingtalk]]
+enabled = true
+webhook_url = ""
+
+[[notify.webhook]]
+enabled = true
+url = "https://example.com/hook"
+headers = {{ "Bad\r\nKey" = "val", "Content-Type" = "text/plain" }}
+"#,
+            base_alpine_toml()
+        );
+        let (_, rep) = parse_and_validate_str(&bad_toml, TargetOs::Alpine, false);
+        for field in [
+            "notify.timeout_secs",
+            "notify.max_retries",
+            "notify.retry_base_delay_secs",
+            "notify.proxy",
+            "notify.telegram[0].bot_token",
+            "notify.telegram[0].chat_id",
+            "notify.telegram[0].api_base_url",
+            "notify.feishu[0].name",
+            "notify.feishu[0].webhook_url",
+            "notify.dingtalk[0].webhook_url",
+            "notify.webhook[0].headers",
+        ] {
+            assert!(
+                rep.diagnostics
+                    .iter()
+                    .any(|d| d.severity == Severity::Error && d.field == field),
+                "expected Error on {field}, got:\n{}",
+                rep.format_human()
+            );
+        }
+        // Disabled wecom channel with empty webhook_url must not produce required-field Error
+        assert!(
+            !rep.diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.field == "notify.wecom[0].webhook_url"),
+            "disabled channel must not error on empty webhook_url:\n{}",
+            rep.format_human()
+        );
+
+        // Upper bounds
+        let upper_toml = format!(
+            r#"{}
+[notify]
+enabled = false
+timeout_secs = 121
+retry_base_delay_secs = 31
+"#,
+            base_alpine_toml()
+        );
+        let (_, upper_rep) = parse_and_validate_str(&upper_toml, TargetOs::Alpine, false);
+        assert!(upper_rep.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.timeout_secs"));
+        assert!(upper_rep.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.retry_base_delay_secs"));
+    }
+
+    #[test]
+    fn test_notify_validation_warnings() {
+        // 1. Channels configured but notify.enabled = false -> Warn
+        let disabled_toml = format!(
+            r#"{}
+[notify]
+enabled = false
+
+[[notify.wecom]]
+webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+"#,
+            base_alpine_toml()
+        );
+        let (_, rep1) = parse_and_validate_str(&disabled_toml, TargetOs::Alpine, false);
+        assert!(!rep1.has_errors());
+        assert!(
+            rep1.diagnostics.iter().any(|d| d.severity == Severity::Warn && d.field == "notify.enabled"),
+            "expected warn on notify.enabled:\n{}",
+            rep1.format_human()
+        );
+
+        // 2. notify.enabled = true with no enabled channels -> Warn
+        let empty_enabled_toml = format!(
+            r#"{}
+[notify]
+enabled = true
+
+[[notify.wecom]]
+enabled = false
+webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1"
+"#,
+            base_alpine_toml()
+        );
+        let (_, rep2) = parse_and_validate_str(&empty_enabled_toml, TargetOs::Alpine, false);
+        assert!(!rep2.has_errors());
+        assert!(
+            rep2.diagnostics.iter().any(|d| d.severity == Severity::Warn && d.field == "notify.enabled"),
+            "expected warn when enabled=true with no active channels:\n{}",
+            rep2.format_human()
+        );
+
+        // 3. Plaintext http:// to non-localhost warns, localhost / 127.0.0.1 does not
+        let http_toml = format!(
+            r#"{}
+[notify]
+enabled = true
+
+[[notify.webhook]]
+name = "remote-plain"
+url = "http://hooks.example.com/notify"
+
+[[notify.webhook]]
+name = "local-plain"
+url = "http://127.0.0.1:8080/notify"
+
+[[notify.webhook]]
+name = "localhost-plain"
+url = "http://localhost/notify"
+"#,
+            base_alpine_toml()
+        );
+        let (_, rep3) = parse_and_validate_str(&http_toml, TargetOs::Alpine, false);
+        assert!(!rep3.has_errors(), "{}", rep3.format_human());
+        assert!(rep3.diagnostics.iter().any(|d| d.severity == Severity::Warn && d.field == "notify.webhook[0].url"));
+        assert!(!rep3.diagnostics.iter().any(|d| d.field == "notify.webhook[1].url"));
+        assert!(!rep3.diagnostics.iter().any(|d| d.field == "notify.webhook[2].url"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_notify_unix_config_permissions_enforced() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let pw = tmp.path().join("restic.key");
+        std::fs::write(&pw, "secret-key\n").unwrap();
+        std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        let raw = format!(
+            r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "{}/repo"
+meta_dir = "{}/meta"
+password_file = "{}"
+
+[cloud]
+enabled = false
+
+[notify]
+enabled = false
+
+[[notify.telegram]]
+enabled = false
+bot_token = "12345:SECRET"
+chat_id = "999"
+"#,
+            tmp.path().display(),
+            tmp.path().display(),
+            pw.display()
+        );
+        std::fs::write(&cfg_path, &raw).unwrap();
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (_, rep644) = load_and_validate(&cfg_path, TargetOs::Alpine);
+        assert!(
+            rep644.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "config_file"),
+            "0644 config with notify channel must error:\n{}",
+            rep644.format_human()
+        );
+
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, rep600) = load_and_validate(&cfg_path, TargetOs::Alpine);
+        assert!(
+            !rep600.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "config_file"),
+            "0600 config with notify channel should pass:\n{}",
+            rep600.format_human()
         );
     }
 }

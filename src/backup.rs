@@ -3630,6 +3630,7 @@ mod tests {
                 on_failure_cmd: "echo fail".to_string(),
                 timeout_secs: 60,
             },
+            notify: crate::config::NotifyConfig::default(),
         }
     }
 
