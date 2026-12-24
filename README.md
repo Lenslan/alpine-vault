@@ -13,11 +13,87 @@
 
 ---
 
+## 工作原理、预期效果与运行影响
+
+### 1. 工具具体会执行什么操作？
+
+执行 `alpine-vault backup` 时，工具会按顺序运行以下 6 个阶段：
+
+1. **Stage 1 — 预检与加锁**
+   - 执行三层配置与文件/祖先目录权限校验、检查 `restic` 可用性、核验权限（Linux `full-system` 须 root，macOS 自动预检 TCC 受保护目录）以及本地剩余磁盘空间（`min_free_space_gib`）。
+   - 获取本地排他文件锁防止并发冲突；若检测到上次 `SIGKILL`/断电遗留的停服状态文件（WAL），先清理残留临时归档再自动拉起遗留服务。
+   - macOS 下自动派生 `caffeinate` 防止空闲/插电休眠；`direct-cloud` 模式下先对 CloudDrive2 FUSE 挂载做健康探针校验。
+2. **Stage 2 — 系统与容器资产清点**
+   - 将当前主机与服务清单写入本地 `meta_dir`（权限自动收紧为 `0700`/`0600`），作为每次快照的恢复说明书：
+     - **Alpine / Linux**：采集 `apk-world.txt`、`disks.json`（分区/UUID/引导器信息）、OpenRC 服务与 crontab（`host-services.json`）。
+     - **macOS**：导出 `Brewfile`、`brew services` 与 `launchd` 清单。
+     - **Docker（跨平台）**：批量 `docker inspect` 生成可重建容器的 `docker/docker-compose.generated.yml`、网络配置与命名卷清单，并汇总为 `manifest.json` 和 `system.json`。
+3. **Stage 3 — 数据库逻辑导出与服务静默**
+   - 先执行 `when = "before_stop"` 的 `[[quiesce.db_dumps]]` 逻辑热备导出（stdout 流式直写 `0600` 文件）。
+   - 若需导出 Docker 命名卷，会在停服前预先拉取辅助镜像并先导出**未被待停容器占用**的命名卷 `.tar`，尽量压缩停服时长。
+   - 按配置正序停止 `stop_docker_containers` → `stop_openrc_services` → `stop_brew_services`（每次停服前先落盘 WAL 记录，并由 RAII 守卫确保无论成功或异常都按严格逆序重启）。
+   - 在停服窗口内执行 `when = "while_stopped"` 的逻辑导出及已停容器对应命名卷的 `.tar` 导出。
+4. **Stage 4 — Restic 加密增量快照与立即恢复服务**
+   - 调用官方 `restic backup` 对系统（`full-system`，启用 `--one-file-system` 并自动发现本地独立磁盘挂载点）或指定目录（`directories`）连同 `meta_dir` 一起生成 AES-256 加密、内容分块去重、Zstd 压缩的快照；自动排除虚拟文件系统、本地仓库、密钥文件、网盘挂载点及平台缓存/虚拟机镜像。
+   - **快照完成（或出错）后立即删除本地临时卷归档和明文敏感元数据，并立即按逆序拉起所有已停止的服务与容器**，不等待后续 Stage 5/6。
+5. **Stage 5 — 保留策略清理与仓库校验**
+   - 按 `[repository.retention]` 执行 `restic forget --prune`（按 `host_id` 与 `retention_tag` 隔离作用域；若本次为 `partial_success` 或关闭 `auto_prune` 则跳过）。
+   - 执行 `restic check` 做数据块抽样校验（`direct-cloud` 下仅做 `--no-lock` 元数据校验）。
+6. **Stage 6 — CloudDrive2 四阶段安全增量同步（仅 `local-mirror`）**
+   - 校验 FUSE 挂载点存活、设备 ID（`st_dev`）及远端 `.alpine-vault-mirror-owner` 主机归属标记。
+   - 按原子安全顺序分批同步：**Batch 1** 上传 `config`/`keys/*`/`data/*` → **Batch 2** 上传 `index/*`/`snapshots/*`（关键元数据强制 SHA-256 校验，普通 Pack 校验文件大小、关闭后首尾 4 KiB 边界回读及 `st_dev`）；仅当所有上传成功且允许清理（`defer_delete = false` 或手动 `sync --prune-remote`）时，再执行 **Batch 3** 删旧 `snapshots/*`/`index/*` → **Batch 4** 删旧 `data/*`/`keys/*`。
+   - 写入 `last-run-<hash12>.json` 运行报告并触发 `[hooks]` 通知命令。
+
+其余子命令则分别覆盖日常运维与灾备恢复：`sync`（手动补传/分桶 SHA-256 修复/远端旧块清理）、`verify`（本地校验 + 远端镜像一致性核查）、`doctor`（7 项只读健康巡检）、`list`（查看本地/云端快照）、`unlock`（清理 Restic 陈旧锁）、`recover-services`（独立拉起异常遗留停服服务），以及 `restore-alpine` / `restore-macos`（灾难恢复与跨平台迁移）。
+
+### 2. 会达到什么样的效果？
+
+- **客户端强加密 + 增量去重**：云端网盘仅存放 Restic AES-256 密文数据包，不泄露任何明文文件或目录结构；首次全量后，后续每次备份仅增量写入和上传变化的数据块。
+- **业务与数据库一致性**：结合逻辑 SQL 导出（`db_dumps`）和可选的短暂停服窗口，避免热拷贝运行中数据库导致物理文件撕裂，同时为跨架构迁移（如 x86_64 → Apple Silicon）保留可直接导入的逻辑备份。
+- **本地 + 云端双保险（默认 `local-mirror`）**：本机保留可快速恢复的完整去重仓库，网盘保留异地容灾副本；即使备份时网盘断连，本地快照仍可正常完成，稍后补传即可。
+- **端到端可恢复且无厂商锁定**：
+  - Alpine 整机故障时，通过 Live ISO + `restore-alpine` 实现全盘 1:1 还原、自动重写 `/etc/fstab` 新 UUID 与 Btrfs 子卷并重建 `mkinitfs`/GRUB/extlinux 引导；
+  - 迁往 macOS 或 Mac 换机时，通过 `restore-macos` 自动还原数据、导入 Docker 命名卷、生成路径重映射后的 `docker-compose.macos.yml`、`Brewfile` 与分步收尾手册 `MIGRATION_REPORT.md`；
+  - 即使未来没有 `alpine-vault`，仅凭官方 `restic` 和离线保管的 `restic.key` 即可在任意平台解密恢复全部数据。
+- **状态可观测与防静默漏备**：每次备份/同步沉淀结构化 `last-run` 状态报告，结合 `doctor` 巡检与 `[hooks]` 推送，及时发现空间不足、部分文件漏备（`partial_success`）、网盘偏移或遗留停服问题。
+
+### 3. 执行期间会存在什么样的影响？
+
+| 影响维度 | 具体表现与持续阶段 | 缓解与控制方式 |
+|---|---|---|
+| **服务短暂中断** | 仅当配置了 `quiesce.stop_*` 时发生，持续于 **Stage 3（停服导出）+ Stage 4（Restic 快照）**；快照结束立即拉起，**不包含** Stage 5 清理与 Stage 6 云端上传（增量快照一般为数秒至数分钟）。 | 仅用 `before_stop` `db_dumps` 不配 `stop_*` 可实现**零停服**；仅将有状态数据库/强依赖容器列入 `stop_*`。**注意**：`direct-cloud` 模式下 Stage 4 直接写网盘，配置 `stop_*` 会造成长时间停机，不建议在 `direct-cloud` 下停服。 |
+| **本地磁盘空间占用** | `local-mirror` 下本机需存放一份去重压缩后的完整仓库；Stage 3 导出 `db_dumps` 和未压缩 Docker 卷 `.tar` 会临时占用 `meta_dir` 所在分区约等于被导出库/卷大小的空间（Stage 4 结束后立即删除释放）。 | 预留足够本地空间并合理设置 `min_free_space_gib`；空间确实不足时，可启用 `exclude_docker_overlay2 = true`、通过 `exclude_docker_volumes` 排除缓存卷，或切换 `storage_mode = "direct-cloud"`。 |
+| **CPU、内存与磁盘 I/O** | Stage 4（文件遍历、分块哈希与 Zstd 压缩）与 Stage 5（`prune` 重打包、`check` 校验）会产生较高的本地磁盘读 I/O 与 CPU/内存开销。 | 配置 `repository.gomaxprocs`、`gogc`、`gomemlimit` 限制资源峰值；安排在业务低峰（如凌晨 03:00）运行；macOS `launchd` 模板已默认启用 `LowPriorityIO` 和 `Background`。 |
+| **网络上行与网盘队列** | Stage 6 同步（或 `direct-cloud` Stage 4）会持续向 CloudDrive2 / 百度网盘写入加密 Pack，可能占满上行带宽或使 CloudDrive2 后台上传队列积压。 | 通过 `cloud.bandwidth_limit_mbps` / `bandwidth_limit_kbps` 限速；保持 `verify_mode = "size"` 与 `defer_delete = true` 减少网盘回读流量和异步删除竞争。 |
+| **并发互斥与电源行为** | 同一配置下通过本地排他锁阻止同时运行多个 `backup`/`sync`/`verify`/`unlock`/`recover-services` 实例；macOS 备份/同步/校验/恢复期间会阻止系统空闲与插电休眠。 | 避免重复叠加调度；笔记本可设 `backup.skip_on_battery = true` 防止电池供电时触发备份。 |
+| **异常中断处理** | 遇 `Ctrl-C`/`SIGTERM` 或阶段失败时，先释放临时卷归档/明文敏感文件再逆序重启服务；即使遭遇 `SIGKILL`/断电，落盘的 `quiesced-services-*.json` 也会在 `doctor` 中报警。 | 运行 `alpine-vault recover-services` 可独立拉起遗留停服服务；遇陈旧仓库锁可执行 `alpine-vault unlock`。 |
+
+---
+
 ## 安装
 
 ### Alpine Linux（静态 musl 二进制）
 
-1. 在构建机通过 `Dockerfile.musl` 编译无动态库依赖的静态二进制：
+`alpine-vault` 为纯 Rust 实现（无 C/OpenSSL 动态库依赖），可任选以下两种方式之一编译静态 musl 二进制：
+
+1. **编译二进制（二选一）**
+
+- **方式 A：直接使用 `cargo` 编译**（在已安装 Rust 的 Alpine 主机本机编译，或在已配好 musl 交叉链接器如 `musl-tools` / `zig` / `cargo-zigbuild` 的 Linux / macOS / Windows 开发机交叉编译）：
+
+```sh
+# 1) 如尚未安装对应 musl target，先通过 rustup 添加（x86_64 或 aarch64 二选一）
+rustup target add x86_64-unknown-linux-musl
+# rustup target add aarch64-unknown-linux-musl
+
+# 2) 编译静态二进制（显式传入 --target，使 RUSTFLAGS 仅作用于目标二进制而不影响宿主机 proc-macro）
+cargo build --release --locked --target x86_64-unknown-linux-musl
+
+# 产物路径：target/x86_64-unknown-linux-musl/release/alpine-vault
+# （若已安装 cargo-zigbuild，也可免手配链接器直接交叉编译：
+#   RUSTFLAGS="-C target-feature=+crt-static" cargo zigbuild --release --locked --target x86_64-unknown-linux-musl）
+```
+
+- **方式 B：通过 `Dockerfile.musl` 容器编译**（无需在构建机配置交叉链接器，也无需在目标 Alpine 主机安装 Rust 工具链）：
 
 ```sh
 # x86_64
@@ -27,11 +103,12 @@ docker buildx build --platform linux/amd64 --output type=local,dest=./dist -f Do
 docker buildx build --platform linux/arm64 --output type=local,dest=./dist -f Dockerfile.musl .
 ```
 
-2. 将产物复制到 Alpine 主机并安装运行时依赖 `restic`（要求 `restic >= 0.16.0`，推荐 `>= 0.17.0` 以支持 `--group-by host,tags` 父快照分组；`0.16.x` 会自动兼容降级）：
+2. **部署到 Alpine 主机**并安装运行时依赖 `restic`（要求 `restic >= 0.16.0`，推荐 `>= 0.17.0` 以支持 `--group-by host,tags` 父快照分组；`0.16.x` 会自动兼容降级）：
 
 ```sh
 apk add --no-cache restic
-install -m 0755 ./dist/alpine-vault /usr/local/bin/alpine-vault
+# 将上面得到的静态二进制（如 ./dist/alpine-vault 或 target/x86_64-unknown-linux-musl/release/alpine-vault）安装到 PATH：
+install -m 0755 ./alpine-vault /usr/local/bin/alpine-vault
 ```
 
 ### macOS
@@ -146,6 +223,8 @@ alpine-vault -v backup -c /path/to/config.toml
 ```
 
 ### 6. 关键配置项说明
+
+完整的全量参数含义、默认值、校验规则与典型场景组合请参阅 [docs/CONFIG.md](docs/CONFIG.md)，以下为部署前最需留意的要点：
 
 > **重要警告（多机 `local-mirror` 路径隔离）**：在 `storage_mode = "local-mirror"` 模式下，**每一台主机必须使用各自独立的 `cloud.target_repo` 子目录**（例如 `.../backups/alpine-nas/repo` 与 `.../backups/macbook-pro/repo`），**严禁**让多台 `local-mirror` 主机共享同一个 `cloud.target_repo`！因为镜像同步会将远端目录与本机仓库对齐（清理远端多出的旧 pack/快照文件），共享目录会导致主机之间互相删除彼此的备份数据（工具也会在远端写入 `.alpine-vault-mirror-owner` 标记并在 `doctor` / `sync` 时阻断跨机冲突）。如需多主机写入同一个 Restic 仓库，仅可使用 `direct-cloud` 模式并配合各机独立的 `repository.host_id` / `repository.retention_tag`。
 

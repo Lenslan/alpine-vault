@@ -19,10 +19,17 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
+# Pass `--target "$TARGET"` explicitly so Cargo applies `RUSTFLAGS` (+crt-static)
+# only to target crates and NOT to host proc-macro crates (e.g. clap_derive,
+# serde_derive, thiserror-impl), which cannot be built with +crt-static on musl hosts.
 ENV RUSTFLAGS="-C target-feature=+crt-static"
-RUN cargo build --release --locked \
-    && strip target/release/alpine-vault
+RUN set -eu \
+    && TARGET="$(rustc -vV | sed -n 's/^host: //p')" \
+    && test -n "$TARGET" \
+    && cargo build --release --locked --target "$TARGET" \
+    && strip "target/${TARGET}/release/alpine-vault" \
+    && cp "target/${TARGET}/release/alpine-vault" /alpine-vault
 
 FROM scratch AS export
-COPY --from=builder /src/target/release/alpine-vault /alpine-vault
+COPY --from=builder /alpine-vault /alpine-vault
 ENTRYPOINT ["/alpine-vault"]
