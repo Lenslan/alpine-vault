@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -15,9 +16,13 @@ use crate::cloud_sync::{
     compute_mirror_owner_id, run_with_timeout, sha256_file, verify_cloud_mount_health,
 };
 use crate::config::{
-    load_and_validate, path_under_for_os, paths_overlap_for_os, ExportVolumesMode, StorageMode,
+    load_and_validate, path_under_for_os, paths_overlap_for_os, CommandNotifyPolicy, Config,
+    ExportVolumesMode, StorageMode,
 };
 use crate::lock::available_space_gib;
+use crate::notify::{
+    self, HttpTransport, NotificationEvent, NotifyCheckItem, NotifyCommand, NotifySeverity,
+};
 use crate::platform::TargetOs;
 use crate::repo::{parse_restic_version, ResticRepo};
 use crate::runner::{CommandRunner, CommandSpec};
@@ -46,6 +51,13 @@ fn extract_docker_version_summary(stdout: &str) -> String {
     "Docker daemon reachable".to_string()
 }
 
+struct DoctorExecution {
+    checks: Vec<DoctorCheck>,
+    parsed_cfg: Option<Config>,
+    orphaned_quiesced: bool,
+    cloud_identity_conflict: bool,
+}
+
 /// Runs a 7-point diagnostic check covering configuration validity, `restic`, `docker`,
 /// local disk space, active Restic repository health, CloudDrive2 mount/snapshot alignment,
 /// and recent `last-run.json` backup status/freshness.
@@ -54,7 +66,126 @@ pub fn run_doctor(
     config_path: &Path,
     os: TargetOs,
 ) -> Vec<DoctorCheck> {
+    run_doctor_detailed(runner, config_path, os).checks
+}
+
+/// Runs the 7-point doctor check and dispatches notifications according to
+/// `notify.notify_on_doctor` (optionally overridden by CLI `--notify` / `--no-notify`).
+pub fn run_doctor_with_notify(
+    runner: &dyn CommandRunner,
+    config_path: &Path,
+    os: TargetOs,
+    notify_override: Option<bool>,
+    transport: Option<&dyn HttpTransport>,
+) -> Vec<DoctorCheck> {
+    let started_instant = Instant::now();
+    let started_at = Utc::now().to_rfc3339();
+    let exec = run_doctor_detailed(runner, config_path, os);
+    let finished_at = Utc::now().to_rfc3339();
+    let duration_secs = started_instant.elapsed().as_secs();
+
+    if let Some(ref cfg) = exec.parsed_cfg {
+        let all_ok = exec.checks.iter().all(|c| c.ok);
+        let is_failure = !all_ok;
+        let effective = match notify_override {
+            Some(true) => CommandNotifyPolicy::Always,
+            Some(false) => CommandNotifyPolicy::Never,
+            None => cfg.notify.notify_on_doctor,
+        };
+        let should_send = match effective {
+            CommandNotifyPolicy::Never => false,
+            CommandNotifyPolicy::OnFailure => is_failure,
+            CommandNotifyPolicy::Always => true,
+        };
+        if should_send && cfg.notify.enabled {
+            let severity = if all_ok {
+                NotifySeverity::Success
+            } else if exec.orphaned_quiesced || exec.cloud_identity_conflict {
+                NotifySeverity::Critical
+            } else {
+                NotifySeverity::Error
+            };
+            let host_id =
+                resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
+            let failed_names: Vec<&str> = exec
+                .checks
+                .iter()
+                .filter(|c| !c.ok)
+                .map(|c| c.name.as_str())
+                .collect();
+            let check_items: Vec<NotifyCheckItem> = exec
+                .checks
+                .iter()
+                .map(|c| NotifyCheckItem {
+                    name: c.name.clone(),
+                    ok: c.ok,
+                    detail: c.detail.clone(),
+                })
+                .collect();
+            let mut event = NotificationEvent {
+                command: NotifyCommand::Doctor,
+                severity,
+                host_id,
+                source_os: os,
+                storage_mode: cfg.repository.storage_mode,
+                status_label: if all_ok {
+                    "success".to_string()
+                } else {
+                    "failure".to_string()
+                },
+                started_at,
+                finished_at,
+                duration_secs,
+                failed_stage: None,
+                completed_stages: Vec::new(),
+                snapshot_id: None,
+                local_snapshot_safe: None,
+                services_resumed: if exec.orphaned_quiesced {
+                    Some(false)
+                } else {
+                    None
+                },
+                service_resume_error: None,
+                cloud_sync_status: None,
+                uploaded_files: 0,
+                uploaded_bytes: 0,
+                deleted_files: 0,
+                error: if is_failure {
+                    Some(format!(
+                        "Doctor failed on {} check(s): {}",
+                        failed_names.len(),
+                        failed_names.join(", ")
+                    ))
+                } else {
+                    None
+                },
+                warnings: Vec::new(),
+                check_items,
+                remediations: Vec::new(),
+                is_test: false,
+            };
+            let mount_root = (!cfg.cloud.mount_root.trim().is_empty())
+                .then_some(cfg.cloud.mount_root.as_str());
+            event.remediations =
+                notify::remediation::generate_remediations(&event, cfg.notify.locale, mount_root);
+            match transport {
+                Some(t) => notify::dispatch_best_effort_with_transport(cfg, &event, t),
+                None => notify::dispatch_best_effort(cfg, &event),
+            }
+        }
+    }
+
+    exec.checks
+}
+
+fn run_doctor_detailed(
+    runner: &dyn CommandRunner,
+    config_path: &Path,
+    os: TargetOs,
+) -> DoctorExecution {
     let mut checks = Vec::with_capacity(7);
+    let mut orphaned_quiesced = false;
+    let mut cloud_identity_conflict = false;
 
     // 1. Configuration validation
     let (maybe_cfg, report) = load_and_validate(config_path, os);
@@ -67,7 +198,12 @@ pub fn run_doctor(
 
     let Some(cfg) = maybe_cfg else {
         // Config could not be parsed; stop early.
-        return checks;
+        return DoctorExecution {
+            checks,
+            parsed_cfg: None,
+            orphaned_quiesced,
+            cloud_identity_conflict,
+        };
     };
 
     // 2. `restic` binary availability & version
@@ -606,6 +742,7 @@ pub fn run_doctor(
                 };
 
                 if let Some(mismatch_detail) = config_identity_err.or(mirror_owner_err) {
+                    cloud_identity_conflict = true;
                     checks.push(DoctorCheck {
                         name: "cloud".to_string(),
                         ok: false,
@@ -927,6 +1064,7 @@ pub fn run_doctor(
         existing_quiesced_state_path(&cfg)
     };
     if let Some(qstate_path) = qstate_found {
+        orphaned_quiesced = true;
         if let Some(last_check) = checks.last_mut() {
             last_check.ok = false;
             last_check.detail = format!(
@@ -937,7 +1075,12 @@ pub fn run_doctor(
         }
     }
 
-    checks
+    DoctorExecution {
+        checks,
+        parsed_cfg: Some(cfg),
+        orphaned_quiesced,
+        cloud_identity_conflict,
+    }
 }
 
 #[cfg(test)]
@@ -1785,5 +1928,246 @@ target_repo = "{}"
             "expected skipped last_run check when state overlaps unverified cloud.mount_root, got: {}",
             lr_check.detail
         );
+    }
+
+    #[test]
+    fn test_doctor_notify_critical_on_orphaned_quiesced_and_config_hash_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let local_repo = tmp.path().join("repo");
+        let meta_dir = tmp.path().join("meta");
+        let cloud_mount = tmp.path().join("cloud");
+        let target_repo = cloud_mount.join("remote_repo");
+        let pw_file = tmp.path().join("restic.key");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&target_repo).unwrap();
+        write_password_file(&pw_file);
+        fs::write(local_repo.join("config"), b"local-repo-config").unwrap();
+        fs::write(target_repo.join("config"), b"alien-repo-config").unwrap();
+
+        let cfg_path = tmp.path().join("config.toml");
+        let toml_str = format!(
+            r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+host_id = "alpine-nas"
+
+[cloud]
+enabled = true
+mount_root = "{}"
+target_repo = "{}"
+write_probe = false
+
+[notify]
+enabled = true
+max_retries = 0
+
+[[notify.webhook]]
+name = "all-wh"
+url = "https://example.com/hook"
+"#,
+            toml_path(&data_dir),
+            toml_path(&local_repo),
+            toml_path(&meta_dir),
+            toml_path(&pw_file),
+            toml_path(&cloud_mount),
+            toml_path(&target_repo),
+        );
+        fs::write(&cfg_path, &toml_str).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let make_mock = || {
+            let m = MockRunner::new();
+            m.allow_bin("restic");
+            m.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+            m.push_response("restic cat config", CommandOutput::ok("{}\n"));
+            m.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+            m
+        };
+
+        // 1. Remote config SHA-256 mismatch -> Critical
+        let t1 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_doctor_with_notify(&make_mock(), &cfg_path, TargetOs::Other, None, Some(&t1));
+        assert_eq!(t1.recorded_requests().len(), 1);
+        let p1: serde_json::Value = serde_json::from_str(&t1.recorded_requests()[0].body).unwrap();
+        assert_eq!(p1["event"]["severity"], "critical");
+
+        // 2. Fix remote config, plant orphaned quiesced-services file -> Critical + recover-services remediation
+        fs::write(target_repo.join("config"), b"local-repo-config").unwrap();
+        let (parsed_cfg, _) = load_and_validate(&cfg_path, TargetOs::Other);
+        let qpath = quiesced_state_path(&parsed_cfg.unwrap());
+        fs::write(&qpath, r#"{"stopped_docker":["db"],"stopped_openrc":[],"stopped_brew":[],"created_at":"2026-12-24T00:00:00Z"}"#).unwrap();
+        let m2 = make_mock();
+        m2.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+        let t2 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_doctor_with_notify(&m2, &cfg_path, TargetOs::Other, None, Some(&t2));
+        assert_eq!(t2.recorded_requests().len(), 1);
+        let p2: serde_json::Value = serde_json::from_str(&t2.recorded_requests()[0].body).unwrap();
+        assert_eq!(p2["event"]["severity"], "critical");
+        assert!(p2["event"]["remediations"][0].as_str().unwrap().contains("alpine-vault recover-services"));
+        let _ = fs::remove_file(&qpath);
+
+        // 3. Regular failure (missing restic) -> Error (NOT Critical)
+        let m3 = MockRunner::new();
+        m3.allow_bin("unrelated");
+        let t3 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_doctor_with_notify(&m3, &cfg_path, TargetOs::Other, None, Some(&t3));
+        assert_eq!(t3.recorded_requests().len(), 1);
+        let p3: serde_json::Value = serde_json::from_str(&t3.recorded_requests()[0].body).unwrap();
+        assert_eq!(p3["event"]["severity"], "error");
+    }
+
+    #[test]
+    fn test_doctor_notify_policy_and_unparseable_toml() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Unparseable TOML skips notification cleanly
+        let bad_toml = tmp.path().join("broken.toml");
+        fs::write(&bad_toml, "not = [valid toml").unwrap();
+        let t0 = crate::notify::test_support::MockTransport::ok_json("ok");
+        let checks0 = run_doctor_with_notify(&MockRunner::new(), &bad_toml, TargetOs::Other, Some(true), Some(&t0));
+        assert!(!checks0[0].ok);
+        assert!(t0.recorded_requests().is_empty());
+
+        // 2. Healthy doctor run under default OnFailure sends 0 notifications;
+        //    with notify_override = Some(true) sends Success ONLY to min_level=All channel (not Critical)
+        let data_dir = tmp.path().join("data");
+        let local_repo = tmp.path().join("repo");
+        let meta_dir = tmp.path().join("meta");
+        let pw_file = tmp.path().join("restic.key");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&local_repo).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+        write_password_file(&pw_file);
+
+        let ok_cfg_path = tmp.path().join("ok.toml");
+        fs::write(
+            &ok_cfg_path,
+            format!(
+                r#"
+[backup]
+mode = "directories"
+include_paths = ["{}"]
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+host_id = "alpine-nas"
+
+[cloud]
+enabled = false
+
+[notify]
+enabled = true
+max_retries = 0
+notify_on_doctor = "on_failure"
+
+[[notify.webhook]]
+name = "all-wh"
+min_level = "all"
+url = "https://example.com/all"
+
+[[notify.webhook]]
+name = "crit-wh"
+min_level = "critical"
+url = "https://example.com/crit"
+"#,
+                toml_path(&data_dir),
+                toml_path(&local_repo),
+                toml_path(&meta_dir),
+                toml_path(&pw_file),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ok_cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let make_ok_mock = || {
+            let m = MockRunner::new();
+            m.allow_bin("restic");
+            m.push_response("restic version", CommandOutput::ok("restic 0.17.3\n"));
+            m.push_response("restic cat config", CommandOutput::ok("{}\n"));
+            m.push_response("restic snapshots --json", CommandOutput::ok("[]\n"));
+            m
+        };
+
+        let t_default = crate::notify::test_support::MockTransport::ok_json("ok");
+        let checks_ok = run_doctor_with_notify(&make_ok_mock(), &ok_cfg_path, TargetOs::Other, None, Some(&t_default));
+        assert!(checks_ok.iter().all(|c| c.ok), "checks={checks_ok:?}");
+        assert!(t_default.recorded_requests().is_empty());
+
+        let t_forced = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_doctor_with_notify(&make_ok_mock(), &ok_cfg_path, TargetOs::Other, Some(true), Some(&t_forced));
+        assert_eq!(t_forced.recorded_requests().len(), 1);
+        assert_eq!(t_forced.recorded_requests()[0].url, "https://example.com/all");
+        let pf: serde_json::Value = serde_json::from_str(&t_forced.recorded_requests()[0].body).unwrap();
+        assert_eq!(pf["event"]["severity"], "success");
+
+        // 3. Parseable TOML with Layer 2 config error still sends Error notification when [notify] is valid & enabled
+        let bad_l2_path = tmp.path().join("bad_l2.toml");
+        fs::write(
+            &bad_l2_path,
+            format!(
+                r#"
+[backup]
+mode = "directories"
+include_paths = []
+min_free_space_gib = 0
+
+[repository]
+storage_mode = "local-mirror"
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+host_id = "alpine-nas"
+
+[cloud]
+enabled = false
+
+[notify]
+enabled = true
+max_retries = 0
+
+[[notify.webhook]]
+name = "all-wh"
+url = "https://example.com/all"
+"#,
+                toml_path(&local_repo),
+                toml_path(&meta_dir),
+                toml_path(&pw_file),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bad_l2_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let t_l2 = crate::notify::test_support::MockTransport::ok_json("ok");
+        let checks_l2 = run_doctor_with_notify(&make_ok_mock(), &bad_l2_path, TargetOs::Other, None, Some(&t_l2));
+        assert!(!checks_l2[0].ok);
+        assert_eq!(t_l2.recorded_requests().len(), 1);
+        let pl2: serde_json::Value = serde_json::from_str(&t_l2.recorded_requests()[0].body).unwrap();
+        assert_eq!(pl2["event"]["severity"], "error");
     }
 }
