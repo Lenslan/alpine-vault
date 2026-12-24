@@ -55,8 +55,15 @@ pub fn build_request_at(
     let url = if !secret.is_empty() {
         let sign = compute_dingtalk_sign(timestamp_ms, secret);
         let encoded_sign = percent_encode_query_value(&sign);
-        let sep = if base_url.contains('?') { '&' } else { '?' };
-        format!("{base_url}{sep}timestamp={timestamp_ms}&sign={encoded_sign}")
+        let (before_frag, frag) = match base_url.split_once('#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (base_url, None),
+        };
+        let sep = if before_frag.contains('?') { '&' } else { '?' };
+        match frag {
+            Some(f) => format!("{before_frag}{sep}timestamp={timestamp_ms}&sign={encoded_sign}#{f}"),
+            None => format!("{before_frag}{sep}timestamp={timestamp_ms}&sign={encoded_sign}"),
+        }
     } else {
         base_url.to_string()
     };
@@ -194,6 +201,13 @@ mod tests {
         assert!(req2.url.starts_with("https://proxy.example.com/dingtalk?timestamp=1700000000000&sign="), "url={}", req2.url);
         let j2: serde_json::Value = serde_json::from_str(&req2.body).unwrap();
         assert_eq!(j2["at"]["isAtAll"], false);
+
+        // URL with #fragment preserves fragment after query string
+        let mut cfg_frag = cfg.clone();
+        cfg_frag.webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=abc#frag".to_string();
+        let req3 = build_request_at(&cfg_frag, &sample_event(NotifySeverity::Error), NotifyLocale::Zh, 15, None, 1700000000000);
+        assert!(req3.url.ends_with("#frag"), "fragment lost: {}", req3.url);
+        assert!(req3.url.contains("&timestamp=1700000000000&sign="), "url={}", req3.url);
     }
 
     #[test]

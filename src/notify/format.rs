@@ -369,24 +369,38 @@ pub fn build_rendered_message(event: &NotificationEvent, locale: NotifyLocale) -
     }
 }
 
+#[derive(Clone, Copy)]
+struct MarkdownStyle<'a> {
+    locale: NotifyLocale,
+    header_prefix: Option<&'a str>,
+    title_override: Option<&'a str>,
+    plain: bool,
+}
+
 fn assemble_markdown_sections(
     msg: &RenderedMessage,
-    locale: NotifyLocale,
-    header_prefix: Option<&str>,
+    style: MarkdownStyle<'_>,
     error_override: Option<&str>,
     warnings_slice: &[String],
     warnings_omitted: usize,
     checks_slice: &[String],
 ) -> String {
-    let zh = locale == NotifyLocale::Zh;
+    let zh = style.locale == NotifyLocale::Zh;
+    let plain = style.plain;
     let mut parts: Vec<String> = Vec::new();
 
-    if let Some(prefix) = header_prefix {
+    if let Some(prefix) = style.header_prefix {
         if !prefix.is_empty() {
             parts.push(prefix.to_string());
         }
     }
-    parts.push(format!("**{}**", msg.title));
+    if let Some(custom_title) = style.title_override {
+        parts.push(custom_title.to_string());
+    } else if plain {
+        parts.push(msg.title.clone());
+    } else {
+        parts.push(format!("**{}**", msg.title));
+    }
 
     let status_block = msg
         .status_lines
@@ -400,13 +414,27 @@ fn assemble_markdown_sections(
 
     if let Some(err) = error_override {
         if !err.is_empty() {
-            let heading = if zh { "**错误原因**" } else { "**Error**" };
-            parts.push(format!("{heading}\n> {}", err.replace('\n', "\n> ")));
+            let heading = match (zh, plain) {
+                (true, true) => "错误原因",
+                (true, false) => "**错误原因**",
+                (false, true) => "Error",
+                (false, false) => "**Error**",
+            };
+            if plain {
+                parts.push(format!("{heading}\n{err}"));
+            } else {
+                parts.push(format!("{heading}\n> {}", err.replace('\n', "\n> ")));
+            }
         }
     }
 
     if !checks_slice.is_empty() {
-        let heading = if zh { "**检查项摘要**" } else { "**Checks**" };
+        let heading = match (zh, plain) {
+            (true, true) => "检查项摘要",
+            (true, false) => "**检查项摘要**",
+            (false, true) => "Checks",
+            (false, false) => "**Checks**",
+        };
         let body = checks_slice
             .iter()
             .map(|l| format!("- {l}"))
@@ -417,10 +445,11 @@ fn assemble_markdown_sections(
 
     if !warnings_slice.is_empty() || warnings_omitted > 0 {
         let total = warnings_slice.len() + warnings_omitted;
-        let heading = if zh {
-            format!("**过程告警（{total} 条）**")
-        } else {
-            format!("**Warnings ({total})**")
+        let heading = match (zh, plain) {
+            (true, true) => format!("过程告警（{total} 条）"),
+            (true, false) => format!("**过程告警（{total} 条）**"),
+            (false, true) => format!("Warnings ({total})"),
+            (false, false) => format!("**Warnings ({total})**"),
         };
         let mut lines: Vec<String> = warnings_slice
             .iter()
@@ -438,7 +467,12 @@ fn assemble_markdown_sections(
     }
 
     if !msg.remediations.is_empty() {
-        let heading = if zh { "**建议补救操作**" } else { "**Recommended Actions**" };
+        let heading = match (zh, plain) {
+            (true, true) => "建议补救操作",
+            (true, false) => "**建议补救操作**",
+            (false, true) => "Recommended Actions",
+            (false, false) => "**Recommended Actions**",
+        };
         let body = msg
             .remediations
             .iter()
@@ -452,152 +486,164 @@ fn assemble_markdown_sections(
     parts.join("\n\n")
 }
 
+fn try_fit_markdown_error(
+    msg: &RenderedMessage,
+    style: MarkdownStyle<'_>,
+    max_bytes: usize,
+    orig_err: &str,
+    warnings: &[String],
+    omitted: usize,
+    checks: &[String],
+) -> Option<String> {
+    let base_without_err =
+        assemble_markdown_sections(msg, style, None, warnings, omitted, checks);
+    let overhead = 40usize;
+    if base_without_err.len() + overhead >= max_bytes {
+        return None;
+    }
+    let mut budget = max_bytes - base_without_err.len() - overhead;
+    loop {
+        let shrunk = truncate_bytes_utf8(orig_err, budget);
+        let cand = assemble_markdown_sections(
+            msg,
+            style,
+            Some(&shrunk),
+            warnings,
+            omitted,
+            checks,
+        );
+        if cand.len() <= max_bytes {
+            return Some(cand);
+        }
+        if budget <= 24 {
+            return None;
+        }
+        budget = (budget * 3) / 4;
+    }
+}
+
+fn render_sections_with_budget(
+    event: &NotificationEvent,
+    style: MarkdownStyle<'_>,
+    max_bytes: usize,
+) -> String {
+    let msg = build_rendered_message(event, style.locale);
+    let orig_err = msg.error_block.as_deref();
+    let mut warnings = msg.warnings.clone();
+    let mut omitted = msg.warnings_omitted;
+    let mut checks = msg.check_lines.clone();
+
+    let candidate = assemble_markdown_sections(&msg, style, orig_err, &warnings, omitted, &checks);
+    if candidate.len() <= max_bytes {
+        return candidate;
+    }
+
+    // Step 1: Trim warnings first so core status, error, and remediations survive.
+    while !warnings.is_empty() {
+        warnings.pop();
+        omitted += 1;
+        let cand = assemble_markdown_sections(&msg, style, orig_err, &warnings, omitted, &checks);
+        if cand.len() <= max_bytes {
+            return cand;
+        }
+    }
+
+    // Step 2: Try shrinking the original error block while keeping checks intact.
+    if let Some(e) = orig_err {
+        if let Some(fitted) =
+            try_fit_markdown_error(&msg, style, max_bytes, e, &warnings, omitted, &checks)
+        {
+            return fitted;
+        }
+    }
+
+    // Step 3: Drop passing checks first, then pop failing checks one by one, re-fitting the
+    // original error block at each step so `error` is never silently lost when checks are trimmed.
+    if !checks.is_empty() {
+        checks.retain(|c| c.starts_with('❌'));
+        loop {
+            let cand =
+                assemble_markdown_sections(&msg, style, orig_err, &warnings, omitted, &checks);
+            if cand.len() <= max_bytes {
+                return cand;
+            }
+            if let Some(e) = orig_err {
+                if let Some(fitted) =
+                    try_fit_markdown_error(&msg, style, max_bytes, e, &warnings, omitted, &checks)
+                {
+                    return fitted;
+                }
+            }
+            if checks.is_empty() {
+                break;
+            }
+            checks.pop();
+        }
+    }
+
+    // Step 4: Drop omitted-warnings footer if still over budget and try fitting original error once more.
+    if let Some(e) = orig_err {
+        if let Some(fitted) = try_fit_markdown_error(&msg, style, max_bytes, e, &[], 0, &[]) {
+            return fitted;
+        }
+    }
+
+    // Final safe fallback: keep header + status + remediations intact without tail-slicing remediations.
+    let minimal = assemble_markdown_sections(&msg, style, None, &[], 0, &[]);
+    if minimal.len() <= max_bytes {
+        return minimal;
+    }
+
+    // If even status + remediations exceed a very small budget, trim status lines before remediations.
+    let mut reduced = msg.clone();
+    while !reduced.status_lines.is_empty() {
+        reduced.status_lines.pop();
+        let cand = assemble_markdown_sections(&reduced, style, None, &[], 0, &[]);
+        if cand.len() <= max_bytes {
+            return cand;
+        }
+    }
+    truncate_bytes_utf8(
+        &assemble_markdown_sections(&reduced, style, None, &[], 0, &[]),
+        max_bytes,
+    )
+}
+
 pub fn render_markdown_with_budget(
     event: &NotificationEvent,
     locale: NotifyLocale,
     max_bytes: usize,
     header_prefix: Option<&str>,
 ) -> String {
-    let msg = build_rendered_message(event, locale);
-    let mut err = msg.error_block.clone();
-    let mut warnings = msg.warnings.clone();
-    let mut omitted = msg.warnings_omitted;
-    let mut checks = msg.check_lines.clone();
-
-    let candidate = assemble_markdown_sections(
-        &msg,
-        locale,
-        header_prefix,
-        err.as_deref(),
-        &warnings,
-        omitted,
-        &checks,
-    );
-    if candidate.len() <= max_bytes {
-        return candidate;
-    }
-
-    // Step 1: Trim warnings down first so core status + remediations survive.
-    while !warnings.is_empty() {
-        let cand = assemble_markdown_sections(
-            &msg,
+    render_sections_with_budget(
+        event,
+        MarkdownStyle {
             locale,
             header_prefix,
-            err.as_deref(),
-            &warnings,
-            omitted,
-            &checks,
-        );
-        if cand.len() <= max_bytes {
-            return cand;
-        }
-        warnings.pop();
-        omitted += 1;
-    }
+            title_override: None,
+            plain: false,
+        },
+        max_bytes,
+    )
+}
 
-    // Step 2: Iteratively shrink error block (accounting for `\n` -> `\n> ` expansion)
-    // while keeping fixed header + remediations intact.
-    if let Some(ref e) = err {
-        let base_without_err = assemble_markdown_sections(
-            &msg,
+pub fn render_markdown_with_title_override(
+    event: &NotificationEvent,
+    locale: NotifyLocale,
+    max_bytes: usize,
+    header_prefix: Option<&str>,
+    title_override: Option<&str>,
+) -> String {
+    render_sections_with_budget(
+        event,
+        MarkdownStyle {
             locale,
             header_prefix,
-            None,
-            &warnings,
-            omitted,
-            &checks,
-        );
-        let overhead = 40usize;
-        if base_without_err.len() + overhead < max_bytes {
-            let mut budget = max_bytes - base_without_err.len() - overhead;
-            loop {
-                let shrunk = truncate_bytes_utf8(e, budget);
-                let cand = assemble_markdown_sections(
-                    &msg,
-                    locale,
-                    header_prefix,
-                    Some(&shrunk),
-                    &warnings,
-                    omitted,
-                    &checks,
-                );
-                if cand.len() <= max_bytes {
-                    return cand;
-                }
-                if budget <= 32 {
-                    err = Some(shrunk);
-                    break;
-                }
-                budget = (budget * 3) / 4;
-            }
-        } else {
-            err = None;
-        }
-    }
-
-    // Step 3: Drop passing checks first, then trim remaining checks until under budget.
-    if !checks.is_empty() {
-        checks.retain(|c| c.starts_with('❌'));
-        while !checks.is_empty() {
-            let cand = assemble_markdown_sections(
-                &msg,
-                locale,
-                header_prefix,
-                err.as_deref(),
-                &warnings,
-                omitted,
-                &checks,
-            );
-            if cand.len() <= max_bytes {
-                return cand;
-            }
-            checks.pop();
-        }
-    }
-
-    // Step 4: Re-shrink error now that checks/warnings have been trimmed, preserving remediations.
-    if let Some(ref e) = err {
-        let base_without_err = assemble_markdown_sections(
-            &msg,
-            locale,
-            header_prefix,
-            None,
-            &[],
-            omitted,
-            &[],
-        );
-        let overhead = 40usize;
-        if base_without_err.len() + overhead < max_bytes {
-            let mut budget = max_bytes - base_without_err.len() - overhead;
-            loop {
-                let shrunk = truncate_bytes_utf8(e, budget);
-                let cand = assemble_markdown_sections(
-                    &msg,
-                    locale,
-                    header_prefix,
-                    Some(&shrunk),
-                    &[],
-                    omitted,
-                    &[],
-                );
-                if cand.len() <= max_bytes {
-                    return cand;
-                }
-                if budget <= 32 {
-                    break;
-                }
-                budget = (budget * 3) / 4;
-            }
-        }
-    }
-
-    // Final safe fallback: always keep header + core status + remediations intact without tail-slicing remediations.
-    let minimal = assemble_markdown_sections(&msg, locale, header_prefix, None, &[], 0, &[]);
-    if minimal.len() <= max_bytes {
-        minimal
-    } else {
-        truncate_bytes_utf8(&minimal, max_bytes)
-    }
+            title_override,
+            plain: false,
+        },
+        max_bytes,
+    )
 }
 
 pub fn render_plain_summary(
@@ -605,7 +651,16 @@ pub fn render_plain_summary(
     locale: NotifyLocale,
     max_bytes: usize,
 ) -> String {
-    render_markdown_with_budget(event, locale, max_bytes, None).replace("**", "")
+    render_sections_with_budget(
+        event,
+        MarkdownStyle {
+            locale,
+            header_prefix: None,
+            title_override: None,
+            plain: true,
+        },
+        max_bytes,
+    )
 }
 
 fn assemble_telegram_html_sections(
@@ -689,107 +744,107 @@ fn assemble_telegram_html_sections(
     parts.join("\n\n")
 }
 
+fn try_fit_telegram_error(
+    msg: &RenderedMessage,
+    locale: NotifyLocale,
+    max_chars: usize,
+    orig_err: &str,
+    warnings: &[String],
+    omitted: usize,
+    checks: &[String],
+) -> Option<String> {
+    let base_without_err =
+        assemble_telegram_html_sections(msg, locale, None, warnings, omitted, checks);
+    let base_len = base_without_err.chars().count();
+    let overhead = 40usize;
+    if base_len + overhead >= max_chars {
+        return None;
+    }
+    let mut budget = max_chars - base_len - overhead;
+    loop {
+        let shrunk = truncate_chars_utf8(orig_err, budget);
+        let cand =
+            assemble_telegram_html_sections(msg, locale, Some(&shrunk), warnings, omitted, checks);
+        if cand.chars().count() <= max_chars {
+            return Some(cand);
+        }
+        if budget <= 24 {
+            return None;
+        }
+        budget = (budget * 3) / 4;
+    }
+}
+
 pub fn render_telegram_html(
     event: &NotificationEvent,
     locale: NotifyLocale,
     max_chars: usize,
 ) -> String {
     let msg = build_rendered_message(event, locale);
-    let mut err = msg.error_block.clone();
+    let orig_err = msg.error_block.as_deref();
     let mut warnings = msg.warnings.clone();
     let mut omitted = msg.warnings_omitted;
     let mut checks = msg.check_lines.clone();
 
-    let candidate = assemble_telegram_html_sections(
-        &msg,
-        locale,
-        err.as_deref(),
-        &warnings,
-        omitted,
-        &checks,
-    );
+    let candidate =
+        assemble_telegram_html_sections(&msg, locale, orig_err, &warnings, omitted, &checks);
     if candidate.chars().count() <= max_chars {
         return candidate;
     }
 
+    // Step 1: Trim warnings first.
     while !warnings.is_empty() {
-        let cand = assemble_telegram_html_sections(
-            &msg,
-            locale,
-            err.as_deref(),
-            &warnings,
-            omitted,
-            &checks,
-        );
+        warnings.pop();
+        omitted += 1;
+        let cand =
+            assemble_telegram_html_sections(&msg, locale, orig_err, &warnings, omitted, &checks);
         if cand.chars().count() <= max_chars {
             return cand;
         }
-        warnings.pop();
-        omitted += 1;
     }
 
-    if let Some(ref e) = err {
-        let base_without_err = assemble_telegram_html_sections(
-            &msg,
-            locale,
-            None,
-            &warnings,
-            omitted,
-            &checks,
-        );
-        let base_len = base_without_err.chars().count();
-        let overhead = 40usize;
-        if base_len + overhead < max_chars {
-            let mut budget = max_chars - base_len - overhead;
-            loop {
-                let shrunk = truncate_chars_utf8(e, budget);
-                let cand = assemble_telegram_html_sections(
-                    &msg,
-                    locale,
-                    Some(&shrunk),
-                    &warnings,
-                    omitted,
-                    &checks,
-                );
-                if cand.chars().count() <= max_chars || budget <= 32 {
-                    err = Some(shrunk);
-                    break;
-                }
-                budget = (budget * 3) / 4;
+    // Step 2: Try shrinking original error while keeping checks intact.
+    if let Some(e) = orig_err {
+        if let Some(fitted) =
+            try_fit_telegram_error(&msg, locale, max_chars, e, &warnings, omitted, &checks)
+        {
+            return fitted;
+        }
+    }
+
+    // Step 3: Drop passing checks first, then progressively pop failing checks while re-fitting error.
+    if !checks.is_empty() {
+        checks.retain(|c| c.starts_with('❌'));
+        loop {
+            let cand = assemble_telegram_html_sections(
+                &msg, locale, orig_err, &warnings, omitted, &checks,
+            );
+            if cand.chars().count() <= max_chars {
+                return cand;
             }
-        } else {
-            err = None;
+            if let Some(e) = orig_err {
+                if let Some(fitted) =
+                    try_fit_telegram_error(&msg, locale, max_chars, e, &warnings, omitted, &checks)
+                {
+                    return fitted;
+                }
+            }
+            if checks.is_empty() {
+                break;
+            }
+            checks.pop();
         }
     }
 
-    if checks.len() > 1 {
-        let cand = assemble_telegram_html_sections(
-            &msg,
-            locale,
-            err.as_deref(),
-            &warnings,
-            omitted,
-            &checks,
-        );
-        if cand.chars().count() > max_chars {
-            checks.retain(|c| c.starts_with('❌'));
+    // Step 4: Drop omitted-warnings footer and try fitting original error once more.
+    if let Some(e) = orig_err {
+        if let Some(fitted) = try_fit_telegram_error(&msg, locale, max_chars, e, &[], 0, &[]) {
+            return fitted;
         }
     }
 
-    let final_cand = assemble_telegram_html_sections(
-        &msg,
-        locale,
-        err.as_deref(),
-        &warnings,
-        omitted,
-        &checks,
-    );
-    if final_cand.chars().count() <= max_chars {
-        return final_cand;
-    }
-
-    // Last-resort safe fallback: plain escaped title + remediations without splitting HTML tags.
-    let minimal = RenderedMessage {
+    // Last-resort safe fallback: keep valid balanced HTML tags and strictly enforce `<= max_chars`.
+    let mut minimal = RenderedMessage {
         title: truncate_chars_utf8(&msg.title, 200),
         status_lines: msg.status_lines.clone(),
         error_block: None,
@@ -798,7 +853,39 @@ pub fn render_telegram_html(
         check_lines: vec![],
         remediations: msg.remediations.clone(),
     };
-    assemble_telegram_html_sections(&minimal, locale, None, &[], 0, &[])
+    let cand = assemble_telegram_html_sections(&minimal, locale, None, &[], 0, &[]);
+    if cand.chars().count() <= max_chars {
+        return cand;
+    }
+
+    while !minimal.status_lines.is_empty() {
+        minimal.status_lines.pop();
+        let c = assemble_telegram_html_sections(&minimal, locale, None, &[], 0, &[]);
+        if c.chars().count() <= max_chars {
+            return c;
+        }
+    }
+    while !minimal.remediations.is_empty() {
+        if let Some(last) = minimal.remediations.last_mut() {
+            if last.chars().count() > 40 {
+                *last = truncate_chars_utf8(last, last.chars().count() / 2);
+            } else {
+                minimal.remediations.pop();
+            }
+        }
+        let c = assemble_telegram_html_sections(&minimal, locale, None, &[], 0, &[]);
+        if c.chars().count() <= max_chars {
+            return c;
+        }
+    }
+
+    let safe_title = truncate_chars_utf8(&minimal.title, max_chars.saturating_sub(16));
+    let final_title = format!("<b>{}</b>", escape_html(&safe_title));
+    if final_title.chars().count() <= max_chars {
+        final_title
+    } else {
+        escape_html(&truncate_chars_utf8(&minimal.title, max_chars / 5))
+    }
 }
 
 #[cfg(test)]
@@ -948,5 +1035,35 @@ mod tests {
             md.contains("alpine-vault doctor"),
             "remediation 2 must NEVER be dropped:\n{md}"
         );
+        assert!(
+            md.contains("第1行错误堆栈详情"),
+            "markdown must restore/preserve truncated error after trimming checks:\n{md}"
+        );
+
+        // Telegram HTML with 7 failing checks + HTML-special-char error under tight budget
+        let mut tg_ev = ev.clone();
+        tg_ev.error = Some("err <tag> & detail ".repeat(80));
+        tg_ev.check_items = (1..=7)
+            .map(|i| crate::notify::NotifyCheckItem {
+                name: format!("check_{i}"),
+                ok: false,
+                detail: format!("failed <item_{i}> & {}", "x".repeat(180)),
+            })
+            .collect();
+        let html = render_telegram_html(&tg_ev, NotifyLocale::En, 1200);
+        assert!(
+            html.chars().count() <= 1200,
+            "telegram html chars {} > 1200:\n{html}",
+            html.chars().count()
+        );
+        assert_eq!(html.matches("<b>").count(), html.matches("</b>").count());
+        assert_eq!(html.matches("<pre>").count(), html.matches("</pre>").count());
+        assert!(html.contains("alpine-vault recover-services"), "remediation dropped in Telegram HTML:\n{html}");
+
+        // Plain summary preserves literal `**` globs inside error/warnings
+        let mut glob_ev = sample_stage6_failure();
+        glob_ev.error = Some("exclude pattern '**/cache/**' matched target".to_string());
+        let plain = render_plain_summary(&glob_ev, NotifyLocale::En, 4000);
+        assert!(plain.contains("**/cache/**"), "plain summary mangled literal `**`: {plain}");
     }
 }

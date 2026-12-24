@@ -1385,7 +1385,7 @@ fn format_doctor_table(checks: &[DoctorCheck]) -> String {
 fn format_notify_outcomes(outcomes: &[ChannelOutcome]) -> String {
     let name_w = outcomes
         .iter()
-        .map(|o| o.channel_name.len())
+        .map(|o| o.channel_name.chars().count())
         .max()
         .unwrap_or(10)
         .max(10);

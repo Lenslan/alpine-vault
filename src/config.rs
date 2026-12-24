@@ -1045,7 +1045,8 @@ pub fn load_and_validate(path: &Path, os: TargetOs) -> (Option<Config>, Validati
                 || !parsed.hooks.on_success_cmd.trim().is_empty()
                 || !parsed.hooks.on_warning_cmd.trim().is_empty()
                 || !parsed.hooks.on_failure_cmd.trim().is_empty()
-                || parsed.notify.has_any_channels();
+                || parsed.notify.has_any_channels()
+                || !parsed.notify.proxy.trim().is_empty();
             if let Some(my_uid) = crate::platform::current_effective_uid() {
                 if meta.uid() != my_uid && meta.uid() != 0 {
                     report.push_error(
@@ -1173,16 +1174,31 @@ fn parse_http_url_host(raw: &str, is_proxy: bool) -> Result<(&str, &str), &'stat
         .rsplit_once('@')
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+    let (host, port_part) = if let Some(bracketed) = host_port.strip_prefix('[') {
         match bracketed.split_once(']') {
-            Some((h, _)) if !h.is_empty() => h,
+            Some((h, after)) if !h.is_empty() => {
+                if after.is_empty() {
+                    (h, None)
+                } else if let Some(p) = after.strip_prefix(':') {
+                    (h, Some(p))
+                } else {
+                    return Err("contains unexpected characters after IPv6 host");
+                }
+            }
             _ => return Err("contains malformed IPv6 host"),
         }
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        (h, Some(p))
     } else {
-        host_port.split(':').next().unwrap_or("")
+        (host_port, None)
     };
     if host.is_empty() {
         return Err("must contain a non-empty host");
+    }
+    if let Some(p) = port_part {
+        if p.is_empty() || p.parse::<u16>().map_or(true, |n| n == 0) {
+            return Err("contains invalid port number (expected 1..=65535)");
+        }
     }
     Ok((scheme, host))
 }
@@ -1436,11 +1452,11 @@ fn validate_notify(cfg: &Config, report: &mut ValidationReport) {
                     Some("Remove 'Content-Type' from headers; alpine-vault sends 'application/json; charset=utf-8' automatically.".to_string()),
                 );
             }
-            if v.contains('\r') || v.contains('\n') {
+            if v.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
                 report.push_error(
                     format!("notify.webhook[{idx}].headers"),
-                    format!("header '{k}' value must not contain CR or LF characters"),
-                    Some("Remove newline characters from custom header values.".to_string()),
+                    format!("header '{k}' value must not contain ASCII control characters"),
+                    Some("Remove control characters (CR, LF, NUL, etc.) from custom header values.".to_string()),
                 );
             }
         }
@@ -5733,6 +5749,22 @@ url = "https://example.com/hook"
             let (_, rep) = parse_and_validate_str(&toml_str, TargetOs::Alpine, false);
             assert!(!rep.has_errors(), "supported proxy '{ok_proxy}' must pass:\n{}", rep.format_human());
         }
+
+        // Invalid port and ASCII control char in webhook header value must be rejected
+        let bad_port_and_ctrl = format!(
+            r#"{}
+[notify]
+enabled = true
+
+[[notify.webhook]]
+url = "https://example.com:badport/hook"
+headers = {{ X-Custom = "ok\u0007bell" }}
+"#,
+            base_alpine_toml()
+        );
+        let (_, rep_bad) = parse_and_validate_str(&bad_port_and_ctrl, TargetOs::Alpine, false);
+        assert!(rep_bad.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.webhook[0].url"));
+        assert!(rep_bad.diagnostics.iter().any(|d| d.severity == Severity::Error && d.field == "notify.webhook[0].headers"));
     }
 
     #[cfg(unix)]

@@ -97,7 +97,14 @@ pub fn run_doctor_with_notify(
             CommandNotifyPolicy::OnFailure => is_failure,
             CommandNotifyPolicy::Always => true,
         };
-        if should_send && cfg.notify.enabled {
+        if should_send {
+            if !cfg.notify.enabled {
+                if notify_override == Some(true) {
+                    tracing::info!(
+                        "doctor --notify requested, but notify.enabled = false; skipping notification"
+                    );
+                }
+            } else {
             let severity = if all_ok {
                 NotifySeverity::Success
             } else if exec.orphaned_quiesced || exec.cloud_identity_conflict {
@@ -171,6 +178,7 @@ pub fn run_doctor_with_notify(
             match transport {
                 Some(t) => notify::dispatch_best_effort_with_transport(cfg, &event, t),
                 None => notify::dispatch_best_effort(cfg, &event),
+            }
             }
         }
     }
@@ -657,7 +665,7 @@ fn run_doctor_detailed(
                 // `run_with_timeout` so a hung FUSE mount never stalls `doctor`.
                 let local_cfg = Path::new(&cfg.repository.local_repo).join("config");
                 let remote_cfg = target_repo.join("config");
-                let config_identity_err: Option<String> = if local_cfg.is_file() {
+                let config_identity_err: Option<(String, bool)> = if local_cfg.is_file() {
                     let remote_cfg_owned = remote_cfg.clone();
                     let remote_hash_res = run_with_timeout(
                         cfg.cloud.io_timeout_secs,
@@ -672,21 +680,30 @@ fn run_doctor_detailed(
                     );
                     match remote_hash_res {
                         Ok(Some(remote_hash)) => match sha256_file(&local_cfg) {
-                            Ok(local_hash) if local_hash != remote_hash => Some(format!(
-                                "local and remote Restic repository 'config' SHA-256 mismatch \
-                                 (local={local_hash}, remote={remote_hash}); remote '{}' appears to belong to a different repository",
-                                cfg.cloud.target_repo
+                            Ok(local_hash) if local_hash != remote_hash => Some((
+                                format!(
+                                    "local and remote Restic repository 'config' SHA-256 mismatch \
+                                     (local={local_hash}, remote={remote_hash}); remote '{}' appears to belong to a different repository",
+                                    cfg.cloud.target_repo
+                                ),
+                                true,
                             )),
-                            Err(err) => Some(format!(
-                                "failed to hash local repository config '{}': {err}",
-                                local_cfg.display()
+                            Err(err) => Some((
+                                format!(
+                                    "failed to hash local repository config '{}': {err}",
+                                    local_cfg.display()
+                                ),
+                                false,
                             )),
                             _ => None,
                         },
                         Ok(None) => None,
-                        Err(err) => Some(format!(
-                            "failed to hash remote repository config '{}': {err}",
-                            remote_cfg.display()
+                        Err(err) => Some((
+                            format!(
+                                "failed to hash remote repository config '{}': {err}",
+                                remote_cfg.display()
+                            ),
+                            false,
                         )),
                     }
                 } else {
@@ -695,7 +712,7 @@ fn run_doctor_detailed(
 
                 // B10: Also verify `.alpine-vault-mirror-owner` in local-mirror mode so host_id /
                 // local_repo mismatches or cloned hosts surface in `doctor` before Stage 6 fails.
-                let mirror_owner_err: Option<String> = if config_identity_err.is_none() {
+                let mirror_owner_err: Option<(String, bool)> = if config_identity_err.is_none() {
                     let marker_path = target_repo.join(".alpine-vault-mirror-owner");
                     let marker_owned = marker_path.clone();
                     let marker_res = run_with_timeout(
@@ -716,13 +733,16 @@ fn run_doctor_detailed(
                                 let expected =
                                     compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
                                 if existing != expected {
-                                    Some(format!(
-                                        "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch in '{}'); \
-                                         Stage 6 / `alpine-vault sync` will refuse to sync until each local-mirror host uses its own cloud.target_repo \
-                                         (or remove '{}' if you intentionally migrated local_repo / changed host_id)",
-                                        cfg.cloud.target_repo,
-                                        marker_path.display(),
-                                        marker_path.display()
+                                    Some((
+                                        format!(
+                                            "remote cloud mirror '{}' is owned by a different host/local_repo (owner mismatch in '{}'); \
+                                             Stage 6 / `alpine-vault sync` will refuse to sync until each local-mirror host uses its own cloud.target_repo \
+                                             (or remove '{}' if you intentionally migrated local_repo / changed host_id)",
+                                            cfg.cloud.target_repo,
+                                            marker_path.display(),
+                                            marker_path.display()
+                                        ),
+                                        true,
                                     ))
                                 } else {
                                     None
@@ -732,17 +752,22 @@ fn run_doctor_detailed(
                             }
                         }
                         Ok(None) => None,
-                        Err(err) => Some(format!(
-                            "failed to read remote mirror owner marker '{}': {err}",
-                            marker_path.display()
+                        Err(err) => Some((
+                            format!(
+                                "failed to read remote mirror owner marker '{}': {err}",
+                                marker_path.display()
+                            ),
+                            false,
                         )),
                     }
                 } else {
                     None
                 };
 
-                if let Some(mismatch_detail) = config_identity_err.or(mirror_owner_err) {
-                    cloud_identity_conflict = true;
+                if let Some((mismatch_detail, is_conflict)) = config_identity_err.or(mirror_owner_err) {
+                    if is_conflict {
+                        cloud_identity_conflict = true;
+                    }
                     checks.push(DoctorCheck {
                         name: "cloud".to_string(),
                         ok: false,

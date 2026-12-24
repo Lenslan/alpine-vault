@@ -301,17 +301,28 @@ impl HttpTransport for UreqTransport {
         }
 
         match request.send_string(&req.body) {
-            Ok(resp) => Ok(read_ureq_response(resp)),
-            Err(ureq::Error::Status(_code, resp)) => Ok(read_ureq_response(resp)),
+            Ok(resp) => read_ureq_response(resp, &req.url, req.proxy.as_deref()),
+            Err(ureq::Error::Status(_code, resp)) => {
+                read_ureq_response(resp, &req.url, req.proxy.as_deref())
+            }
             Err(ureq::Error::Transport(transport_err)) => {
                 let raw_msg = transport_err.to_string();
+                let proxy_secret = req.proxy.as_deref().unwrap_or("");
+                let extra: [&str; 1] = [proxy_secret];
+                let msg = redact_error_text(&raw_msg, &req.url, &extra);
+                if matches!(
+                    transport_err.kind(),
+                    ureq::ErrorKind::BadHeader
+                        | ureq::ErrorKind::InvalidUrl
+                        | ureq::ErrorKind::InvalidProxyUrl
+                        | ureq::ErrorKind::UnknownScheme
+                ) {
+                    return Err(TransportError::Config(msg));
+                }
                 let is_timeout = matches!(
                     transport_err.kind(),
                     ureq::ErrorKind::Io | ureq::ErrorKind::ConnectionFailed
                 ) && raw_msg.to_ascii_lowercase().contains("timed out");
-                let proxy_secret = req.proxy.as_deref().unwrap_or("");
-                let extra: [&str; 1] = [proxy_secret];
-                let msg = redact_error_text(&raw_msg, &req.url, &extra);
                 if is_timeout {
                     Err(TransportError::Timeout(msg))
                 } else {
@@ -322,13 +333,29 @@ impl HttpTransport for UreqTransport {
     }
 }
 
-fn read_ureq_response(resp: ureq::Response) -> HttpResponse {
+fn read_ureq_response(
+    resp: ureq::Response,
+    raw_url: &str,
+    proxy: Option<&str>,
+) -> Result<HttpResponse, TransportError> {
     let status = resp.status();
     let mut reader = resp.into_reader().take(MAX_RESPONSE_BODY_BYTES);
     let mut buf = Vec::new();
-    let _ = reader.read_to_end(&mut buf);
+    if let Err(err) = reader.read_to_end(&mut buf) {
+        let raw_msg = format!("failed reading HTTP {status} response body: {err}");
+        let extra: [&str; 1] = [proxy.unwrap_or("")];
+        let msg = redact_error_text(&raw_msg, raw_url, &extra);
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) || raw_msg.to_ascii_lowercase().contains("timed out")
+        {
+            return Err(TransportError::Timeout(msg));
+        }
+        return Err(TransportError::Network(msg));
+    }
     let body = String::from_utf8_lossy(&buf).into_owned();
-    HttpResponse { status, body }
+    Ok(HttpResponse { status, body })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,9 +370,21 @@ pub struct ChannelOutcome {
 struct PreparedChannel {
     name: String,
     channel_type: &'static str,
-    requests: Vec<HttpRequest>,
+    request_builders: Vec<Box<dyn Fn() -> HttpRequest + Send>>,
     check_fn: fn(&HttpResponse) -> Result<(), DeliveryError>,
     secrets: Vec<String>,
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("pass")
+        || lower.contains("cookie")
+        || lower.contains("cred")
+        || lower.contains("sig")
 }
 
 pub struct Notifier<'a> {
@@ -434,7 +473,7 @@ impl<'a> Notifier<'a> {
             prepared.push(PreparedChannel {
                 name,
                 channel_type: "telegram",
-                requests: vec![req],
+                request_builders: vec![Box::new(move || req.clone())],
                 check_fn: telegram::check_response,
                 secrets: vec![ch.bot_token.clone()],
             });
@@ -452,17 +491,22 @@ impl<'a> Notifier<'a> {
             if !bypass_min_level && !level_allows(min, event.severity) {
                 continue;
             }
-            let req = feishu::build_request(
-                ch,
-                event,
-                locale,
-                effective_timeout,
-                self.resolve_proxy(""),
-            );
+            let ch_owned = ch.clone();
+            let ev_owned = event.clone();
+            let proxy = self.resolve_proxy("");
             prepared.push(PreparedChannel {
                 name,
                 channel_type: "feishu",
-                requests: vec![req],
+                // Recompute timestamp & HMAC-SHA256 signature freshly on each attempt.
+                request_builders: vec![Box::new(move || {
+                    feishu::build_request(
+                        &ch_owned,
+                        &ev_owned,
+                        locale,
+                        effective_timeout,
+                        proxy.clone(),
+                    )
+                })],
                 check_fn: feishu::check_response,
                 secrets: vec![ch.secret.clone()],
             });
@@ -487,10 +531,14 @@ impl<'a> Notifier<'a> {
                 effective_timeout,
                 self.resolve_proxy(""),
             );
+            let request_builders: Vec<Box<dyn Fn() -> HttpRequest + Send>> = reqs
+                .into_iter()
+                .map(|r| -> Box<dyn Fn() -> HttpRequest + Send> { Box::new(move || r.clone()) })
+                .collect();
             prepared.push(PreparedChannel {
                 name,
                 channel_type: "wecom",
-                requests: reqs,
+                request_builders,
                 check_fn: wecom::check_response,
                 secrets: vec![],
             });
@@ -508,17 +556,22 @@ impl<'a> Notifier<'a> {
             if !bypass_min_level && !level_allows(min, event.severity) {
                 continue;
             }
-            let req = dingtalk::build_request(
-                ch,
-                event,
-                locale,
-                effective_timeout,
-                self.resolve_proxy(""),
-            );
+            let ch_owned = ch.clone();
+            let ev_owned = event.clone();
+            let proxy = self.resolve_proxy("");
             prepared.push(PreparedChannel {
                 name,
                 channel_type: "dingtalk",
-                requests: vec![req],
+                // Recompute millisecond timestamp & HMAC-SHA256 signature freshly on each attempt.
+                request_builders: vec![Box::new(move || {
+                    dingtalk::build_request(
+                        &ch_owned,
+                        &ev_owned,
+                        locale,
+                        effective_timeout,
+                        proxy.clone(),
+                    )
+                })],
                 check_fn: dingtalk::check_response,
                 secrets: vec![ch.secret.clone()],
             });
@@ -543,11 +596,18 @@ impl<'a> Notifier<'a> {
                 effective_timeout,
                 self.resolve_proxy(""),
             );
-            let secrets: Vec<String> = ch.headers.values().cloned().collect();
+            // Only treat credential-like header values as secrets so short non-secret headers
+            // (e.g. `Priority = "5"`) never corrupt HTTP status codes in error diagnostics.
+            let secrets: Vec<String> = ch
+                .headers
+                .iter()
+                .filter(|(k, _)| is_sensitive_header_name(k))
+                .map(|(_, v)| v.clone())
+                .collect();
             prepared.push(PreparedChannel {
                 name,
                 channel_type: "webhook",
-                requests: vec![req],
+                request_builders: vec![Box::new(move || req.clone())],
                 check_fn: webhook::check_response,
                 secrets,
             });
@@ -678,7 +738,7 @@ fn resolve_channel_name(configured: &str, kind: &str, idx: usize) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn deliver_single_request(
-    req: &HttpRequest,
+    build_req: &dyn Fn() -> HttpRequest,
     check_fn: fn(&HttpResponse) -> Result<(), DeliveryError>,
     transport: &dyn HttpTransport,
     max_retries: u32,
@@ -689,7 +749,8 @@ fn deliver_single_request(
 ) -> Result<(), String> {
     let mut attempt: u32 = 0;
     loop {
-        let res = match transport.send(req) {
+        let req = build_req();
+        let res = match transport.send(&req) {
             Ok(resp) => check_fn(&resp),
             Err(TransportError::Config(msg)) => Err(DeliveryError::Permanent(msg)),
             Err(TransportError::Timeout(msg)) => {
@@ -734,9 +795,9 @@ fn deliver_channel(
         shutdown_override.unwrap_or_else(crate::lock::is_shutdown_requested)
     };
 
-    for req in &ch.requests {
+    for build_req in &ch.request_builders {
         if let Err(err) = deliver_single_request(
-            req,
+            build_req.as_ref(),
             ch.check_fn,
             transport,
             max_retries,
@@ -780,6 +841,14 @@ pub fn dispatch_best_effort_with_transport(
     }
     let notifier = Notifier::new(&cfg.notify, transport);
     let outcomes = notifier.dispatch(event);
+    if outcomes.is_empty() {
+        info!(
+            command = %event.command.as_str(),
+            severity = ?event.severity,
+            "no notification channels matched event severity (check notify.min_level and channel enabled/min_level)"
+        );
+        return;
+    }
     for o in outcomes {
         if o.ok {
             info!(
@@ -1433,8 +1502,9 @@ mod tests {
             ..Default::default()
         };
         let flag_for_sleep = std::sync::Arc::clone(&shutdown_flag);
+        let built_req = webhook::build_request(&cfg2.webhook[0], &sample_event(NotifySeverity::Error), NotifyLocale::Zh, 15, None);
         let res = deliver_single_request(
-            &webhook::build_request(&cfg2.webhook[0], &sample_event(NotifySeverity::Error), NotifyLocale::Zh, 15, None),
+            &move || built_req.clone(),
             webhook::check_response,
             &t2,
             3,
@@ -1447,5 +1517,40 @@ mod tests {
         );
         assert!(res.is_err());
         assert_eq!(t2.recorded_requests().len(), 1, "mid-backoff shutdown must stop further retries");
+    }
+
+    #[test]
+    fn test_webhook_short_non_secret_header_does_not_corrupt_http_status_in_error() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Priority".to_string(), "5".to_string());
+        headers.insert("Tags".to_string(), "warning".to_string());
+        headers.insert("Authorization".to_string(), "Bearer SUPER_SECRET_TOKEN_XYZ".to_string());
+
+        let cfg = NotifyConfig {
+            enabled: true,
+            max_retries: 0,
+            webhook: vec![WebhookChannelConfig {
+                name: "ntfy".to_string(),
+                enabled: true,
+                min_level: None,
+                url: "https://ntfy.example.com/vault".to_string(),
+                method: WebhookMethod::Post,
+                headers,
+            }],
+            ..Default::default()
+        };
+        let t = MockTransport::with_script(vec![Ok(HttpResponse {
+            status: 502,
+            body: "Bad Gateway (token=Bearer SUPER_SECRET_TOKEN_XYZ)".to_string(),
+        })]);
+        let outcomes = Notifier::new(&cfg, &t)
+            .with_sleep(noop_sleep)
+            .with_shutdown_active(false)
+            .dispatch(&sample_event(NotifySeverity::Error));
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].ok);
+        let err = outcomes[0].error.as_deref().unwrap();
+        assert!(err.contains("HTTP 502"), "non-secret header 'Priority=5' mangled HTTP 502: {err}");
+        assert!(!err.contains("SUPER_SECRET_TOKEN_XYZ"), "Authorization header leaked: {err}");
     }
 }

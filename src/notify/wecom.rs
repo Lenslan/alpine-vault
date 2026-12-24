@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use crate::config::{NotifyLocale, WecomChannelConfig};
-use crate::notify::format::{build_rendered_message, render_markdown_with_budget};
+use crate::notify::format::{build_rendered_message, render_markdown_with_title_override};
 use crate::notify::{
     classify_http_status, DeliveryError, HttpRequest, HttpResponse, NotificationEvent,
     NotifySeverity,
@@ -26,8 +26,14 @@ pub fn build_requests(
 ) -> Vec<HttpRequest> {
     let rendered = build_rendered_message(event, locale);
     let color = wecom_color_tag(event.severity);
-    let color_badge = format!("<font color=\"{color}\">{}</font>", rendered.title);
-    let content = render_markdown_with_budget(event, locale, WECOM_MAX_BYTES, Some(&color_badge));
+    let colored_title = format!("<font color=\"{color}\">**{}**</font>", rendered.title);
+    let content = render_markdown_with_title_override(
+        event,
+        locale,
+        WECOM_MAX_BYTES,
+        None,
+        Some(&colored_title),
+    );
 
     let url = cfg.webhook_url.trim().to_string();
     let headers = vec![(
@@ -151,6 +157,16 @@ mod tests {
         let content = j["markdown"]["content"].as_str().unwrap();
         assert!(content.len() <= 3800, "wecom bytes {} > 3800", content.len());
         assert!(content.contains("alpine-vault sync"));
+        let expected_title = crate::notify::format::build_rendered_message(
+            &sample_event(NotifySeverity::Warning),
+            NotifyLocale::Zh,
+        )
+        .title;
+        assert_eq!(
+            content.matches(&expected_title).count(),
+            1,
+            "WeCom markdown must render title exactly once, got:\n{content}"
+        );
 
         // Error -> 2 requests: markdown + text @all
         let err_reqs = build_requests(&cfg, &sample_event(NotifySeverity::Error), NotifyLocale::Zh, 15, None);

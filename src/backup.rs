@@ -3029,10 +3029,15 @@ fn build_backup_event(
         NotifySeverity::Success
     };
 
-    let local_snapshot_safe = report
-        .snapshot_id
-        .as_ref()
-        .map(|_| cfg.repository.storage_mode == StorageMode::LocalMirror);
+    let local_snapshot_safe = report.snapshot_id.as_ref().and_then(|_| {
+        if cfg.repository.storage_mode == StorageMode::LocalMirror {
+            Some(true)
+        } else if severity == NotifySeverity::Success {
+            None
+        } else {
+            Some(false)
+        }
+    });
 
     let mut event = NotificationEvent {
         command: NotifyCommand::Backup,
@@ -3511,19 +3516,19 @@ pub fn run_sync_with_notify(
     let started_instant = Instant::now();
     let started_at = Utc::now().to_rfc3339();
     let _caffeinate_guard = MacOsCaffeinateGuard::acquire(dry_run);
-    let _file_lock = if dry_run {
-        None
-    } else {
-        let (primary, fallback) = lock_paths(cfg, os);
-        Some(FileLock::acquire(&primary, &fallback)?)
-    };
-
-    let mount_root = Path::new(&cfg.cloud.mount_root);
-    let target_repo = Path::new(&cfg.cloud.target_repo);
     let owner_host =
         resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
     let owner_id = compute_mirror_owner_id(&owner_host, &cfg.repository.local_repo);
+    let mount_root = Path::new(&cfg.cloud.mount_root);
+    let target_repo = Path::new(&cfg.cloud.target_repo);
+
     let sync_res: Result<SyncStats> = (|| {
+        let _file_lock = if dry_run {
+            None
+        } else {
+            let (primary, fallback) = lock_paths(cfg, os);
+            Some(FileLock::acquire(&primary, &fallback)?)
+        };
         let mount_token = verify_cloud_mount_health_with_wait(
             runner,
             os,
@@ -3560,8 +3565,7 @@ pub fn run_sync_with_notify(
         )
     })();
 
-    // Release exclusive file lock before executing hooks / network notifications.
-    drop(_file_lock);
+    // Exclusive `_file_lock` is already released before executing hooks / network notifications.
     let duration_secs = started_instant.elapsed().as_secs();
 
     match sync_res {
@@ -3922,9 +3926,12 @@ pub fn run_verify_with_notify(
                 }
             }
 
-            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, is_failure)
-                && cfg.notify.enabled
-            {
+            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, is_failure) {
+                if !cfg.notify.enabled {
+                    if notify_override == Some(true) {
+                        info!("verify --notify requested, but notify.enabled = false; skipping notification");
+                    }
+                } else {
                 let host_id =
                     resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
                 let mut event = NotificationEvent {
@@ -3967,6 +3974,7 @@ pub fn run_verify_with_notify(
                     mount_root,
                 );
                 dispatch_notify_event(cfg, &event, transport);
+                }
             }
 
             Ok(report)
@@ -3976,9 +3984,12 @@ pub fn run_verify_with_notify(
                 VerifyFailureKind::Critical(e) => (NotifySeverity::Critical, e),
                 VerifyFailureKind::Operational(e) => (NotifySeverity::Error, e),
             };
-            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, true)
-                && cfg.notify.enabled
-            {
+            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, true) {
+                if !cfg.notify.enabled {
+                    if notify_override == Some(true) {
+                        info!("verify --notify requested, but notify.enabled = false; skipping notification");
+                    }
+                } else {
                 let host_id =
                     resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
                 let mut event = NotificationEvent {
@@ -4013,6 +4024,7 @@ pub fn run_verify_with_notify(
                     mount_root,
                 );
                 dispatch_notify_event(cfg, &event, transport);
+                }
             }
             Err(err)
         }
@@ -7259,5 +7271,71 @@ enabled = false
         let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
         assert_eq!(payload["event"]["severity"], "critical");
         assert!(payload["event"]["remediations"][0].as_str().unwrap().contains("alpine-vault recover-services"));
+    }
+
+    #[test]
+    fn test_sync_lock_contention_notifies_error_and_battery_skip_and_verify_hash_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.repository.host_id = "alpine-nas".to_string();
+        cfg.cloud.enabled = true;
+        cfg.cloud.write_probe = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        // 1. Sync lock contention must emit Error notification with unlock remediation
+        let (primary_lock, fallback_lock) = lock_paths(&cfg, TargetOs::Other);
+        let _held = FileLock::acquire(&primary_lock, &fallback_lock).expect("acquire test lock");
+        let mock = MockRunner::new();
+        let t_lock = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_sync_with_notify(&mock, &cfg, TargetOs::Other, false, false, None, false, false, Some(&t_lock))
+            .expect_err("sync under held lock must fail");
+        assert_eq!(t_lock.recorded_requests().len(), 1);
+        let p_lock: serde_json::Value = serde_json::from_str(&t_lock.recorded_requests()[0].body).unwrap();
+        assert_eq!(p_lock["event"]["severity"], "error");
+        assert!(p_lock["summary_text"].as_str().unwrap().contains("alpine-vault unlock"));
+        drop(_held);
+
+        // 2. Battery skip notifies Warning ONLY when notify_on_skip_battery = true
+        cfg.backup.skip_on_battery = true;
+        let batt_mock = MockRunner::new();
+        batt_mock.push_response(
+            "pmset -g batt",
+            CommandOutput::ok("Now drawing from 'Battery Power'\n -InternalBattery-0\t60%; discharging\n"),
+        );
+        cfg.notify.notify_on_skip_battery = false;
+        let t_batt_off = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_backup_with_notify(&batt_mock, &cfg, TargetOs::MacOs, false, false, false, false, Some(&t_batt_off))
+            .expect("battery skip off");
+        assert!(t_batt_off.recorded_requests().is_empty());
+
+        batt_mock.push_response(
+            "pmset -g batt",
+            CommandOutput::ok("Now drawing from 'Battery Power'\n -InternalBattery-0\t60%; discharging\n"),
+        );
+        cfg.notify.notify_on_skip_battery = true;
+        let t_batt_on = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_backup_with_notify(&batt_mock, &cfg, TargetOs::MacOs, false, false, false, false, Some(&t_batt_on))
+            .expect("battery skip on");
+        assert_eq!(t_batt_on.recorded_requests().len(), 1);
+        let p_batt: serde_json::Value = serde_json::from_str(&t_batt_on.recorded_requests()[0].body).unwrap();
+        assert_eq!(p_batt["event"]["severity"], "warning");
+        assert_eq!(p_batt["event"]["status_label"], "skipped-battery");
+
+        // 3. Verify hash_mismatched on remote pack -> Critical notification
+        run_sync_with_notify(&MockRunner::new(), &cfg, TargetOs::Other, false, false, None, false, true, None).unwrap();
+        // Corrupt remote pack with same byte length so size matches but SHA-256 differs
+        let pack_rel = "data/00/pack1";
+        let local_len = fs::metadata(Path::new(&cfg.repository.local_repo).join(pack_rel)).unwrap().len() as usize;
+        fs::write(Path::new(&cfg.cloud.target_repo).join(pack_rel), vec![b'Z'; local_len]).unwrap();
+        let vm = MockRunner::new();
+        vm.allow_bin("restic");
+        vm.push_response("restic check --read-data-subset=5%", CommandOutput::ok("no errors\n"));
+        let t_hash = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_verify_with_notify(&vm, &cfg, TargetOs::Other, None, true, None, Some(&t_hash))
+            .expect("verify returns VerifyReport with hash_mismatched");
+        assert_eq!(t_hash.recorded_requests().len(), 1);
+        let p_hash: serde_json::Value = serde_json::from_str(&t_hash.recorded_requests()[0].body).unwrap();
+        assert_eq!(p_hash["event"]["severity"], "critical");
+        assert!(p_hash["summary_text"].as_str().unwrap().contains("sync --verify-existing"));
     }
 }
