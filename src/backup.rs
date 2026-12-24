@@ -22,13 +22,17 @@ use crate::cloud_sync::{
 };
 use crate::config::{
     canonicalize_best_effort, exclude_matches_target, paths_overlap_for_os, validate_config,
-    BackupMode, Config, DumpTiming, ExportVolumesMode, StorageMode, VerifyMode,
+    BackupMode, CommandNotifyPolicy, Config, DumpTiming, ExportVolumesMode, StorageMode,
+    VerifyMode,
 };
 use crate::inventory::{
     collect_inventory, export_named_volumes, export_named_volumes_with_live_tolerance,
     validate_volume_archive_names,
 };
 use crate::lock::{available_space_gib, FileLock, ShutdownFlag};
+use crate::notify::{
+    self, HttpTransport, NotificationEvent, NotifyCheckItem, NotifyCommand, NotifySeverity,
+};
 use crate::platform::{
     discover_local_linux_mounts, discover_local_linux_mounts_from_mountinfo_with_docker_root,
     is_current_user_root, normalize_posix_path, path_is_same_or_under, TargetOs,
@@ -44,6 +48,14 @@ pub struct LastRunReport {
     pub source_os: TargetOs,
     pub storage_mode: StorageMode,
     pub status: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub failed_stage: Option<String>,
+    #[serde(default)]
+    pub services_resumed: Option<bool>,
+    #[serde(default)]
+    pub service_resume_error: Option<String>,
     #[serde(default)]
     pub partial_backup: bool,
     pub snapshot_id: Option<String>,
@@ -1032,6 +1044,11 @@ fn tighten_meta_permissions(_meta_dir: &Path) {}
 #[derive(Default)]
 struct BackupProgress {
     lock_acquired: bool,
+    current_stage: Option<&'static str>,
+    host_id: Option<String>,
+    services_resumed: Option<bool>,
+    service_resume_error: Option<String>,
+    mount_lost: bool,
     snapshot_id: Option<String>,
     partial_backup: bool,
     cloud_sync_status: Option<String>,
@@ -1703,6 +1720,7 @@ fn execute_backup_stages(
     progress: &mut BackupProgress,
 ) -> Result<()> {
     // Stage 1: Config Validation, Pre-flight & Exclusive Lock
+    progress.current_stage = Some("stage1_preflight");
     check_shutdown(shutdown, "stage1_preflight")?;
     let t1 = Instant::now();
 
@@ -1829,7 +1847,7 @@ fn execute_backup_stages(
             ) {
                 Ok(true) => {
                     let msg = format!(
-                        "recovered orphaned quiesced services from prior interrupted run ('{}')",
+                        "[Stage 1] recovered orphaned quiesced services from prior interrupted run ('{}')",
                         qstate.display()
                     );
                     warn!("{msg}");
@@ -1837,6 +1855,8 @@ fn execute_backup_stages(
                 }
                 Ok(false) => {}
                 Err(err) => {
+                    progress.services_resumed = Some(false);
+                    progress.service_resume_error = Some(format!("{err}"));
                     bail!(
                         "failed to recover orphaned quiesced services from '{}' before starting backup: {err}; \
                          refusing to proceed because Stage 3 would overwrite the retained quiesce state file (run 'alpine-vault recover-services' or restart the services manually first)",
@@ -1949,6 +1969,7 @@ fn execute_backup_stages(
     }
 
     // Stage 2: Platform + Docker Inventory
+    progress.current_stage = Some("stage2_inventory");
     check_shutdown(shutdown, "stage2_inventory")?;
     let t2 = Instant::now();
     let meta_dir = Path::new(&cfg.repository.meta_dir);
@@ -1958,7 +1979,7 @@ fn execute_backup_stages(
         && cfg.backup.export_docker_volumes == ExportVolumesMode::Auto
         && runner.which("docker")
     {
-        let warning = "Docker CLI is installed in PATH, but the Docker daemon was unreachable (`docker info` failed); \
+        let warning = "[Stage 2] Docker CLI is installed in PATH, but the Docker daemon was unreachable (`docker info` failed); \
                        skipped Docker container/compose inventory and named volume exports \
                        (start Docker Desktop/OrbStack/dockerd or set backup.export_docker_volumes = \"never\" to silence)";
         warn!("{warning}");
@@ -1974,6 +1995,7 @@ fn execute_backup_stages(
         .insert("stage2_inventory".to_string(), t2.elapsed().as_millis());
 
     // Stage 3: Consistency Quiesce, DB Dumps & Named Volume Export
+    progress.current_stage = Some("stage3_quiesce");
     check_shutdown(shutdown, "stage3_quiesce")?;
     let t3 = Instant::now();
     let db_dumps_dir = meta_dir.join("db_dumps");
@@ -2079,7 +2101,7 @@ fn execute_backup_stages(
                         "live filesystem snapshot of Docker volume _data may capture inconsistent database/application state"
                     };
                     let warning = format!(
-                        "Docker named volume '{vol_trimmed}' is mounted by running container(s) [{}] not listed in quiesce.stop_docker_containers; {action_desc}",
+                        "[Stage 3] Docker named volume '{vol_trimmed}' is mounted by running container(s) [{}] not listed in quiesce.stop_docker_containers; {action_desc}",
                         unquiesced.join(", ")
                     );
                     warn!("{warning}");
@@ -2166,6 +2188,23 @@ fn execute_backup_stages(
         },
     )
     .context("stage 3 service quiesce failed")?;
+    let stopped_any_services = !service_guard.stopped_docker().is_empty()
+        || !service_guard.stopped_openrc().is_empty()
+        || !service_guard.stopped_brew().is_empty();
+
+    let resume_and_record = |guard: ServiceGuard<'_>, progress: &mut BackupProgress| -> Result<()> {
+        let res = guard.resume();
+        if stopped_any_services {
+            match &res {
+                Ok(()) => progress.services_resumed = Some(true),
+                Err(e) => {
+                    progress.services_resumed = Some(false);
+                    progress.service_resume_error = Some(format!("{e:#}"));
+                }
+            }
+        }
+        res
+    };
 
     let while_stopped_dumps = match run_db_dumps(
         runner,
@@ -2181,6 +2220,11 @@ fn execute_backup_stages(
             // Reclaim temporary archives/dumps BEFORE ServiceGuard restarts databases (avoids ENOSPC restart deadlock).
             drop(archive_cleanup);
             drop(sensitive_cleanup);
+            if let Err(resume_err) = resume_and_record(service_guard, progress) {
+                progress
+                    .warnings
+                    .push(format!("[Stage 3] {resume_err}"));
+            }
             return Err(err);
         }
     };
@@ -2189,8 +2233,19 @@ fn execute_backup_stages(
 
     manifest.db_dumps = dump_files;
     let manifest_path = meta_dir.join("manifest.json");
-    let manifest_json = serde_json::to_string_pretty(&manifest)
-        .context("failed to serialize updated manifest.json")?;
+    let manifest_json = match serde_json::to_string_pretty(&manifest)
+        .context("failed to serialize updated manifest.json")
+    {
+        Ok(json) => json,
+        Err(err) => {
+            drop(archive_cleanup);
+            drop(sensitive_cleanup);
+            if let Err(resume_err) = resume_and_record(service_guard, progress) {
+                progress.warnings.push(format!("[Stage 3] {resume_err}"));
+            }
+            return Err(err);
+        }
+    };
     if let Err(err) = fs::write(&manifest_path, manifest_json).with_context(|| {
         format!(
             "failed to update manifest with db_dumps at '{}'",
@@ -2199,6 +2254,9 @@ fn execute_backup_stages(
     }) {
         drop(archive_cleanup);
         drop(sensitive_cleanup);
+        if let Err(resume_err) = resume_and_record(service_guard, progress) {
+            progress.warnings.push(format!("[Stage 3] {resume_err}"));
+        }
         return Err(err);
     }
 
@@ -2216,6 +2274,9 @@ fn execute_backup_stages(
         }) {
             drop(archive_cleanup);
             drop(sensitive_cleanup);
+            if let Err(resume_err) = resume_and_record(service_guard, progress) {
+                progress.warnings.push(format!("[Stage 3] {resume_err}"));
+            }
             return Err(err);
         }
         tighten_meta_permissions(meta_dir);
@@ -2225,9 +2286,13 @@ fn execute_backup_stages(
         .insert("stage3_quiesce".to_string(), t3.elapsed().as_millis());
 
     // Stage 4: Restic Snapshot -> Immediate Cleanup & Service Resume
+    progress.current_stage = Some("stage4_restic_backup");
     if let Err(err) = check_shutdown(shutdown, "stage4_restic_backup") {
         drop(archive_cleanup);
         drop(sensitive_cleanup);
+        if let Err(resume_err) = resume_and_record(service_guard, progress) {
+            progress.warnings.push(format!("[Stage 4] {resume_err}"));
+        }
         return Err(err);
     }
     let t4 = Instant::now();
@@ -2270,7 +2335,7 @@ fn execute_backup_stages(
                         existing_safe_binds.push(bind_path);
                     } else {
                         let warning = format!(
-                            "skipping nonexistent Docker bind-mount source '{bind_path}' from auto_include_docker_binds \
+                            "[Stage 4] skipping nonexistent Docker bind-mount source '{bind_path}' from auto_include_docker_binds \
                              (may belong to a stopped container or macOS Docker VM internal path)"
                         );
                         warn!("{warning}");
@@ -2286,7 +2351,7 @@ fn execute_backup_stages(
                 }
             } else {
                 let warning = format!(
-                    "Docker bind-mount source(s) are not covered by backup.include_paths: {} \
+                    "[Stage 4] Docker bind-mount source(s) are not covered by backup.include_paths: {} \
                      (add them to backup.include_paths or set backup.auto_include_docker_binds = true)",
                     uncovered_binds.join(", ")
                 );
@@ -2336,6 +2401,7 @@ fn execute_backup_stages(
     }
 
     let host_id = resolve_host_id(runner, cfg, os);
+    progress.host_id = host_id.clone();
     let req = BackupRequest {
         paths,
         excludes,
@@ -2367,6 +2433,9 @@ fn execute_backup_stages(
             Err(err) => {
                 drop(archive_cleanup);
                 drop(sensitive_cleanup);
+                if let Err(resume_err) = resume_and_record(service_guard, progress) {
+                    progress.warnings.push(format!("[Stage 4] {resume_err}"));
+                }
                 return Err(err);
             }
         }
@@ -2393,15 +2462,16 @@ fn execute_backup_stages(
     drop(archive_cleanup);
     drop(sensitive_cleanup);
 
-    let resume_res = service_guard.resume();
+    let resume_res = resume_and_record(service_guard, progress);
 
     let mount_lost = mount_monitor
         .map(DirectCloudMountMonitor::stop_and_join)
         .unwrap_or(false);
 
     if mount_lost {
+        progress.mount_lost = true;
         if let Err(ref resume_err) = resume_res {
-            progress.warnings.push(format!("{resume_err}"));
+            progress.warnings.push(format!("[Stage 4] {resume_err}"));
         }
         bail!(
             "CloudDrive2 FUSE mount at '{}' disappeared or changed device ID during direct-cloud Stage 4 backup; aborted to protect local disk",
@@ -2413,7 +2483,7 @@ fn execute_backup_stages(
         Ok(outcome) => outcome,
         Err(err) => {
             if let Err(ref resume_err) = resume_res {
-                progress.warnings.push(format!("{resume_err}"));
+                progress.warnings.push(format!("[Stage 4] {resume_err}"));
             }
             return Err(err).context("stage 4 (restic backup) failed");
         }
@@ -2523,18 +2593,19 @@ fn execute_backup_stages(
             );
         }
         progress.partial_backup = true;
-        progress.warnings.push(warning);
+        progress.warnings.push(format!("[Stage 4] {warning}"));
     }
     progress
         .stages_ms
         .insert("stage4_restic_backup".to_string(), t4.elapsed().as_millis());
 
     // Stage 5: Retention Forget/Prune & Subset Check
+    progress.current_stage = Some("stage5_forget_prune_check");
     check_shutdown(shutdown, "stage5_forget_prune_check")?;
     let t5 = Instant::now();
     let skip_prune_for_partial = progress.partial_backup && !skip_prune && cfg.repository.auto_prune;
     if skip_prune_for_partial {
-        let msg = "skipped Stage 5 `restic forget --prune` because Stage 4 completed as a partial backup (exit code 3); retaining existing complete snapshots until a clean backup succeeds".to_string();
+        let msg = "[Stage 5] skipped Stage 5 `restic forget --prune` because Stage 4 completed as a partial backup (exit code 3); retaining existing complete snapshots until a clean backup succeeds".to_string();
         warn!("{msg}");
         progress.warnings.push(msg);
     }
@@ -2615,6 +2686,7 @@ fn execute_backup_stages(
         .map(DirectCloudMountMonitor::stop_and_join)
         .unwrap_or(false);
     if stage5_mount_lost {
+        progress.mount_lost = true;
         bail!(
             "CloudDrive2 FUSE mount at '{}' disappeared or became unresponsive during direct-cloud Stage 5 maintenance; aborted to protect local disk",
             cfg.cloud.mount_root
@@ -2628,6 +2700,7 @@ fn execute_backup_stages(
 
     // Stage 6: CloudDrive2 Safe Incremental Sync (LocalMirror only)
     if cfg.repository.storage_mode == StorageMode::LocalMirror && cfg.cloud.enabled && !skip_sync {
+        progress.current_stage = Some("stage6_cloud_sync");
         check_shutdown(shutdown, "stage6_cloud_sync")?;
         let t6 = Instant::now();
         let mount_root = Path::new(&cfg.cloud.mount_root);
@@ -2887,9 +2960,174 @@ fn is_running_on_battery(runner: &dyn CommandRunner, os: TargetOs) -> bool {
     false
 }
 
+fn dispatch_notify_event(
+    cfg: &Config,
+    event: &NotificationEvent,
+    transport: Option<&dyn HttpTransport>,
+) {
+    match transport {
+        Some(t) => notify::dispatch_best_effort_with_transport(cfg, event, t),
+        None => notify::dispatch_best_effort(cfg, event),
+    }
+}
+
+fn completed_stages_ordered(stages_ms: &BTreeMap<String, u128>) -> Vec<String> {
+    const ORDER: &[&str] = &[
+        "stage1_preflight",
+        "stage2_inventory",
+        "stage3_quiesce",
+        "stage4_restic_backup",
+        "stage5_forget_prune_check",
+        "stage6_cloud_sync",
+    ];
+    let mut out = Vec::new();
+    for s in ORDER {
+        if stages_ms.contains_key(*s) {
+            out.push((*s).to_string());
+        }
+    }
+    for k in stages_ms.keys() {
+        if !ORDER.contains(&k.as_str()) {
+            out.push(k.clone());
+        }
+    }
+    out
+}
+
+fn build_backup_event(
+    cfg: &Config,
+    report: &LastRunReport,
+    host_id: String,
+    duration_secs: u64,
+    mount_lost: bool,
+) -> NotificationEvent {
+    let severity = if report.status == "failure" {
+        if report.services_resumed == Some(false) || mount_lost {
+            NotifySeverity::Critical
+        } else {
+            NotifySeverity::Error
+        }
+    } else if report.status == "skipped-battery"
+        || report.partial_backup
+        || !report.warnings.is_empty()
+    {
+        NotifySeverity::Warning
+    } else {
+        NotifySeverity::Success
+    };
+
+    let local_snapshot_safe = report
+        .snapshot_id
+        .as_ref()
+        .map(|_| cfg.repository.storage_mode == StorageMode::LocalMirror);
+
+    let mut event = NotificationEvent {
+        command: NotifyCommand::Backup,
+        severity,
+        host_id,
+        source_os: report.source_os,
+        storage_mode: report.storage_mode,
+        status_label: report.status.clone(),
+        started_at: report.started_at.clone(),
+        finished_at: report.finished_at.clone(),
+        duration_secs,
+        failed_stage: report.failed_stage.clone(),
+        completed_stages: completed_stages_ordered(&report.stages_ms),
+        snapshot_id: report.snapshot_id.clone(),
+        local_snapshot_safe,
+        services_resumed: report.services_resumed,
+        service_resume_error: report.service_resume_error.clone(),
+        cloud_sync_status: report.cloud_sync_status.clone(),
+        uploaded_files: report.uploaded_files,
+        uploaded_bytes: report.uploaded_bytes,
+        deleted_files: report.deleted_files,
+        error: report.error.clone(),
+        warnings: report.warnings.clone(),
+        check_items: Vec::new(),
+        remediations: Vec::new(),
+        is_test: false,
+    };
+    let mount_root =
+        (!cfg.cloud.mount_root.trim().is_empty()).then_some(cfg.cloud.mount_root.as_str());
+    event.remediations =
+        notify::remediation::generate_remediations(&event, cfg.notify.locale, mount_root);
+    event
+}
+
+fn build_sync_event(
+    cfg: &Config,
+    report: &LastRunReport,
+    host_id: String,
+    duration_secs: u64,
+) -> NotificationEvent {
+    let severity = if report.status == "failure" {
+        NotifySeverity::Error
+    } else if report.partial_backup || !report.warnings.is_empty() {
+        NotifySeverity::Warning
+    } else {
+        NotifySeverity::Success
+    };
+
+    let mut event = NotificationEvent {
+        command: NotifyCommand::Sync,
+        severity,
+        host_id,
+        source_os: report.source_os,
+        storage_mode: report.storage_mode,
+        status_label: report.status.clone(),
+        started_at: report.started_at.clone(),
+        finished_at: report.finished_at.clone(),
+        duration_secs,
+        failed_stage: if report.status == "failure" {
+            Some("stage6_cloud_sync".to_string())
+        } else {
+            None
+        },
+        completed_stages: Vec::new(),
+        snapshot_id: report.snapshot_id.clone(),
+        local_snapshot_safe: report
+            .snapshot_id
+            .as_ref()
+            .map(|_| cfg.repository.storage_mode == StorageMode::LocalMirror),
+        services_resumed: None,
+        service_resume_error: None,
+        cloud_sync_status: report.cloud_sync_status.clone(),
+        uploaded_files: report.uploaded_files,
+        uploaded_bytes: report.uploaded_bytes,
+        deleted_files: report.deleted_files,
+        error: report.error.clone(),
+        warnings: report.warnings.clone(),
+        check_items: Vec::new(),
+        remediations: Vec::new(),
+        is_test: false,
+    };
+    let mount_root =
+        (!cfg.cloud.mount_root.trim().is_empty()).then_some(cfg.cloud.mount_root.as_str());
+    event.remediations =
+        notify::remediation::generate_remediations(&event, cfg.notify.locale, mount_root);
+    event
+}
+
+fn should_notify_for_policy(
+    policy: CommandNotifyPolicy,
+    notify_override: Option<bool>,
+    is_failure: bool,
+) -> bool {
+    let effective = match notify_override {
+        Some(true) => CommandNotifyPolicy::Always,
+        Some(false) => CommandNotifyPolicy::Never,
+        None => policy,
+    };
+    match effective {
+        CommandNotifyPolicy::Never => false,
+        CommandNotifyPolicy::OnFailure => is_failure,
+        CommandNotifyPolicy::Always => true,
+    }
+}
+
 /// Runs the full 6-stage backup pipeline, writes `last-run.json` on both success and failure
-/// (when `!dry_run` and the exclusive lock was acquired), and triggers `on_success_cmd` /
-/// `on_failure_cmd` hooks.
+/// (when `!dry_run` and the exclusive lock was acquired), triggers hooks, and dispatches built-in
+/// notifications.
 pub fn run_backup_with_options(
     runner: &dyn CommandRunner,
     cfg: &Config,
@@ -2898,6 +3136,20 @@ pub fn run_backup_with_options(
     skip_prune: bool,
     dry_run: bool,
 ) -> Result<LastRunReport> {
+    run_backup_with_notify(runner, cfg, os, skip_sync, skip_prune, dry_run, false, None)
+}
+
+pub fn run_backup_with_notify(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+    skip_sync: bool,
+    skip_prune: bool,
+    dry_run: bool,
+    no_notify: bool,
+    transport: Option<&dyn HttpTransport>,
+) -> Result<LastRunReport> {
+    let started_instant = Instant::now();
     let started_at = Utc::now().to_rfc3339();
 
     if cfg.backup.skip_on_battery && !dry_run && is_running_on_battery(runner, os) {
@@ -2905,12 +3157,22 @@ pub fn run_backup_with_options(
             os = %os.as_str(),
             "host is running on battery power and backup.skip_on_battery = true; skipping backup"
         );
-        return Ok(LastRunReport {
+        let will_notify_battery = !no_notify && cfg.notify.enabled && cfg.notify.notify_on_skip_battery;
+        let host_id = if will_notify_battery {
+            resolve_host_id(runner, cfg, os)
+        } else {
+            None
+        };
+        let report = LastRunReport {
             started_at,
             finished_at: Utc::now().to_rfc3339(),
             source_os: os,
             storage_mode: cfg.repository.storage_mode,
             status: "skipped-battery".to_string(),
+            host_id: host_id.clone(),
+            failed_stage: None,
+            services_resumed: None,
+            service_resume_error: None,
             partial_backup: false,
             snapshot_id: None,
             cloud_sync_status: Some("skipped".to_string()),
@@ -2921,7 +3183,18 @@ pub fn run_backup_with_options(
             error: None,
             warnings: Vec::new(),
             stages_ms: BTreeMap::new(),
-        });
+        };
+        if will_notify_battery {
+            let event = build_backup_event(
+                cfg,
+                &report,
+                host_id.unwrap_or_else(|| "unknown-host".to_string()),
+                started_instant.elapsed().as_secs(),
+                false,
+            );
+            dispatch_notify_event(cfg, &event, transport);
+        }
+        return Ok(report);
     }
 
     let _caffeinate_guard = MacOsCaffeinateGuard::acquire(dry_run);
@@ -2940,6 +3213,7 @@ pub fn run_backup_with_options(
     );
 
     let finished_at = Utc::now().to_rfc3339();
+    let duration_secs = started_instant.elapsed().as_secs();
 
     if dry_run && res.is_ok() {
         return Ok(LastRunReport {
@@ -2948,6 +3222,10 @@ pub fn run_backup_with_options(
             source_os: os,
             storage_mode: cfg.repository.storage_mode,
             status: "dry-run".to_string(),
+            host_id: progress.host_id,
+            failed_stage: None,
+            services_resumed: None,
+            service_resume_error: None,
             partial_backup: false,
             snapshot_id: None,
             cloud_sync_status: None,
@@ -2960,6 +3238,17 @@ pub fn run_backup_with_options(
             stages_ms: progress.stages_ms,
         });
     }
+
+    let resolved_host = progress
+        .host_id
+        .clone()
+        .or_else(|| {
+            if !no_notify && cfg.notify.enabled {
+                resolve_host_id(runner, cfg, os)
+            } else {
+                None
+            }
+        });
 
     match res {
         Ok(()) => {
@@ -2974,6 +3263,10 @@ pub fn run_backup_with_options(
                 source_os: os,
                 storage_mode: cfg.repository.storage_mode,
                 status,
+                host_id: resolved_host.clone(),
+                failed_stage: None,
+                services_resumed: progress.services_resumed,
+                service_resume_error: progress.service_resume_error,
                 partial_backup: progress.partial_backup,
                 snapshot_id: progress.snapshot_id,
                 cloud_sync_status: progress.cloud_sync_status,
@@ -3001,6 +3294,16 @@ pub fn run_backup_with_options(
                 false,
                 "backup",
             );
+            if !no_notify {
+                let event = build_backup_event(
+                    cfg,
+                    &report,
+                    resolved_host.unwrap_or_else(|| "unknown-host".to_string()),
+                    duration_secs,
+                    false,
+                );
+                dispatch_notify_event(cfg, &event, transport);
+            }
             Ok(report)
         }
         Err(err) => {
@@ -3010,6 +3313,10 @@ pub fn run_backup_with_options(
                 source_os: os,
                 storage_mode: cfg.repository.storage_mode,
                 status: "failure".to_string(),
+                host_id: resolved_host.clone(),
+                failed_stage: progress.current_stage.map(ToString::to_string),
+                services_resumed: progress.services_resumed,
+                service_resume_error: progress.service_resume_error,
                 partial_backup: progress.partial_backup,
                 snapshot_id: progress.snapshot_id,
                 cloud_sync_status: progress.cloud_sync_status,
@@ -3033,6 +3340,16 @@ pub fn run_backup_with_options(
                     report.status == "failure",
                     "backup",
                 );
+                if !no_notify {
+                    let event = build_backup_event(
+                        cfg,
+                        &report,
+                        resolved_host.unwrap_or_else(|| "unknown-host".to_string()),
+                        duration_secs,
+                        progress.mount_lost,
+                    );
+                    dispatch_notify_event(cfg, &event, transport);
+                }
             }
             Err(err)
         }
@@ -3136,6 +3453,31 @@ pub fn run_sync_with_subset(
     verify_subset: Option<&str>,
     prune_remote: bool,
 ) -> Result<SyncStats> {
+    run_sync_with_notify(
+        runner,
+        cfg,
+        os,
+        dry_run,
+        verify_existing,
+        verify_subset,
+        prune_remote,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_sync_with_notify(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+    dry_run: bool,
+    verify_existing: bool,
+    verify_subset: Option<&str>,
+    prune_remote: bool,
+    no_notify: bool,
+    transport: Option<&dyn HttpTransport>,
+) -> Result<SyncStats> {
     if !cfg.cloud.enabled {
         bail!("cloud sync is disabled (cloud.enabled = false)");
     }
@@ -3152,6 +3494,7 @@ pub fn run_sync_with_subset(
         None => DataSample::All,
     };
 
+    let started_instant = Instant::now();
     let started_at = Utc::now().to_rfc3339();
     let _caffeinate_guard = MacOsCaffeinateGuard::acquire(dry_run);
     let _file_lock = if dry_run {
@@ -3203,6 +3546,10 @@ pub fn run_sync_with_subset(
         )
     })();
 
+    // Release exclusive file lock before executing hooks / network notifications.
+    drop(_file_lock);
+    let duration_secs = started_instant.elapsed().as_secs();
+
     match sync_res {
         Ok(stats) => {
             if !dry_run {
@@ -3224,6 +3571,7 @@ pub fn run_sync_with_subset(
                             } else {
                                 "success".to_string()
                             };
+                            existing.failed_stage = None;
                             existing.cloud_sync_status = Some("success".to_string());
                             existing.synced_at = Some(now.clone());
                             existing.uploaded_files = stats.uploaded_files;
@@ -3241,6 +3589,10 @@ pub fn run_sync_with_subset(
                     source_os: os,
                     storage_mode: cfg.repository.storage_mode,
                     status: "success".to_string(),
+                    host_id: Some(owner_host.clone()),
+                    failed_stage: None,
+                    services_resumed: None,
+                    service_resume_error: None,
                     partial_backup: false,
                     snapshot_id: None,
                     cloud_sync_status: Some("success".to_string()),
@@ -3267,6 +3619,10 @@ pub fn run_sync_with_subset(
                     false,
                     "sync",
                 );
+                if !no_notify {
+                    let event = build_sync_event(cfg, &report, owner_host, duration_secs);
+                    dispatch_notify_event(cfg, &event, transport);
+                }
             }
             Ok(stats)
         }
@@ -3278,6 +3634,10 @@ pub fn run_sync_with_subset(
                     source_os: os,
                     storage_mode: cfg.repository.storage_mode,
                     status: "failure".to_string(),
+                    host_id: Some(owner_host.clone()),
+                    failed_stage: Some("stage6_cloud_sync".to_string()),
+                    services_resumed: None,
+                    service_resume_error: None,
                     partial_backup: false,
                     snapshot_id: None,
                     cloud_sync_status: Some("failure".to_string()),
@@ -3297,10 +3657,19 @@ pub fn run_sync_with_subset(
                     true,
                     "sync",
                 );
+                if !no_notify {
+                    let event = build_sync_event(cfg, &fail_report, owner_host, duration_secs);
+                    dispatch_notify_event(cfg, &event, transport);
+                }
             }
             Err(err)
         }
     }
+}
+
+enum VerifyFailureKind {
+    Operational(anyhow::Error),
+    Critical(anyhow::Error),
 }
 
 /// Runs `restic check` on the active repository and (in `local-mirror` mode with cloud enabled)
@@ -3312,122 +3681,328 @@ pub fn run_verify(
     subset: Option<&str>,
     full_hash: bool,
 ) -> Result<VerifyReport> {
-    if !runner.which("restic") {
-        bail!("restic binary not found in PATH");
-    }
+    run_verify_with_notify(runner, cfg, os, subset, full_hash, None, None)
+}
 
-    let _caffeinate_guard = MacOsCaffeinateGuard::acquire(false);
-    let shutdown = ShutdownFlag::install_signal_handler().unwrap_or_else(|_| ShutdownFlag::new());
-    let (primary, fallback) = lock_paths(cfg, os);
-    let _file_lock = FileLock::acquire(&primary, &fallback)?;
-
-    let direct_cloud_token = if cfg.repository.storage_mode == StorageMode::DirectCloud {
-        Some(verify_cloud_mount_health(
-            runner,
-            os,
-            Path::new(&cfg.cloud.mount_root),
-            Path::new(&cfg.cloud.target_repo),
-            false,
-            cfg.cloud.write_probe,
-            cfg.cloud.io_timeout_secs,
-        )?)
-    } else {
-        None
-    };
-
-    // H8: Only select a `check_tmpdir_base` that is actually writable by the current user
-    // (avoiding EACCES on root-owned `/Volumes` or `/srv`), falling back to `fallback_state_dir()`.
-    let check_tmpdir_base = [
-        Path::new(local_base_path(cfg)).parent().map(Path::to_path_buf),
-        Path::new(&cfg.repository.meta_dir)
-            .parent()
-            .map(Path::to_path_buf),
-        Some(fallback_state_dir()),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| {
-        if p.as_os_str().is_empty() || *p == Path::new("/") {
-            return false;
+pub fn run_verify_with_notify(
+    runner: &dyn CommandRunner,
+    cfg: &Config,
+    os: TargetOs,
+    subset: Option<&str>,
+    full_hash: bool,
+    notify_override: Option<bool>,
+    transport: Option<&dyn HttpTransport>,
+) -> Result<VerifyReport> {
+    let started_instant = Instant::now();
+    let started_at = Utc::now().to_rfc3339();
+    let verify_res: std::result::Result<VerifyReport, VerifyFailureKind> = (|| {
+        if !runner.which("restic") {
+            return Err(VerifyFailureKind::Operational(anyhow::anyhow!(
+                "restic binary not found in PATH"
+            )));
         }
-        if p.is_dir() {
-            dir_is_writable(p)
-        } else if p == &fallback_state_dir() {
-            ensure_safe_state_dir(p).is_ok() && dir_is_writable(p)
+
+        let _caffeinate_guard = MacOsCaffeinateGuard::acquire(false);
+        let shutdown =
+            ShutdownFlag::install_signal_handler().unwrap_or_else(|_| ShutdownFlag::new());
+        let (primary, fallback) = lock_paths(cfg, os);
+        let _file_lock =
+            FileLock::acquire(&primary, &fallback).map_err(VerifyFailureKind::Operational)?;
+
+        let direct_cloud_token = if cfg.repository.storage_mode == StorageMode::DirectCloud {
+            Some(
+                verify_cloud_mount_health(
+                    runner,
+                    os,
+                    Path::new(&cfg.cloud.mount_root),
+                    Path::new(&cfg.cloud.target_repo),
+                    false,
+                    cfg.cloud.write_probe,
+                    cfg.cloud.io_timeout_secs,
+                )
+                .map_err(VerifyFailureKind::Operational)?,
+            )
         } else {
-            false
+            None
+        };
+
+        // H8: Only select a `check_tmpdir_base` that is actually writable by the current user
+        // (avoiding EACCES on root-owned `/Volumes` or `/srv`), falling back to `fallback_state_dir()`.
+        let check_tmpdir_base = [
+            Path::new(local_base_path(cfg)).parent().map(Path::to_path_buf),
+            Path::new(&cfg.repository.meta_dir)
+                .parent()
+                .map(Path::to_path_buf),
+            Some(fallback_state_dir()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            if p.as_os_str().is_empty() || *p == Path::new("/") {
+                return false;
+            }
+            if p.is_dir() {
+                dir_is_writable(p)
+            } else if p == &fallback_state_dir() {
+                ensure_safe_state_dir(p).is_ok() && dir_is_writable(p)
+            } else {
+                false
+            }
+        })
+        .map(|p| p.to_string_lossy().into_owned());
+        let repo = if cfg.repository.storage_mode == StorageMode::DirectCloud {
+            active_restic_repo(runner, cfg)
+                .with_no_lock(true)
+                .with_check_tmpdir_base(check_tmpdir_base)
+        } else {
+            active_restic_repo(runner, cfg).with_check_tmpdir_base(check_tmpdir_base)
+        };
+        let effective_subset = subset.unwrap_or(&cfg.repository.check_read_subset);
+        let verify_monitor = direct_cloud_token.as_ref().map(|token| {
+            DirectCloudMountMonitor::start(token, os, cfg.cloud.io_timeout_secs, &shutdown)
+        });
+        let check_res = repo.check_fresh(effective_subset);
+        let verify_mount_lost = verify_monitor
+            .map(DirectCloudMountMonitor::stop_and_join)
+            .unwrap_or(false);
+        if verify_mount_lost {
+            return Err(VerifyFailureKind::Critical(anyhow::anyhow!(
+                "CloudDrive2 FUSE mount at '{}' disappeared or became unresponsive during direct-cloud verify; aborted",
+                cfg.cloud.mount_root
+            )));
         }
-    })
-    .map(|p| p.to_string_lossy().into_owned());
-    let repo = if cfg.repository.storage_mode == StorageMode::DirectCloud {
-        active_restic_repo(runner, cfg)
-            .with_no_lock(true)
-            .with_check_tmpdir_base(check_tmpdir_base)
-    } else {
-        active_restic_repo(runner, cfg).with_check_tmpdir_base(check_tmpdir_base)
-    };
-    let effective_subset = subset.unwrap_or(&cfg.repository.check_read_subset);
-    let verify_monitor = direct_cloud_token.as_ref().map(|token| {
-        DirectCloudMountMonitor::start(token, os, cfg.cloud.io_timeout_secs, &shutdown)
-    });
-    let check_res = repo.check_fresh(effective_subset);
-    let verify_mount_lost = verify_monitor
-        .map(DirectCloudMountMonitor::stop_and_join)
-        .unwrap_or(false);
-    if verify_mount_lost {
-        bail!(
-            "CloudDrive2 FUSE mount at '{}' disappeared or became unresponsive during direct-cloud verify; aborted",
-            cfg.cloud.mount_root
-        );
+        let restic_check_output = check_res.map_err(VerifyFailureKind::Critical)?;
+
+        let mirror_diff =
+            if cfg.repository.storage_mode == StorageMode::LocalMirror && cfg.cloud.enabled {
+                let mount_root = Path::new(&cfg.cloud.mount_root);
+                let target_repo = Path::new(&cfg.cloud.target_repo);
+                let mount_token = verify_cloud_mount_health(
+                    runner,
+                    os,
+                    mount_root,
+                    target_repo,
+                    false,
+                    cfg.cloud.write_probe,
+                    cfg.cloud.io_timeout_secs,
+                )
+                .map_err(VerifyFailureKind::Operational)?;
+                let expected_dev = mount_dev_id(&mount_token);
+                let mount_check =
+                    make_throttled_mount_check(mount_token, os, cfg.cloud.io_timeout_secs);
+                let data_sample = if full_hash {
+                    DataSample::All
+                } else {
+                    parse_data_sample(effective_subset)
+                };
+                let effective_verify_mode = if full_hash {
+                    VerifyMode::Sha256
+                } else {
+                    cfg.cloud.verify_mode
+                };
+                Some(
+                    verify_remote_mirror_with_mount_dev(
+                        Path::new(&cfg.repository.local_repo),
+                        target_repo,
+                        effective_verify_mode,
+                        data_sample,
+                        cfg.cloud.io_timeout_secs,
+                        Some(&mount_check),
+                        expected_dev,
+                        cfg.cloud.max_retries,
+                        cfg.cloud.retry_base_delay_secs,
+                        interruptible_sleep,
+                    )
+                    .map_err(VerifyFailureKind::Operational)?,
+                )
+            } else {
+                None
+            };
+
+        Ok(VerifyReport {
+            restic_check_output,
+            mirror_diff,
+        })
+    })();
+
+    let finished_at = Utc::now().to_rfc3339();
+    let duration_secs = started_instant.elapsed().as_secs();
+    let mount_root =
+        (!cfg.cloud.mount_root.trim().is_empty()).then_some(cfg.cloud.mount_root.as_str());
+
+    match verify_res {
+        Ok(report) => {
+            let mut check_items = vec![NotifyCheckItem {
+                name: "restic_check".to_string(),
+                ok: true,
+                detail: "Restic repository check passed".to_string(),
+            }];
+            let mut is_failure = false;
+            let mut severity = NotifySeverity::Success;
+
+            if let Some(ref diff) = report.mirror_diff {
+                if !diff.hash_mismatched.is_empty() {
+                    is_failure = true;
+                    severity = NotifySeverity::Critical;
+                    check_items.push(NotifyCheckItem {
+                        name: "hash_mismatched".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "{} file(s): {}",
+                            diff.hash_mismatched.len(),
+                            diff.hash_mismatched.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                    });
+                }
+                if !diff.missing_on_remote.is_empty() {
+                    is_failure = true;
+                    if severity < NotifySeverity::Error {
+                        severity = NotifySeverity::Error;
+                    }
+                    check_items.push(NotifyCheckItem {
+                        name: "missing_on_remote".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "{} file(s): {}",
+                            diff.missing_on_remote.len(),
+                            diff.missing_on_remote.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                    });
+                }
+                if !diff.size_mismatched.is_empty() {
+                    is_failure = true;
+                    if severity < NotifySeverity::Error {
+                        severity = NotifySeverity::Error;
+                    }
+                    check_items.push(NotifyCheckItem {
+                        name: "size_mismatched".to_string(),
+                        ok: false,
+                        detail: format!(
+                            "{} file(s): {}",
+                            diff.size_mismatched.len(),
+                            diff.size_mismatched.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                        ),
+                    });
+                }
+                if !diff.extra_on_remote.is_empty() {
+                    if !cfg.cloud.defer_delete {
+                        is_failure = true;
+                        if severity < NotifySeverity::Error {
+                            severity = NotifySeverity::Error;
+                        }
+                        check_items.push(NotifyCheckItem {
+                            name: "extra_on_remote".to_string(),
+                            ok: false,
+                            detail: format!("{} stale remote file(s)", diff.extra_on_remote.len()),
+                        });
+                    } else {
+                        check_items.push(NotifyCheckItem {
+                            name: "extra_on_remote".to_string(),
+                            ok: true,
+                            detail: format!(
+                                "{} deferred stale remote file(s) (defer_delete = true; run 'alpine-vault sync --prune-remote' when ready)",
+                                diff.extra_on_remote.len()
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, is_failure)
+                && cfg.notify.enabled
+            {
+                let host_id =
+                    resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
+                let mut event = NotificationEvent {
+                    command: NotifyCommand::Verify,
+                    severity,
+                    host_id,
+                    source_os: os,
+                    storage_mode: cfg.repository.storage_mode,
+                    status_label: if is_failure {
+                        "failure".to_string()
+                    } else {
+                        "success".to_string()
+                    },
+                    started_at,
+                    finished_at,
+                    duration_secs,
+                    failed_stage: None,
+                    completed_stages: Vec::new(),
+                    snapshot_id: None,
+                    local_snapshot_safe: None,
+                    services_resumed: None,
+                    service_resume_error: None,
+                    cloud_sync_status: None,
+                    uploaded_files: 0,
+                    uploaded_bytes: 0,
+                    deleted_files: 0,
+                    error: if is_failure {
+                        Some("Cloud mirror verification detected discrepancies".to_string())
+                    } else {
+                        None
+                    },
+                    warnings: Vec::new(),
+                    check_items,
+                    remediations: Vec::new(),
+                    is_test: false,
+                };
+                event.remediations = notify::remediation::generate_remediations(
+                    &event,
+                    cfg.notify.locale,
+                    mount_root,
+                );
+                dispatch_notify_event(cfg, &event, transport);
+            }
+
+            Ok(report)
+        }
+        Err(kind) => {
+            let (severity, err) = match kind {
+                VerifyFailureKind::Critical(e) => (NotifySeverity::Critical, e),
+                VerifyFailureKind::Operational(e) => (NotifySeverity::Error, e),
+            };
+            if should_notify_for_policy(cfg.notify.notify_on_verify, notify_override, true)
+                && cfg.notify.enabled
+            {
+                let host_id =
+                    resolve_host_id(runner, cfg, os).unwrap_or_else(|| "unknown-host".to_string());
+                let mut event = NotificationEvent {
+                    command: NotifyCommand::Verify,
+                    severity,
+                    host_id,
+                    source_os: os,
+                    storage_mode: cfg.repository.storage_mode,
+                    status_label: "failure".to_string(),
+                    started_at,
+                    finished_at,
+                    duration_secs,
+                    failed_stage: None,
+                    completed_stages: Vec::new(),
+                    snapshot_id: None,
+                    local_snapshot_safe: None,
+                    services_resumed: None,
+                    service_resume_error: None,
+                    cloud_sync_status: None,
+                    uploaded_files: 0,
+                    uploaded_bytes: 0,
+                    deleted_files: 0,
+                    error: Some(format!("{err:#}")),
+                    warnings: Vec::new(),
+                    check_items: Vec::new(),
+                    remediations: Vec::new(),
+                    is_test: false,
+                };
+                event.remediations = notify::remediation::generate_remediations(
+                    &event,
+                    cfg.notify.locale,
+                    mount_root,
+                );
+                dispatch_notify_event(cfg, &event, transport);
+            }
+            Err(err)
+        }
     }
-    let restic_check_output = check_res?;
-
-    let mirror_diff = if cfg.repository.storage_mode == StorageMode::LocalMirror && cfg.cloud.enabled
-    {
-        let mount_root = Path::new(&cfg.cloud.mount_root);
-        let target_repo = Path::new(&cfg.cloud.target_repo);
-        let mount_token = verify_cloud_mount_health(
-            runner,
-            os,
-            mount_root,
-            target_repo,
-            false,
-            cfg.cloud.write_probe,
-            cfg.cloud.io_timeout_secs,
-        )?;
-        let expected_dev = mount_dev_id(&mount_token);
-        let mount_check =
-            make_throttled_mount_check(mount_token, os, cfg.cloud.io_timeout_secs);
-        let data_sample = if full_hash {
-            DataSample::All
-        } else {
-            parse_data_sample(effective_subset)
-        };
-        let effective_verify_mode = if full_hash {
-            VerifyMode::Sha256
-        } else {
-            cfg.cloud.verify_mode
-        };
-        Some(verify_remote_mirror_with_mount_dev(
-            Path::new(&cfg.repository.local_repo),
-            target_repo,
-            effective_verify_mode,
-            data_sample,
-            cfg.cloud.io_timeout_secs,
-            Some(&mount_check),
-            expected_dev,
-            cfg.cloud.max_retries,
-            cfg.cloud.retry_base_delay_secs,
-            interruptible_sleep,
-        )?)
-    } else {
-        None
-    };
-
-    Ok(VerifyReport {
-        restic_check_output,
-        mirror_diff,
-    })
 }
 
 /// Lists snapshots stored in either the active repository (`cloud == false`) or the remote
@@ -4682,6 +5257,10 @@ mod tests {
             source_os: TargetOs::Other,
             storage_mode: StorageMode::LocalMirror,
             status: "failure".into(),
+            host_id: None,
+            failed_stage: Some("stage5_forget_prune_check".into()),
+            services_resumed: None,
+            service_resume_error: None,
             partial_backup: false,
             snapshot_id: Some("snap_s5".into()),
             cloud_sync_status: None,
@@ -6293,5 +6872,338 @@ enabled = false
             run_backup_with_options(&mock_empty_err, &cfg, TargetOs::Other, true, true, false)
                 .expect_err("exit-3 partial backup without structured error_paths must fail");
         assert!(err_unparsed.to_string().contains("without reporting any structured error paths"));
+    }
+
+    fn enable_webhook_notify(cfg: &mut Config, min_level: crate::config::NotifyLevel) {
+        cfg.notify.enabled = true;
+        cfg.notify.max_retries = 0;
+        cfg.notify.min_level = crate::config::NotifyLevel::All;
+        cfg.notify.webhook.push(crate::config::WebhookChannelConfig {
+            name: "test-wh".to_string(),
+            enabled: true,
+            min_level: Some(min_level),
+            url: "https://example.com/hook".to_string(),
+            method: crate::config::WebhookMethod::Post,
+            headers: BTreeMap::new(),
+        });
+    }
+
+    #[test]
+    fn test_last_run_report_deserializes_legacy_json_without_new_fields() {
+        let legacy = r#"{
+            "started_at": "2026-12-24T03:00:00Z",
+            "finished_at": "2026-12-24T03:01:00Z",
+            "source_os": "alpine",
+            "storage_mode": "local-mirror",
+            "status": "success",
+            "snapshot_id": "abc12345",
+            "uploaded_files": 2,
+            "uploaded_bytes": 1024,
+            "deleted_files": 0,
+            "error": null,
+            "stages_ms": {}
+        }"#;
+        let report: LastRunReport = serde_json::from_str(legacy).expect("legacy json must parse");
+        assert_eq!(report.status, "success");
+        assert!(report.host_id.is_none());
+        assert!(report.failed_stage.is_none());
+        assert!(report.services_resumed.is_none());
+        assert!(report.service_resume_error.is_none());
+    }
+
+    #[test]
+    fn test_backup_notifies_stage6_failure_with_local_snapshot_safe_and_services_resumed() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.quiesce.stop_docker_containers = vec!["db".to_string()];
+        cfg.repository.host_id = "alpine-nas".to_string();
+        // Point cloud mount_root at a nonexistent dir so Stage 6 mount probe fails
+        cfg.cloud.enabled = true;
+        cfg.cloud.mount_root = tmp.path().join("missing-mount").to_string_lossy().to_string();
+        cfg.cloud.target_repo = tmp.path().join("missing-mount/repo").to_string_lossy().to_string();
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.allow_bin("docker");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response("docker info --format {{.DockerRootDir}}", CommandOutput::ok("/var/lib/docker\n"));
+        mock.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+        mock.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock.push_response("docker volume ls --format {{json .}}", CommandOutput::ok(""));
+        mock.push_response("docker inspect -f {{.State.Running}} db", CommandOutput::ok("true\n"));
+        mock.push_response("docker", CommandOutput::ok("stopped\n"));
+        mock.push_response(
+            "restic",
+            CommandOutput::ok(r#"{"message_type":"summary","snapshot_id":"snap6666","total_files_processed":10}"#),
+        );
+        mock.push_response("docker", CommandOutput::ok("started\n"));
+        mock.push_response("restic", CommandOutput::ok("pruned\n"));
+        mock.push_response("restic", CommandOutput::ok("checked\n"));
+
+        let transport = crate::notify::test_support::MockTransport::ok_json("ok");
+        let err = run_backup_with_notify(&mock, &cfg, TargetOs::Other, false, false, false, false, Some(&transport))
+            .expect_err("Stage 6 must fail when mount is missing");
+        let _ = err;
+
+        let saved: LastRunReport = serde_json::from_str(&fs::read_to_string(last_run_path(&cfg)).unwrap()).unwrap();
+        assert_eq!(saved.failed_stage.as_deref(), Some("stage6_cloud_sync"));
+        assert_eq!(saved.services_resumed, Some(true));
+        assert_eq!(saved.snapshot_id.as_deref(), Some("snap6666"));
+
+        let reqs = transport.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(payload["event"]["severity"], "error");
+        assert_eq!(payload["event"]["failed_stage"], "stage6_cloud_sync");
+        assert_eq!(payload["event"]["local_snapshot_safe"], true);
+        assert_eq!(payload["event"]["services_resumed"], true);
+        assert!(payload["summary_text"].as_str().unwrap().contains("alpine-vault sync"));
+    }
+
+    #[test]
+    fn test_backup_notifies_critical_when_service_resume_fails() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.db_dumps.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.quiesce.stop_docker_containers = vec!["db".to_string()];
+        cfg.repository.host_id = "alpine-nas".to_string();
+        cfg.cloud.enabled = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.allow_bin("docker");
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::ok("Server Version: 27.0\n"));
+        mock.push_response("docker info --format {{.DockerRootDir}}", CommandOutput::ok("/var/lib/docker\n"));
+        mock.push_response("docker network ls --format {{json .}}", CommandOutput::ok(""));
+        mock.push_response("docker ps -aq", CommandOutput::ok(""));
+        mock.push_response("docker volume ls --format {{json .}}", CommandOutput::ok(""));
+        mock.push_response("docker inspect -f {{.State.Running}} db", CommandOutput::ok("true\n"));
+        mock.push_response("docker", CommandOutput::ok("stopped\n"));
+        mock.push_response(
+            "restic",
+            CommandOutput::ok(r#"{"message_type":"summary","snapshot_id":"snap7777","total_files_processed":10}"#),
+        );
+        // docker start db fails -> ServiceGuard::resume() returns Err
+        mock.push_response("docker", CommandOutput::err(1, "cannot start db"));
+
+        let transport = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_backup_with_notify(&mock, &cfg, TargetOs::Other, true, true, false, false, Some(&transport))
+            .expect_err("service resume failure must fail backup");
+
+        let saved: LastRunReport = serde_json::from_str(&fs::read_to_string(last_run_path(&cfg)).unwrap()).unwrap();
+        assert_eq!(saved.services_resumed, Some(false));
+
+        let reqs = transport.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(payload["event"]["severity"], "critical");
+        assert!(payload["event"]["remediations"][0].as_str().unwrap().contains("alpine-vault recover-services"));
+    }
+
+    #[test]
+    fn test_backup_notifies_warning_on_clean_exit_with_stage_warnings_and_skips_when_no_notify() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.db_dumps.clear();
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Auto;
+        cfg.cloud.enabled = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let setup_mock = || {
+            let m = MockRunner::new();
+            m.allow_bin("restic");
+            m.allow_bin("docker");
+            m.push_response("hostname", CommandOutput::ok("mac-host\n"));
+            m.push_response("restic cat config", CommandOutput::ok("{}\n"));
+            // docker in PATH but unreachable -> Stage 2 warning
+            m.push_response("docker info", CommandOutput::err(1, "daemon down"));
+            m.push_response(
+                "restic",
+                CommandOutput::ok(r#"{"message_type":"summary","snapshot_id":"snap8888","total_files_processed":5}"#),
+            );
+            m
+        };
+
+        let t1 = crate::notify::test_support::MockTransport::ok_json("ok");
+        let rep = run_backup_with_notify(&setup_mock(), &cfg, TargetOs::Other, true, true, false, false, Some(&t1))
+            .expect("backup should succeed with warning");
+        assert_eq!(rep.status, "success");
+        assert!(!rep.warnings.is_empty());
+        assert!(rep.warnings[0].starts_with("[Stage 2]"), "warning: {}", rep.warnings[0]);
+        let reqs = t1.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(payload["event"]["severity"], "warning");
+
+        // no_notify = true sends 0 requests
+        let t2 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_backup_with_notify(&setup_mock(), &cfg, TargetOs::Other, true, true, false, true, Some(&t2))
+            .expect("backup with no_notify should succeed");
+        assert!(t2.recorded_requests().is_empty());
+    }
+
+    #[test]
+    fn test_backup_notification_failure_does_not_fail_backup() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.quiesce.db_dumps.clear();
+        cfg.quiesce.stop_docker_containers.clear();
+        cfg.backup.export_docker_volumes = ExportVolumesMode::Never;
+        cfg.cloud.enabled = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let mock = MockRunner::new();
+        mock.allow_bin("restic");
+        mock.push_response("hostname", CommandOutput::ok("alpine-nas\n"));
+        mock.push_response("restic cat config", CommandOutput::ok("{}\n"));
+        mock.push_response("docker info", CommandOutput::err(1, "no docker"));
+        mock.push_response(
+            "restic",
+            CommandOutput::ok(r#"{"message_type":"summary","snapshot_id":"snap9999","total_files_processed":5}"#),
+        );
+
+        let failing_transport = crate::notify::test_support::MockTransport::failing(
+            crate::notify::TransportError::Network("network unreachable".to_string()),
+        );
+        let report = run_backup_with_notify(&mock, &cfg, TargetOs::Other, true, true, false, false, Some(&failing_transport))
+            .expect("notification error must never fail backup");
+        assert_eq!(report.status, "success");
+        assert_eq!(failing_transport.recorded_requests().len(), 1);
+    }
+
+    #[test]
+    fn test_sync_notifies_on_success_and_failure() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.repository.host_id = "alpine-nas".to_string();
+        cfg.cloud.enabled = true;
+        cfg.cloud.write_probe = false;
+        enable_webhook_notify(&mut cfg, crate::config::NotifyLevel::All);
+
+        let mock = MockRunner::new();
+
+        // 1. Success sync
+        let t_ok = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_sync_with_notify(&mock, &cfg, TargetOs::Other, false, false, None, false, false, Some(&t_ok))
+            .expect("sync should succeed");
+        assert_eq!(t_ok.recorded_requests().len(), 1);
+        let p_ok: serde_json::Value = serde_json::from_str(&t_ok.recorded_requests()[0].body).unwrap();
+        assert_eq!(p_ok["event"]["command"], "sync");
+        assert_eq!(p_ok["event"]["severity"], "success");
+
+        // 2. no_notify suppresses
+        let t_mute = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_sync_with_notify(&mock, &cfg, TargetOs::Other, false, false, None, false, true, Some(&t_mute))
+            .expect("sync with no_notify should succeed");
+        assert!(t_mute.recorded_requests().is_empty());
+
+        // 3. Failure sync notifies Error
+        cfg.cloud.mount_root = tmp.path().join("missing-mount").to_string_lossy().to_string();
+        cfg.cloud.target_repo = tmp.path().join("missing-mount/repo").to_string_lossy().to_string();
+        let t_fail = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_sync_with_notify(&mock, &cfg, TargetOs::Other, false, false, None, false, false, Some(&t_fail))
+            .expect_err("sync should fail");
+        assert_eq!(t_fail.recorded_requests().len(), 1);
+        let p_fail: serde_json::Value = serde_json::from_str(&t_fail.recorded_requests()[0].body).unwrap();
+        assert_eq!(p_fail["event"]["severity"], "error");
+    }
+
+    #[test]
+    fn test_verify_notify_policy_defer_delete_and_critical_classification() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = build_local_mirror_config(&tmp);
+        cfg.cloud.enabled = true;
+        cfg.cloud.write_probe = false;
+        cfg.cloud.defer_delete = true;
+        cfg.notify.enabled = true;
+        cfg.notify.max_retries = 0;
+        cfg.notify.webhook.push(crate::config::WebhookChannelConfig {
+            name: "all-wh".to_string(),
+            enabled: true,
+            min_level: Some(crate::config::NotifyLevel::All),
+            url: "https://example.com/all".to_string(),
+            method: crate::config::WebhookMethod::Post,
+            headers: BTreeMap::new(),
+        });
+        cfg.notify.webhook.push(crate::config::WebhookChannelConfig {
+            name: "crit-wh".to_string(),
+            enabled: true,
+            min_level: Some(crate::config::NotifyLevel::Critical),
+            url: "https://example.com/crit".to_string(),
+            method: crate::config::WebhookMethod::Post,
+            headers: BTreeMap::new(),
+        });
+
+        // First sync local -> remote cleanly, then add an extra stale file on remote
+        let setup_mock = MockRunner::new();
+        setup_mock.push_response("hostname", CommandOutput::ok("alpine-nas\n"));
+        run_sync_with_notify(&setup_mock, &cfg, TargetOs::Other, false, false, None, false, true, None).unwrap();
+        write_repo_file(Path::new(&cfg.cloud.target_repo), "data/00/stale_extra_pack", b"stale");
+
+        let make_verify_mock = || {
+            let m = MockRunner::new();
+            m.allow_bin("restic");
+            m.push_response("hostname", CommandOutput::ok("alpine-nas\n"));
+            m.push_response("restic check --read-data-subset=5%", CommandOutput::ok("no errors\n"));
+            m
+        };
+
+        // 1. defer_delete = true + extra_on_remote only + default OnFailure -> 0 notifications
+        let t1 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_verify_with_notify(&make_verify_mock(), &cfg, TargetOs::Other, None, false, None, Some(&t1))
+            .expect("verify should succeed");
+        assert!(t1.recorded_requests().is_empty(), "defer_delete=true extra-only must stay silent under on_failure");
+
+        // 1b. notify_override = Some(true) (--notify) -> sends Success ONLY to all-wh, NOT crit-wh
+        let t1b = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_verify_with_notify(&make_verify_mock(), &cfg, TargetOs::Other, None, false, Some(true), Some(&t1b))
+            .expect("verify --notify should succeed");
+        let reqs_1b = t1b.recorded_requests();
+        assert_eq!(reqs_1b.len(), 1, "Success must not leak into Critical-only channel");
+        assert_eq!(reqs_1b[0].url, "https://example.com/all");
+        let p1b: serde_json::Value = serde_json::from_str(&reqs_1b[0].body).unwrap();
+        assert_eq!(p1b["event"]["severity"], "success");
+        assert!(p1b["summary_text"].as_str().unwrap().contains("sync --prune-remote"));
+
+        // 2. defer_delete = false + extra_on_remote only + OnFailure -> Error sent to all-wh (not crit-wh)
+        cfg.cloud.defer_delete = false;
+        let t2 = crate::notify::test_support::MockTransport::ok_json("ok");
+        run_verify_with_notify(&make_verify_mock(), &cfg, TargetOs::Other, None, false, None, Some(&t2))
+            .expect("verify returns report with extra_on_remote");
+        let reqs_2 = t2.recorded_requests();
+        assert_eq!(reqs_2.len(), 1);
+        let p2: serde_json::Value = serde_json::from_str(&reqs_2[0].body).unwrap();
+        assert_eq!(p2["event"]["severity"], "error");
+
+        // 3. restic check failure -> Critical sent to BOTH all-wh and crit-wh
+        let m_bad = MockRunner::new();
+        m_bad.allow_bin("restic");
+        m_bad.push_response("hostname", CommandOutput::ok("alpine-nas\n"));
+        m_bad.push_response("restic check --read-data-subset=5%", CommandOutput::err(1, "pack corrupted"));
+        let t3 = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_verify_with_notify(&m_bad, &cfg, TargetOs::Other, None, false, None, Some(&t3))
+            .expect_err("restic check failure must return Err");
+        assert_eq!(t3.recorded_requests().len(), 2, "Critical must hit both all-wh and crit-wh");
+        let p3: serde_json::Value = serde_json::from_str(&t3.recorded_requests()[0].body).unwrap();
+        assert_eq!(p3["event"]["severity"], "critical");
+
+        // 4. Pre-check failure (restic missing) -> Error (NOT Critical)
+        let m_missing = MockRunner::new();
+        m_missing.allow_bin("unrelated-bin");
+        m_missing.push_response("hostname", CommandOutput::ok("alpine-nas\n"));
+        let t4 = crate::notify::test_support::MockTransport::ok_json("ok");
+        let _ = run_verify_with_notify(&m_missing, &cfg, TargetOs::Other, None, false, None, Some(&t4))
+            .expect_err("missing restic must return Err");
+        assert_eq!(t4.recorded_requests().len(), 1, "Pre-check Error must only hit all-wh, not crit-wh");
+        let p4: serde_json::Value = serde_json::from_str(&t4.recorded_requests()[0].body).unwrap();
+        assert_eq!(p4["event"]["severity"], "error");
     }
 }
