@@ -1,7 +1,10 @@
+pub mod dingtalk;
 pub mod feishu;
 pub mod format;
 pub mod remediation;
 pub mod telegram;
+pub mod webhook;
+pub mod wecom;
 
 use serde::{Deserialize, Serialize};
 
