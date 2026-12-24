@@ -85,3 +85,46 @@ on_success_cmd = ""
 on_warning_cmd = ""                       # Optional hook for partial_success backups (defaults to on_success_cmd when empty)
 on_failure_cmd = ""
 timeout_secs = 60                         # Timeout for notification hooks (seconds, >= 5)
+
+# Optional built-in notification system (Telegram, Feishu, WeCom, DingTalk, Generic Webhook).
+# Keep this config file mode 0600 whenever notification channels are configured.
+[notify]
+enabled = false
+min_level = "all"                         # "all" | "warning" | "error" | "critical"
+locale = "zh"                             # "zh" | "en"
+timeout_secs = 15                         # 3..=120
+max_retries = 2                           # 0..=5
+retry_base_delay_secs = 2                 # 1..=30
+proxy = ""                                # Optional global HTTP/SOCKS5 proxy (http:// or socks5://)
+notify_on_skip_battery = false
+notify_on_verify = "on_failure"           # "never" | "on_failure" | "always"
+notify_on_doctor = "on_failure"           # "never" | "on_failure" | "always"
+
+# [[notify.telegram]]
+# name = "ops-tg"
+# bot_token = "123456789:AA..."
+# chat_id = "-1001234567890"
+# api_base_url = "https://api.telegram.org"
+
+# [[notify.feishu]]
+# name = "ops-feishu"
+# webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.wecom]]
+# name = "ops-wecom"
+# webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx"
+# mention_all_on_error = false
+
+# [[notify.dingtalk]]
+# name = "ops-dingtalk"
+# webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=xxxx"
+# secret = ""
+# mention_all_on_error = false
+
+# [[notify.webhook]]
+# name = "custom-webhook"
+# url = "https://example.com/hooks/alpine-vault"
+# method = "POST"
+# headers = { Authorization = "Bearer xxx" }

@@ -5,6 +5,7 @@ pub mod config;
 pub mod doctor;
 pub mod inventory;
 pub mod lock;
+pub mod notify;
 pub mod platform;
 pub mod quiesce;
 pub mod repo;

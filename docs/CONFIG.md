@@ -11,7 +11,7 @@
 - **路径隔离原则**：`local_repo`、`meta_dir`、`cache_dir`、`password_file`、`state_file` 之间不得互相包含或重叠，且均不得位于 `cloud.mount_root`（FUSE 网盘挂载目录）或系统虚拟文件系统（`/proc`、`/sys`、`/dev`、`/run`）之下；`cloud.target_repo` 必须严格位于 `cloud.mount_root` 的子目录内。
 - **Unix 文件与目录权限**：
   - `repository.password_file` 必须为常规文件、非空，且权限须收紧为 `0600`（root 运行时须由 root 拥有）；
-  - 配置文件本身不可被组/其他用户写入，若配置了 `[[quiesce.db_dumps]]` 或 `[hooks]`，同样强制要求权限 `0600`（不可被组/其他用户读取）；
+  - 配置文件本身不可被组/其他用户写入，若配置了 `[[quiesce.db_dumps]]`、`[hooks]` 或任意 `[notify]` 通知渠道，同样强制要求权限 `0600`（不可被组/其他用户读取）；
   - 配置文件与密钥文件的所有祖先目录均不可被组/其他用户写入（无 sticky bit 时报错），且须由当前有效 UID 或 root 拥有。
 
 ---
@@ -119,7 +119,72 @@
 
 ---
 
-## 六、典型场景配置要点速查
+## 六、`[notify]` — 内置多渠道消息通知系统
+
+`alpine-vault` 内置纯 Rust 零外部依赖的消息通知系统（无需宿主机安装 `curl` 或 CA 包），覆盖 `backup`、`sync`、`verify` 与 `doctor` 四个命令，支持并发推送至 **Telegram、飞书、企业微信、钉钉** 与 **通用 Webhook**，并自动携带阶段定位、本地快照状态、静默服务恢复状态、过程告警与可执行补救命令。通知失败仅记警告日志，**绝不影响主流程退出码或阻塞服务恢复**。
+
+> **安全要求**：一旦配置文件中填写了任意 `[[notify.*]]` 渠道（即使 `enabled = false`），Unix 下 `config check` 会强制要求配置文件权限为 `0600`（避免 Bot Token / Webhook 密钥泄露）。
+
+### 6.1 全局参数（`[notify]`）
+
+| 参数 | 默认值 / 可选值 | 含义 |
+|---|---|---|
+| `enabled` | `false` | 通知系统总开关。 |
+| `min_level` | `"all"`<br>(`"all"` \| `"warning"` \| `"error"` \| `"critical"`) | 全局默认最低推送严重度，可被单渠道 `min_level` 覆盖。事件严重度：`success` < `warning`（部分成功/含过程告警/电池跳过）< `error`（失败中断）< `critical`（静默服务未能拉起 / FUSE 断连中止 / `verify` 哈希损坏或 `restic check` 失败 / `doctor` 遗留停服或远端仓库身份冲突）。 |
+| `locale` | `"zh"`（`"zh"` \| `"en"`） | 通知正文及补救建议语言。 |
+| `timeout_secs` | `15`（`3..=120`） | 单次 HTTP 请求超时秒数（收到终止信号时自动收敛至 `<= 10` 秒）。 |
+| `max_retries` | `2`（`0..=5`） | 针对网络超时 / HTTP 429 / 5xx 的最大重试次数（平台业务错误码或 4xx 不重试；终止信号期间关闭重试）。 |
+| `retry_base_delay_secs` | `2`（`1..=30`） | 指数退避重试基础间隔（秒）。 |
+| `proxy` | `""` | 可选全局代理（支持 `http://`、`socks5://`、`socks4://`、`socks4a://`、`socks://`）。 |
+| `notify_on_skip_battery` | `false` | 因电池供电跳过备份时是否发送 `warning` 通知。 |
+| `notify_on_verify` | `"on_failure"`<br>(`"never"` \| `"on_failure"` \| `"always"`) | `alpine-vault verify` 通知策略（命令行可用 `--notify` / `--no-notify` 临时覆盖；`defer_delete = true` 下仅存在 `extra_on_remote` 视为 `success` 不在 `on_failure` 刷屏）。 |
+| `notify_on_doctor` | `"on_failure"`<br>(`"never"` \| `"on_failure"` \| `"always"`) | `alpine-vault doctor` 通知策略（命令行可用 `--notify` / `--no-notify` 临时覆盖）。 |
+
+### 6.2 渠道配置数组
+
+所有渠道均支持可选 `name`（用于日志与 `notify test --channel <name>`，全局唯一、大小写不敏感）、`enabled`（默认 `true`）和 `min_level`（覆盖全局 `min_level`）：
+
+- **`[[notify.telegram]]`**：`bot_token`、`chat_id`（必填）、`message_thread_id`（可选，超群 Topic ID）、`api_base_url`（默认 `"https://api.telegram.org"`，支持自建反代）、`proxy`（可选，覆盖全局 `proxy`）、`disable_notification`（默认 `false`，仅对 `success`/`warning` 生效，`error`/`critical` 始终响铃）。
+- **`[[notify.feishu]]`**：`webhook_url`（必填）、`secret`（可选，自动计算 HMAC-SHA256 签名）、`mention_all_on_error`（默认 `false`，`error`/`critical` 时在卡片中 `@所有人`）。使用交互式卡片按严重度自动着色（绿/橙/红/紫红）。
+- **`[[notify.wecom]]`**：`webhook_url`（必填）、`mention_all_on_error`（默认 `false`；开启时在 `error`/`critical` 主 Markdown 消息之后追加一条 `@all` 文本强提醒）。
+- **`[[notify.dingtalk]]`**：`webhook_url`（必填）、`secret`（可选，自动拼接毫秒级 `timestamp` 与 URL 编码后的 HMAC-SHA256 `sign`）、`mention_all_on_error`（默认 `false`，`error`/`critical` 时置 `at.isAtAll = true`）。
+- **`[[notify.webhook]]`**：`url`（必填）、`method`（`"POST"` 默认或 `"PUT"`）、`headers`（可选自定义 Header 键值表，不可覆盖 `Content-Type`）。发送 `schema_version = 1` 的结构化 JSON（含 `title`、`summary_text` 与完整 `event` 字段），可灵活对接 Slack、ntfy、PushDeer 或自建 WhatsApp 桥接。
+
+### 6.3 分级路由配置示例与连通性测试
+
+```toml
+[notify]
+enabled = true
+min_level = "all"
+locale = "zh"
+
+# 日常成功与告警发飞书卡片
+[[notify.feishu]]
+name = "daily-feishu"
+min_level = "all"
+webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+secret = "your-feishu-secret"
+mention_all_on_error = true
+
+# 仅在失败或严重故障时同时轰炸 Telegram
+[[notify.telegram]]
+name = "alert-tg"
+min_level = "error"
+bot_token = "123456789:AA..."
+chat_id = "-1001234567890"
+proxy = "http://127.0.0.1:7890"
+```
+
+配置完成后可用以下命令一键测试连通性与告警排版：
+
+```sh
+alpine-vault notify test
+alpine-vault notify test --channel daily-feishu --level critical
+```
+
+---
+
+## 七、典型场景配置要点速查
 
 1. **Alpine 物理机全盘灾备（兼顾未来迁 macOS）**
    - `backup.mode = "full-system"`、`export_docker_volumes = "always"`、`repository.storage_mode = "local-mirror"`、`repository.host_id = "alpine-nas"`、`cloud.verify_mode = "size"`、`cloud.defer_delete = true`；数据库配 `[[quiesce.db_dumps]]`（`when = "before_stop"`）。

@@ -3,12 +3,13 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::backup::{self, LastRunReport, VerifyReport};
 use crate::cloud_sync::SyncStats;
 use crate::config::{self, Config};
 use crate::doctor::{self, DoctorCheck};
+use crate::notify::{self, ChannelOutcome, NotifySeverity};
 use crate::platform::TargetOs;
 use crate::repo::{ResticRuntimeTuning, SnapshotInfo};
 use crate::restore_alpine::{self, AlpineRestoreOptions, AlpineRestoreSummary};
@@ -138,6 +139,10 @@ pub enum Commands {
         /// Run pre-flight checks and log backup plan without modifying data or stopping services
         #[arg(long)]
         dry_run: bool,
+
+        /// Suppress built-in notifications for this run
+        #[arg(long)]
+        no_notify: bool,
     },
 
     /// Manually sync local Restic repository to CloudDrive2 target (local-mirror mode)
@@ -161,6 +166,10 @@ pub enum Commands {
         /// Delete stale remote files even when `cloud.defer_delete = true`
         #[arg(long)]
         prune_remote: bool,
+
+        /// Suppress built-in notifications for this run
+        #[arg(long)]
+        no_notify: bool,
     },
 
     /// Verify Restic repository integrity and CloudDrive2 mirror consistency
@@ -176,6 +185,14 @@ pub enum Commands {
         /// Force SHA-256 verification of every remote file (including all pack files), overriding verify_mode and sampling
         #[arg(long)]
         full_hash: bool,
+
+        /// Override notify_on_verify to send results even when verification passes (still respects notify.enabled & channel min_level)
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+
+        /// Suppress built-in notifications for this run
+        #[arg(long, conflicts_with = "notify")]
+        no_notify: bool,
     },
 
     /// Remove stale locks from the active Restic repository
@@ -217,6 +234,20 @@ pub enum Commands {
         /// Emit diagnostics as JSON
         #[arg(long)]
         json: bool,
+
+        /// Override notify_on_doctor to send results even when all checks pass (still respects notify.enabled & channel min_level)
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+
+        /// Suppress built-in notifications for this run
+        #[arg(long, conflicts_with = "notify")]
+        no_notify: bool,
+    },
+
+    /// Notification system utilities
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
     },
 
     /// Restore an Alpine Linux snapshot 1:1 onto a mounted target root filesystem
@@ -376,6 +407,43 @@ pub enum Commands {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NotifySeverityArg {
+    Success,
+    Warning,
+    Error,
+    Critical,
+}
+
+impl From<NotifySeverityArg> for NotifySeverity {
+    fn from(arg: NotifySeverityArg) -> Self {
+        match arg {
+            NotifySeverityArg::Success => NotifySeverity::Success,
+            NotifySeverityArg::Warning => NotifySeverity::Warning,
+            NotifySeverityArg::Error => NotifySeverity::Error,
+            NotifySeverityArg::Critical => NotifySeverity::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyAction {
+    /// Send a synthetic [TEST] notification to configured channels to verify connectivity and formatting
+    Test {
+        /// Path to configuration TOML file
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+
+        /// Send only to a single named channel (case-insensitive)
+        #[arg(long)]
+        channel: Option<String>,
+
+        /// Severity level to simulate in the test notification
+        #[arg(long, value_enum, default_value_t = NotifySeverityArg::Success)]
+        level: NotifySeverityArg,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
     /// Parse and validate configuration across syntax, semantic, and filesystem layers
@@ -472,11 +540,12 @@ pub(crate) fn execute_with_io(
             skip_sync,
             skip_prune,
             dry_run,
+            no_notify,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
-            let report = backup::run_backup_with_options(
-                runner, &cfg, os, skip_sync, skip_prune, dry_run,
+            let report = backup::run_backup_with_notify(
+                runner, &cfg, os, skip_sync, skip_prune, dry_run, no_notify, None,
             )?;
             println!("{}", format_backup_summary(&report));
             Ok(())
@@ -488,6 +557,7 @@ pub(crate) fn execute_with_io(
             verify_existing,
             subset,
             prune_remote,
+            no_notify,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
@@ -501,7 +571,7 @@ pub(crate) fn execute_with_io(
                     });
                 }
             }
-            let stats = backup::run_sync_with_subset(
+            let stats = backup::run_sync_with_notify(
                 runner,
                 &cfg,
                 os,
@@ -509,6 +579,8 @@ pub(crate) fn execute_with_io(
                 verify_existing,
                 subset.as_deref(),
                 prune_remote,
+                no_notify,
+                None,
             )?;
             println!("{}", format_sync_summary(&stats, dry_run));
             Ok(())
@@ -518,6 +590,8 @@ pub(crate) fn execute_with_io(
             config,
             subset,
             full_hash,
+            notify,
+            no_notify,
         } => {
             let path = resolve_config_path(config.as_ref(), os);
             let cfg = load_validated_config(&path, os)?;
@@ -531,7 +605,22 @@ pub(crate) fn execute_with_io(
                     });
                 }
             }
-            let report = backup::run_verify(runner, &cfg, os, subset.as_deref(), full_hash)?;
+            let notify_override = if notify {
+                Some(true)
+            } else if no_notify {
+                Some(false)
+            } else {
+                None
+            };
+            let report = backup::run_verify_with_notify(
+                runner,
+                &cfg,
+                os,
+                subset.as_deref(),
+                full_hash,
+                notify_override,
+                None,
+            )?;
             println!("{}", format_verify_report(&report, cfg.cloud.defer_delete));
             if report
                 .mirror_diff
@@ -579,9 +668,21 @@ pub(crate) fn execute_with_io(
             Ok(())
         }
 
-        Commands::Doctor { config, json } => {
+        Commands::Doctor {
+            config,
+            json,
+            notify,
+            no_notify,
+        } => {
             let path = resolve_config_path(config.as_ref(), os);
-            let checks = doctor::run_doctor(runner, &path, os);
+            let notify_override = if notify {
+                Some(true)
+            } else if no_notify {
+                Some(false)
+            } else {
+                None
+            };
+            let checks = doctor::run_doctor_with_notify(runner, &path, os, notify_override, None);
             if json {
                 let rendered = serde_json::to_string_pretty(&checks)
                     .context("failed to serialize doctor checks as JSON")?;
@@ -598,6 +699,39 @@ pub(crate) fn execute_with_io(
                 })
             }
         }
+
+        Commands::Notify { action } => match action {
+            NotifyAction::Test {
+                config,
+                channel,
+                level,
+            } => {
+                let path = resolve_config_path(config.as_ref(), os);
+                let cfg = load_validated_config(&path, os)?;
+                let host_id = backup::resolve_host_id(runner, &cfg, os)
+                    .unwrap_or_else(|| "unknown-host".to_string());
+                let outcomes = notify::run_notify_test(
+                    &cfg,
+                    host_id,
+                    os,
+                    channel.as_deref(),
+                    level.into(),
+                )
+                .map_err(|message| CliError::ConfigValidation {
+                    message,
+                    already_printed: false,
+                })?;
+                println!("{}", format_notify_outcomes(&outcomes));
+                if outcomes.iter().all(|o| o.ok) {
+                    Ok(())
+                } else {
+                    Err(CliError::CheckFailed {
+                        message: "one or more notification channels failed".to_string(),
+                        already_printed: true,
+                    })
+                }
+            }
+        },
 
         Commands::RestoreAlpine {
             repo,
@@ -1248,6 +1382,30 @@ fn format_doctor_table(checks: &[DoctorCheck]) -> String {
     lines.join("\n")
 }
 
+fn format_notify_outcomes(outcomes: &[ChannelOutcome]) -> String {
+    let name_w = outcomes
+        .iter()
+        .map(|o| o.channel_name.chars().count())
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let mut lines = Vec::new();
+    for o in outcomes {
+        let status = if o.ok { "[OK]  " } else { "[FAIL]" };
+        let detail = match &o.error {
+            Some(err) => format!("({}) {} ms — {err}", o.channel_type, o.elapsed_ms),
+            None => format!("({}) delivered in {} ms", o.channel_type, o.elapsed_ms),
+        };
+        lines.push(format!("{status} {:<name_w$}  {detail}", o.channel_name));
+    }
+    let ok_count = outcomes.iter().filter(|o| o.ok).count();
+    lines.push(format!(
+        "\nNotify test summary: {ok_count}/{} channel(s) succeeded.",
+        outcomes.len()
+    ));
+    lines.join("\n")
+}
+
 fn format_alpine_restore_summary(summary: &AlpineRestoreSummary) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -1410,11 +1568,13 @@ mod tests {
                 skip_sync,
                 skip_prune,
                 dry_run,
+                no_notify,
             } => {
                 assert_eq!(config, Some(PathBuf::from("/tmp/b.toml")));
                 assert!(skip_sync);
                 assert!(skip_prune);
                 assert!(dry_run);
+                assert!(!no_notify);
             }
             _ => panic!("expected Backup"),
         }
@@ -1435,12 +1595,14 @@ mod tests {
                 verify_existing,
                 subset,
                 prune_remote,
+                no_notify,
             } => {
                 assert!(config.is_none());
                 assert!(dry_run);
                 assert!(verify_existing);
                 assert!(subset.is_none());
                 assert!(prune_remote);
+                assert!(!no_notify);
             }
             _ => panic!("expected Sync"),
         }
@@ -1459,10 +1621,14 @@ mod tests {
                 config,
                 subset,
                 full_hash,
+                notify,
+                no_notify,
             } => {
                 assert!(config.is_none());
                 assert_eq!(subset.as_deref(), Some("10%"));
                 assert!(full_hash);
+                assert!(!notify);
+                assert!(!no_notify);
             }
             _ => panic!("expected Verify"),
         }
@@ -1501,9 +1667,16 @@ mod tests {
         // 8. doctor
         let cli = Cli::try_parse_from(["alpine-vault", "doctor", "--json"]).unwrap();
         match cli.command {
-            Commands::Doctor { config, json } => {
+            Commands::Doctor {
+                config,
+                json,
+                notify,
+                no_notify,
+            } => {
                 assert!(config.is_none());
                 assert!(json);
+                assert!(!notify);
+                assert!(!no_notify);
             }
             _ => panic!("expected Doctor"),
         }
@@ -1722,6 +1895,10 @@ mod tests {
             source_os: TargetOs::Alpine,
             storage_mode: StorageMode::LocalMirror,
             status: "success".into(),
+            host_id: None,
+            failed_stage: None,
+            services_resumed: None,
+            service_resume_error: None,
             partial_backup: false,
             snapshot_id: Some("abc12345".into()),
             cloud_sync_status: Some("success".into()),
@@ -2218,5 +2395,145 @@ enabled = false
             Cli::try_parse_from(["alpine-vault", "sync", "--subset", "1/20"]).is_err(),
             "--subset without --verify-existing must be rejected"
         );
+    }
+
+    #[test]
+    fn test_cli_parses_notify_test_and_notify_flags() {
+        let cli_test = Cli::try_parse_from([
+            "alpine-vault",
+            "notify",
+            "test",
+            "--channel",
+            "ops-tg",
+            "--level",
+            "critical",
+        ])
+        .unwrap();
+        match cli_test.command {
+            Commands::Notify {
+                action: NotifyAction::Test { channel, level, .. },
+            } => {
+                assert_eq!(channel.as_deref(), Some("ops-tg"));
+                assert_eq!(level, NotifySeverityArg::Critical);
+            }
+            _ => panic!("expected Notify::Test"),
+        }
+
+        let b = Cli::try_parse_from(["alpine-vault", "backup", "--no-notify"]).unwrap();
+        assert!(matches!(b.command, Commands::Backup { no_notify: true, .. }));
+
+        let s = Cli::try_parse_from(["alpine-vault", "sync", "--no-notify"]).unwrap();
+        assert!(matches!(s.command, Commands::Sync { no_notify: true, .. }));
+
+        let v = Cli::try_parse_from(["alpine-vault", "verify", "--notify"]).unwrap();
+        assert!(matches!(v.command, Commands::Verify { notify: true, no_notify: false, .. }));
+
+        let d = Cli::try_parse_from(["alpine-vault", "doctor", "--no-notify"]).unwrap();
+        assert!(matches!(d.command, Commands::Doctor { notify: false, no_notify: true, .. }));
+
+        // --notify and --no-notify conflict on verify and doctor
+        assert!(Cli::try_parse_from(["alpine-vault", "verify", "--notify", "--no-notify"]).is_err());
+        assert!(Cli::try_parse_from(["alpine-vault", "doctor", "--notify", "--no-notify"]).is_err());
+    }
+
+    #[test]
+    fn test_cli_notify_test_exit_codes() {
+        let tmp = TempDir::new().unwrap();
+        let pw_file = tmp.path().join("restic.key");
+        fs::write(&pw_file, "secret\n").unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let meta_dir = tmp.path().join("meta");
+
+        // 1. notify.enabled = false -> exit code 2 (ConfigValidation)
+        let cfg_disabled = tmp.path().join("disabled.toml");
+        fs::write(
+            &cfg_disabled,
+            format!(
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+
+[notify]
+enabled = false
+"#,
+                repo_dir.to_string_lossy().replace('\\', "/"),
+                meta_dir.to_string_lossy().replace('\\', "/"),
+                pw_file.to_string_lossy().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&cfg_disabled, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mock = MockRunner::new();
+        let cli1 = Cli::try_parse_from([
+            "alpine-vault",
+            "notify",
+            "test",
+            "-c",
+            cfg_disabled.to_str().unwrap(),
+        ])
+        .unwrap();
+        let err1 = execute(cli1, &mock, TargetOs::Other).unwrap_err();
+        assert_eq!(err1.exit_code(), 2);
+
+        // 2. Unknown --channel -> exit code 2
+        let cfg_enabled = tmp.path().join("enabled.toml");
+        fs::write(
+            &cfg_enabled,
+            format!(
+                r#"
+[backup]
+mode = "full-system"
+
+[repository]
+local_repo = "{}"
+meta_dir = "{}"
+password_file = "{}"
+
+[cloud]
+enabled = false
+
+[notify]
+enabled = true
+
+[[notify.webhook]]
+name = "ops-wh"
+url = "https://example.com/hook"
+"#,
+                repo_dir.to_string_lossy().replace('\\', "/"),
+                meta_dir.to_string_lossy().replace('\\', "/"),
+                pw_file.to_string_lossy().replace('\\', "/"),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg_enabled, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cli2 = Cli::try_parse_from([
+            "alpine-vault",
+            "notify",
+            "test",
+            "-c",
+            cfg_enabled.to_str().unwrap(),
+            "--channel",
+            "does-not-exist",
+        ])
+        .unwrap();
+        let err2 = execute(cli2, &mock, TargetOs::Other).unwrap_err();
+        assert_eq!(err2.exit_code(), 2);
     }
 }
