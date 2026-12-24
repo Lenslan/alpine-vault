@@ -2791,7 +2791,7 @@ min_free_space_gib = 20                   # Minimum free space threshold for loc
 auto_discover_mounts = true               # Auto-include separate local disk partitions via /proc/self/mountinfo
 auto_include_docker_binds = false         # In directories mode, auto-include Docker bind-mount sources not in include_paths
 include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
-cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
+cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps, containers-inspect.json, and docker-compose.generated.yml immediately after backup
 max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
 skip_on_battery = false                   # Set true on laptops to skip scheduled backup while running on battery power
 
@@ -2835,10 +2835,10 @@ flush_timeout_secs = 0                    # Optional explicit FUSE flush/sync/cl
 defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount to come online before failing (0 = fail immediately)
-write_probe = true                        # Overwrite fixed `.alpine-vault-probe` file to verify FUSE writability (set false to skip write probe)
+write_probe = true                        # Overwrite fixed per-host `.alpine-vault-probe-<hash8>` file to verify FUSE writability (set false to skip write probe)
 
 [quiesce]
-stop_openrc_services = []                 # e.g. ["mariadb", "postgresql", "nginx"]
+stop_openrc_services = []                 # Stopped in order, restarted in reverse; e.g. ["nginx", "mariadb", "postgresql"]
 stop_brew_services = []
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
@@ -2880,7 +2880,7 @@ min_free_space_gib = 20
 auto_discover_mounts = true
 auto_include_docker_binds = false         # Set true to auto-include Docker bind-mount sources not in include_paths
 include_anonymous_docker_volumes = false  # Set true to also export unmounted 64-hex anonymous Docker volumes
-cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps and containers-inspect.json immediately after backup
+cleanup_sensitive_meta_after_backup = true # Remove plaintext db_dumps, containers-inspect.json, and docker-compose.generated.yml immediately after backup
 max_backup_age_days = 8                   # Doctor freshness threshold for last-run.json (days, >= 1)
 skip_on_battery = false                   # Set true on MacBooks to skip scheduled backup while running on battery power
 
@@ -2924,11 +2924,11 @@ flush_timeout_secs = 0                    # Optional explicit FUSE flush/sync/cl
 defer_delete = true                       # Recommended for CloudDrive2: defer remote stale-file deletion until `alpine-vault sync --prune-remote`
 post_upload_settle_secs = 0               # Optional settle pause (seconds) between uploads and remote deletions for FUSE upload caches
 wait_for_mount_secs = 0                   # Optional seconds to wait for CloudDrive2 mount after wake before failing (0 = fail immediately)
-write_probe = true                        # Overwrite fixed `.alpine-vault-probe` file to verify FUSE writability (set false to skip write probe)
+write_probe = true                        # Overwrite fixed per-host `.alpine-vault-probe-<hash8>` file to verify FUSE writability (set false to skip write probe)
 
 [quiesce]
 stop_openrc_services = []
-stop_brew_services = []                   # e.g. ["postgresql@16", "redis", "nginx"]
+stop_brew_services = []                   # Stopped in order, restarted in reverse; e.g. ["nginx", "postgresql@16", "redis"]
 stop_docker_containers = []               # e.g. ["postgres-main", "redis"]
 command_timeout_secs = 300
 dump_timeout_secs = 1800                  # Timeout for logical [[quiesce.db_dumps]] commands (seconds, >= 10)

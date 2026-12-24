@@ -52,9 +52,10 @@ mount /dev/sda1 /mnt/target/boot/efi
 ```
 
 > 安全与引导兼容性提示：
-> - `restore-alpine` 会强制检查 `--target` 是否为真实挂载点，防止误写入 Live ISO 内存 `tmpfs`；且 `--boot-disk` 必须为整盘块设备（如 `/dev/sda`，拒绝分区路径与 `--repo` 所在磁盘）。
+> - `restore-alpine` 会强制检查 `--target` 是否为真实挂载点（防止误写入 Live ISO 内存 `tmpfs`）、是否残留上次异常中断遗留的 chroot 虚拟挂载（`dev`/`proc`/`sys`/`run`），并无条件拒绝 `--target` 与本地 `--repo`/`--password-file` 路径或底层块设备重叠（即使在 UEFI 或 `--skip-bootloader` 未传 `--boot-disk` 时亦然）；`--boot-disk` 必须为目标系统所在整盘块设备（如 `/dev/sda`，拒绝分区路径与 `--repo` 所在磁盘）。
+> - Stage 0 预检会校验快照的 `manifest.json` 必须为 `backup_mode = "full-system"`，防止误用 `directories` 模式快照覆盖目标系统盘。
 > - UEFI 模式下必须提前挂载 FAT32 EFI 系统分区（ESP，如 `/mnt/target/boot/efi`）；若 ESP 未实际挂载，`restore-alpine` 会直接中止，防止将 GRUB 误装进根文件系统。
-> - **BIOS + `extlinux` 兼容性**：较新的 `e2fsprogs` 默认为 `ext4` 开启 `64bit`、`orphan_file`、`metadata_csum_seed` 特性，部分 syslinux/extlinux 版本无法直接引导。若使用 BIOS `extlinux`，建议使用 `mkfs.ext4 -O ^64bit,^orphan_file,^metadata_csum_seed -F /dev/sdaX` 格式化 `/boot`（或 `/`）。
+> - **BIOS + `extlinux` 兼容性**：较新的 `e2fsprogs` 默认为 `ext4` 开启 `64bit`、`orphan_file`、`metadata_csum_seed` 特性，部分 syslinux/extlinux 版本无法直接引导。若使用 BIOS `extlinux`，建议使用 `mkfs.ext4 -O ^64bit,^orphan_file,^metadata_csum_seed -F /dev/sdaX` 格式化 `/boot`（或 `/`）。同时支持 `/boot/extlinux.conf` 与 `/boot/syslinux/extlinux.conf`。
 > - **BIOS + GPT + GRUB**：在传统 BIOS 固件下使用 GPT 分区表安装 GRUB（`--target=i386-pc`）时，必须额外预留一个 **1 MiB** 的 `bios_grub` 分区（例如 `parted -s /dev/sda mkpart primary 1MiB 2MiB set 1 bios_grub on`），供 GRUB 写入 `core.img`。
 
 ### 1.3 挂载 Restic 仓库（CloudDrive2 或 U 盘）
@@ -104,8 +105,9 @@ mount -o ro /dev/sdb1 /mnt/usb
   --boot-disk /dev/sda
 ```
 
+- **自定义元数据目录与跳过引导修复**：若原机备份修改了 `repository.meta_dir`，工具会优先根据快照的 `meta_dir:` 标签自动定位，必要时也可通过 `--meta-dir <DIR>` 显式指定（默认 `/var/backups/alpine-vault/meta`）；如采用复杂堆叠存储或希望自行配置引导器，可附加 `--skip-bootloader` 跳过 chroot `mkinitfs` 与引导修复。
 - **自动注释未匹配的旧盘/Swap 条目**：如果新机器不再挂载原系统的某些额外数据盘或 swap 分区，可附加 `--comment-unmatched-fstab`，让 `restore-alpine` 自动注释掉 `/etc/fstab` 中未在目标机器上匹配到的块设备磁盘与 swap 条目，防止重启时卡在挂载检查。
-- **低内存 Live ISO 与大卷空间优化**：在 1–2 GiB 内存的救援环境恢复百万文件快照时，可附加 `--gogc 20 --gomemlimit 512MiB`（以及可选 `--gomaxprocs 2`）降低 Restic 堆内存峰值；恢复含大型 Docker 卷归档的快照时，建议附加 `--cleanup-archives` 在每卷解压成功后立即删除对应 `.tar` 释放磁盘空间（必要时可用 `--volume-timeout-secs` 控制单卷超时）；LUKS / 休眠恢复环境可通过 `--cryptroot-uuid <UUID>` 与 `--resume-uuid <UUID>` 自动更新引导内核参数。
+- **低内存 Live ISO 与大卷空间优化**：在 1–2 GiB 内存的救援环境恢复百万文件快照时，可附加 `--gogc 20 --gomemlimit 512MiB`（以及可选 `--gomaxprocs 2`）降低 Restic 堆内存峰值；恢复含大型 Docker 卷归档的快照时，建议附加 `--cleanup-archives` 在每卷解压成功后立即删除对应 `.tar` 释放磁盘空间（必要时可用 `--volume-timeout-secs` 控制单卷超时）；LUKS / 休眠恢复环境可通过 `--cryptroot-uuid <UUID>` 与 `--resume-uuid <UUID>` 自动更新引导内核参数（若存在活动 `/etc/crypttab`，重启前请按恢复提示核对其中 UUID）。
 - **`exclude_docker_overlay2 = true` 恢复说明**：若原机备份时启用了 `exclude_docker_overlay2 = true` 跳过 Docker 镜像层，全盘恢复重启后若容器报缺层错误，请使用恢复后的 `<meta_dir>/docker/docker-compose.generated.yml` 重新拉取镜像并重建容器（命名卷数据完整保留）。
 - **多主机共享仓库**：若多个主机共用同一个 Restic 仓库（例如 `direct-cloud` 模式），请附加 `--host <HOST>`（例如 `--host alpine-prod-01`），使 `--snapshot latest` 精确解析为该主机的最新快照而非仓库内其他主机的快照。
   > **注意**：在 `local-mirror` 模式下，**切勿**让多台主机共享同一个 `cloud.target_repo` 目录（每台 `local-mirror` 主机必须配置各自独立的云端仓库子目录），否则镜像同步的远端清理会互相删除其他主机的快照数据。
@@ -114,9 +116,9 @@ mount -o ro /dev/sdb1 /mnt/usb
 > - 全程以 `--no-lock` 只读方式访问 Restic 仓库（支持 `mount -o ro` 只读 U 盘/移动硬盘），并在预检阶段仅提取 KB 级 `system.json` / `manifest.json` / `disks.json` 元数据，绝不把数 GB 的 `volume_archives` 或 `db_dumps` 解压进 Live ISO 内存 `/tmp`；
 > - 在目标磁盘上创建临时 Restic 缓存目录（`<target>/.alpine-vault-restic-cache`，恢复结束后自动清理），避免在大容量还原时将索引缓存写入 Live ISO 内存 `tmpfs` 导致 RAM OOM；
 > - 全盘文件还原，并重建 `/proc /sys /dev /run /tmp(1777) /mnt /media`；
-> - 自动检测并解压 Docker 命名卷 `.tar` 归档：若备份时启用了 `export_docker_volumes = "always"` 导致 `<docker_root>/volumes/<vol>/_data` 缺失或为空，会自动将 `<meta_dir>/docker/volume_archives/<vol>.tar` 提取回对应的 `_data` 目录（任一归档解压失败将立即中止，避免数据库以空卷启动）；
-> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID（含 `/proc/swaps` 活动 swap 分区与 Btrfs `[subvol]` 去除）与文件系统类型重写 `/mnt/target/etc/fstab`（配合 `--comment-unmatched-fstab` 可自动注释未匹配的旧盘/swap）；
-> - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导；其中 UEFI 模式下会强制验证 ESP 已挂载，除写入常规 NVRAM 引导项外还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），BIOS GRUB 模式下显式传入 `--target=i386-pc` 防止在 UEFI Live ISO 环境下误判引导目标。
+> - 自动检测并解压 Docker 命名卷 `.tar` 归档：若备份时启用了 `export_docker_volumes = "always"` 导致 `<docker_root>/volumes/<vol>/_data` 缺失或为空，会在纯 Rust 路径穿越与头部安全校验通过后，将 `<meta_dir>/docker/volume_archives/<vol>.tar` 提取回对应的 `_data` 目录（任一归档校验或解压失败将立即中止，避免数据库以空卷启动；含 `>= 8 GiB` 单文件的 PAX 归档需安装 GNU `tar`，即 `apk add tar`）；
+> - 备份原 `fstab` 至 `/mnt/target/etc/fstab.alpine-vault.bak` 并按新分区 UUID（含 `/proc/swaps` 活动 swap 分区）、文件系统类型与活跃 Btrfs `subvol=` 子卷（若从 Btrfs 子卷快照恢复到顶层 Btrfs `subvol=/`，自动剥离残留 `subvol=` 并保留 `compress=zstd` 等其余参数）重写 `/mnt/target/etc/fstab` 与引导内核参数（配合 `--comment-unmatched-fstab` 可自动注释未匹配的旧盘/swap）；
+> - 在 chroot 内重建各内核 `mkinitfs` 并修复 GRUB / extlinux 引导（支持 `/boot/extlinux.conf` 与 `/boot/syslinux/extlinux.conf`）；其中 UEFI 模式下会强制验证 ESP 已挂载，除写入常规 NVRAM 引导项外还会额外执行 `grub-install --removable` 安装回退引导文件（`\EFI\BOOT\BOOTX64.EFI` / `BOOTAA64.EFI`），BIOS GRUB 模式下显式传入 `--target=i386-pc` 防止在 UEFI Live ISO 环境下误判引导目标。
 
 ### 1.5 重启前检查与网卡核对
 
@@ -193,12 +195,17 @@ alpine-vault restore-macos \
 常用高级选项与注意事项：
 
 - `--host <HOST>`：当多台主机共用同一个 Restic 仓库时，指定源主机名过滤快照，确保 `--snapshot latest` 精确解析为目标主机的最新快照。
+- `--meta-dir <DIR>`：可选显式指定快照内元数据目录路径（默认通过快照 `meta_dir:` 标签自动发现，无需手动填写）。
 - `--cache-dir <DIR>`：指定本地 SSD 上的 Restic 缓存目录（如 `--cache-dir ~/Library/Caches/alpine-vault`），从 CloudDrive2 / FUSE 挂载恢复时可大幅加速元数据与索引读取。
 - `--cleanup-archives`：在所有 Docker 命名卷成功导入后自动删除 `<dest>/meta/docker/volume_archives/` 目录，释放临时 `.tar` 归档占用的额外磁盘空间。
 - `--no-start`：仅恢复文件、导入命名卷并生成 `docker-compose.macos.yml`，不自动执行 `docker compose up -d`，便于先审阅配置。
 - `--helper-image <IMAGE>`：指定导入 Docker 命名卷所用的辅助镜像（默认 `alpine:latest`）；在国内网络或离线环境下可替换为私有镜像源（如 `--helper-image registry.local/alpine:3.20`）。
 - `--overwrite-volumes`：默认情况下若目标 macOS Docker 中已存在同名命名卷，工具会中止导入以防误覆盖现有数据；确认需要清空并覆盖旧卷时再显式传入该参数。
+- `--volume-timeout-secs <SECS>`：可选控制单个 Docker 命名卷导入/校验的超时秒数（默认 `0` 表示不限制）。
+- `--gogc <N>` / `--gomemlimit <LIMIT>` / `--gomaxprocs <N>`：可选向 `restic` 传递 Go 运行时内存与并发限制参数（如 `--gogc 20 --gomemlimit 1GiB --gomaxprocs 4`），适合小内存设备或限制后台恢复资源占用。
 - `--include <PATH>`（可重复指定）：追加需要从快照提取到 `<dest>/fs` 的额外路径（例如 `--include /data/custom --include /var/lib/myapp`）。对于 Alpine 全盘快照，`restore-macos` 已会自动提取 `/etc`、Docker bind-mount 源路径，以及常见业务目录 `/srv`、`/opt`、`/var/www`、`/home`。
+- **目标目录安全与共享目录要求**：`--dest` 必须为独立的专用目录（禁止 `/`、`~`、系统目录、含 `:` 的路径，以及与 `--repo`/`--password-file`/`--cache-dir` 重叠的路径），且 `<dest>/fs` 须为空目录或前次恢复目录；还原后的 `<dest>` 与 `<dest>/meta`（含 `db_dumps/`、`docker/`）会自动收紧为 `0700`/`0600`。如 `--dest` 位于 Docker Desktop 默认 File Sharing 目录（`/Users`、`/Volumes`、`/tmp`、`/private`、`/var/folders`）之外，工具会发出提示，需在 Docker Desktop 中先放行对应路径再启动容器。
+- **跨架构与自动启动安全保护**：`--force-amd64` 仅允许用于 `x86_64`/`amd64` 源快照；若检测到跨架构迁移（如 Alpine `x86_64` → Apple Silicon `arm64`）但未传 `--force-amd64`，或 `docker-compose.macos.yml` 包含 Linux 专属设备透传/`macvlan`/`ipvlan` 网络，或存在无备份数据而创建为空的命名卷，工具会自动跳过 `docker compose up -d` 并将详细原因写入 `MIGRATION_REPORT.md`，防止数据库误启动损坏数据。
 - **APFS 大小写不敏感提示**：macOS 默认 APFS 卷不区分文件名大小写；若原 Linux 的 `/etc`、`/srv`、`/opt`、`/var/www` 或 `/home` 中存在仅大小写不同的同名文件，提取到默认 APFS 卷可能互相覆盖。如业务依赖区分大小写，请先创建大小写敏感的 APFS 卷并将 `--dest` 指向该卷。
 
 ### 2.3 阅读迁移报告并完成原生服务与数据库恢复
@@ -206,8 +213,8 @@ alpine-vault restore-macos \
 恢复完成后，打开 `~/alpine-restore/MIGRATION_REPORT.md`，按报告逐项收尾：
 
 1. **Docker 容器**：
-   - 工具已自动导入命名卷（优先从 `meta/docker/volume_archives/*.tar`，回退至 `fs/var/lib/docker/volumes/*/_data`）并生成路径重映射后的 `~/alpine-restore/docker-compose.macos.yml`。
-   - 留意报告中的兼容性警告（如 `network_mode: host`、`/dev/...` 设备透传、`/var/run/docker.sock`）。
+   - 工具已自动导入命名卷（优先从 `meta/docker/volume_archives/*.tar`，回退至 `fs/var/lib/docker/volumes/*/_data`）并生成路径重映射后的 `~/alpine-restore/docker-compose.macos.yml`；各类 Linux/macOS Docker socket 路径（如 `/run/docker.sock`、`~/.orbstack/run/docker.sock`、`~/.docker/run/docker.sock`、`~/.colima/.../docker.sock`、`~/.rd/docker.sock`）会自动归一化为 `/var/run/docker.sock`（同时兼容 OrbStack / Docker Desktop / Colima 跨运行时迁移）。
+   - 留意报告中的兼容性警告（如 `network_mode: host`、`/dev/...` 设备透传、`macvlan`/`ipvlan` 网络、`/var/run/docker.sock`、本地构建镜像）。
    - 手动启动或重建：`docker compose -f ~/alpine-restore/docker-compose.macos.yml up -d`。
 2. **原生服务与软件包**：
    - 按报告中根据 `apk-world.txt` 自动映射的 `brew install ...` 命令安装 macOS 替代软件。

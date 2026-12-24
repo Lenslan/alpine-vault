@@ -173,7 +173,7 @@ pub enum Commands {
         #[arg(long)]
         subset: Option<String>,
 
-        /// Verify SHA-256 of every remote pack file instead of sampling when verify_mode = "sha256"
+        /// Force SHA-256 verification of every remote file (including all pack files), overriding verify_mode and sampling
         #[arg(long)]
         full_hash: bool,
     },
