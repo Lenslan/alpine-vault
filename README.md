@@ -43,9 +43,9 @@
 6. **Stage 6 — CloudDrive2 四阶段安全增量同步（仅 `local-mirror`）**
    - 校验 FUSE 挂载点存活、设备 ID（`st_dev`）及远端 `.alpine-vault-mirror-owner` 主机归属标记。
    - 按原子安全顺序分批同步：**Batch 1** 上传 `config`/`keys/*`/`data/*` → **Batch 2** 上传 `index/*`/`snapshots/*`（关键元数据强制 SHA-256 校验，普通 Pack 校验文件大小、关闭后首尾 4 KiB 边界回读及 `st_dev`）；仅当所有上传成功且允许清理（`defer_delete = false` 或手动 `sync --prune-remote`）时，再执行 **Batch 3** 删旧 `snapshots/*`/`index/*` → **Batch 4** 删旧 `data/*`/`keys/*`。
-   - 写入 `last-run-<hash12>.json` 运行报告并触发 `[hooks]` 通知命令。
+   - 写入 `last-run-<hash12>.json` 运行报告，触发 `[hooks]` 自定义命令，并按 `[notify]` 配置并发推送多渠道诊断通知。
 
-其余子命令则分别覆盖日常运维与灾备恢复：`sync`（手动补传/分桶 SHA-256 修复/远端旧块清理）、`verify`（本地校验 + 远端镜像一致性核查）、`doctor`（7 项只读健康巡检）、`list`（查看本地/云端快照）、`unlock`（清理 Restic 陈旧锁）、`recover-services`（独立拉起异常遗留停服服务），以及 `restore-alpine` / `restore-macos`（灾难恢复与跨平台迁移）。
+其余子命令则分别覆盖日常运维与灾备恢复：`sync`（手动补传/分桶 SHA-256 修复/远端旧块清理）、`verify`（本地校验 + 远端镜像一致性核查）、`doctor`（7 项只读健康巡检）、`notify test`（测试通知渠道连通性与不同严重度排版）、`list`（查看本地/云端快照）、`unlock`（清理 Restic 陈旧锁）、`recover-services`（独立拉起异常遗留停服服务），以及 `restore-alpine` / `restore-macos`（灾难恢复与跨平台迁移）。
 
 ### 2. 会达到什么样的效果？
 
@@ -56,7 +56,7 @@
   - Alpine 整机故障时，通过 Live ISO + `restore-alpine` 实现全盘 1:1 还原、自动重写 `/etc/fstab` 新 UUID 与 Btrfs 子卷并重建 `mkinitfs`/GRUB/extlinux 引导；
   - 迁往 macOS 或 Mac 换机时，通过 `restore-macos` 自动还原数据、导入 Docker 命名卷、生成路径重映射后的 `docker-compose.macos.yml`、`Brewfile` 与分步收尾手册 `MIGRATION_REPORT.md`；
   - 即使未来没有 `alpine-vault`，仅凭官方 `restic` 和离线保管的 `restic.key` 即可在任意平台解密恢复全部数据。
-- **状态可观测与防静默漏备**：每次备份/同步沉淀结构化 `last-run` 状态报告，结合 `doctor` 巡检与 `[hooks]` 推送，及时发现空间不足、部分文件漏备（`partial_success`）、网盘偏移或遗留停服问题。
+- **状态可观测与防静默漏备**：每次备份/同步沉淀结构化 `last-run` 状态报告，结合 `doctor` / `verify` 定期巡检、内置 `[notify]` 多渠道诊断告警与 `[hooks]` 钩子，及时发现空间不足、部分文件漏备（`partial_success`）、网盘偏移或遗留停服问题，并直接给出可执行补救命令。
 
 ### 3. 执行期间会存在什么样的影响？
 
@@ -134,7 +134,7 @@ sudo alpine-vault init --write-example
 alpine-vault init --write-example
 ```
 
-也可以直接参考仓库根目录下的 `config.alpine.example.toml` 与 `config.macos.example.toml`。如手动复制模板文件，请确保配置文件权限至少收紧为 `0600`（当配置了 `db_dumps` 或 `hooks` 时，`config check` 会强制要求非组/其他用户可读，且配置文件与密钥文件的所有祖先目录均不可被组/其他用户写入）。
+也可以直接参考仓库根目录下的 `config.alpine.example.toml` 与 `config.macos.example.toml`。如手动复制模板文件，请确保配置文件权限至少收紧为 `0600`（当配置了 `db_dumps`、`hooks` 或 `[notify]` 通知渠道/代理时，`config check` 会强制要求非组/其他用户可读，且配置文件与密钥文件的所有祖先目录均不可被组/其他用户写入）。
 
 ### 2. 生成强加密密钥并收紧权限
 
@@ -250,6 +250,59 @@ alpine-vault -v backup -c /path/to/config.toml
 - **`[notify]` 内置消息通知系统（Telegram / 飞书 / 企业微信 / 钉钉 / 通用 Webhook）**：无需安装 `curl` 或编写外部脚本，支持全局与单渠道独立设置通知级别（`all` / `warning` / `error` / `critical`）、中文/英文切换、HTTP/SOCKS5 代理、飞书/钉钉 HMAC-SHA256 加签与失败时可选 `@所有人`，并自动生成带阶段定位和补救命令的诊断消息；配置渠道后须保持 `config.toml` 为 `0600` 权限，可用 `alpine-vault notify test` 验证连通性（完整参数见 [docs/CONFIG.md](docs/CONFIG.md)）。
 - **`[hooks]` 告警通知钩子（`on_success_cmd` / `on_warning_cmd` / `on_failure_cmd`）**：`backup` 与 `sync` 结束后自动通过 `sh -c` 触发对应钩子（超时由 `hooks.timeout_secs` 控制，默认 `60` 秒）。当备份以 `partial_success`（Restic 退出码 3 且未遗漏关键元数据/顶层路径）结束时，若配置了 `on_warning_cmd` 则触发它，否则回退触发 `on_success_cmd`（同时 `doctor` Check 7 会将 `partial_success` 标记为 `[FAIL]` 以防静默漏备）。钩子进程自动获得以下环境变量：`ALPINE_VAULT_COMMAND`（`backup` / `sync`）、`ALPINE_VAULT_STATUS`（`success` / `partial_success` / `failure`）、`ALPINE_VAULT_SNAPSHOT_ID`、`ALPINE_VAULT_ERROR`、`ALPINE_VAULT_WARNINGS`（错误与告警文本各截断至 32 KiB 以内）。
 - **恢复加速与空间清理（`restore-macos`）**：从 CloudDrive2 / FUSE 挂载恢复时可通过 `--cache-dir <DIR>` 指定本地 SSD Restic 缓存目录显著提速；导入 Docker 命名卷完成后可通过 `--cleanup-archives` 自动清理 `<dest>/meta/docker/volume_archives/` 释放双倍磁盘占用。
+
+---
+
+## 内置消息通知系统（Telegram / 飞书 / 企业微信 / 钉钉 / Webhook）
+
+`alpine-vault` 内置纯 Rust 零外部依赖的消息通知子系统（目标主机无需安装 `curl` 或额外 CA 证书包，完全兼容 `Dockerfile.musl` 静态编译），覆盖 `backup`、`sync`、`verify` 与 `doctor` 四个命令：
+
+- **支持渠道**：原生内置 **Telegram（HTML）**、**飞书（着色交互卡片 + HMAC-SHA256 加签）**、**企业微信（Markdown + 失败时可选 `@all` 文本强提醒）**、**钉钉（Markdown + 毫秒级 HMAC-SHA256 加签）** 与 **通用 Webhook（`schema_version = 1` 结构化 JSON + 自定义 Header）**。
+- **四级严重度与按渠道路由**：支持 `success` < `warning`（部分备份成功 / 成功但带过程告警 / 电池跳过）< `error`（中断失败）< `critical`（静默服务未能拉起、FUSE 断连中止、`verify` 哈希损坏或 `restic check` 失败、`doctor` 检出遗留停服或远端仓库冲突）；全局与每个渠道均可独立设置 `min_level = "all" | "warning" | "error" | "critical"`。
+- **自包含可补救内容**：单条通知即清晰标出主机、任务、耗时、**中断于哪个 Stage**、**本地快照是否已安全落盘**、**静默服务是否全部恢复**、错误原因、带 `[Stage N]` 前缀的过程告警列表，以及按优先级生成的可直接复制执行的**补救建议命令**（如 `alpine-vault recover-services` / `sync` / `unlock` / `sync --verify-existing`）。
+- **容错与安全**：通知发送在释放排他锁与恢复业务服务之后并发执行，发送失败仅记录脱敏告警日志，**绝不影响主流程退出码**；收到 `SIGINT`/`SIGTERM` 时自动缩短超时并停用重试；配置任意通知渠道或代理后须保持 `config.toml` 为 `0600` 权限。
+
+### 快速配置示例
+
+```toml
+[notify]
+enabled = true
+min_level = "all"                         # 全局默认最低级别: "all" | "warning" | "error" | "critical"
+locale = "zh"                             # 通知语言: "zh"（默认）| "en"
+notify_on_verify = "on_failure"           # verify 通知策略: "never" | "on_failure" | "always"
+notify_on_doctor = "on_failure"           # doctor 通知策略: "never" | "on_failure" | "always"
+
+# 日常成功与告警推送到飞书卡片
+[[notify.feishu]]
+name = "ops-feishu"
+min_level = "all"
+webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+secret = "your-feishu-secret"             # 可选：群机器人安全设置开启签名校验时填写
+mention_all_on_error = true               # error/critical 时卡片内 @所有人
+
+# 仅在失败或严重故障时同时推送到 Telegram
+[[notify.telegram]]
+name = "ops-tg"
+min_level = "error"
+bot_token = "123456789:AA..."
+chat_id = "-1001234567890"
+proxy = "http://127.0.0.1:7890"           # 可选：支持 http:// 与 socks5://
+```
+
+配置完成后可用以下命令验证连通性与不同严重度排版（完整渠道参数见 [docs/CONFIG.md](docs/CONFIG.md)）：
+
+```sh
+# 向所有已启用渠道发送 [TEST] 测试通知
+alpine-vault notify test
+
+# 仅测试指定渠道，并预览 critical 严重度的告警样式与补救建议
+alpine-vault notify test --channel ops-feishu --level critical
+
+# 单次运行临时开关：backup/sync 可静默；verify/doctor 可强制在成功时也推送（仍遵守 enabled 与各渠道 min_level）
+alpine-vault backup --no-notify
+alpine-vault verify --notify
+alpine-vault doctor --notify
+```
 
 ---
 
