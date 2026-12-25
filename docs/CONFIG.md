@@ -121,6 +121,8 @@
 
 ## 六、`[notify]` — 内置多渠道消息通知系统
 
+> 各平台（Telegram / 飞书 / 企业微信 / 钉钉 / 通用 Webhook）获取 Bot Token、Chat ID、Webhook URL 与加签密钥的分步操作指南请参阅 [docs/NOTIFY.md](NOTIFY.md)。
+
 `alpine-vault` 内置纯 Rust 零外部依赖的消息通知系统（无需宿主机安装 `curl` 或 CA 包），覆盖 `backup`、`sync`、`verify` 与 `doctor` 四个命令，支持并发推送至 **Telegram、飞书、企业微信、钉钉** 与 **通用 Webhook**，并自动携带阶段定位、本地快照状态、静默服务恢复状态、过程告警与可执行补救命令。通知失败仅记警告日志，**绝不影响主流程退出码或阻塞服务恢复**。
 
 > **安全要求**：一旦配置文件中填写了任意 `[[notify.*]]` 渠道（即使 `enabled = false`），Unix 下 `config check` 会强制要求配置文件权限为 `0600`（避免 Bot Token / Webhook 密钥泄露）。

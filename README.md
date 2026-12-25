@@ -289,7 +289,7 @@ chat_id = "-1001234567890"
 proxy = "http://127.0.0.1:7890"           # 可选：支持 http:// 与 socks5://
 ```
 
-配置完成后可用以下命令验证连通性与不同严重度排版（完整渠道参数见 [docs/CONFIG.md](docs/CONFIG.md)）：
+配置完成后可用以下命令验证连通性与不同严重度排版（各平台 Token / Webhook 获取步骤与完整参数见 [docs/NOTIFY.md](docs/NOTIFY.md) 与 [docs/CONFIG.md](docs/CONFIG.md)）：
 
 ```sh
 # 向所有已启用渠道发送 [TEST] 测试通知
